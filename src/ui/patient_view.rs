@@ -9,11 +9,14 @@ use super::billing::{self, Billing};
 use super::consultation_editor::{self, ConsultationEditor};
 use super::document_form::{self, DocumentForm};
 use super::history_form::{self, HistoryForm};
+use super::invoice_row::{self, ThirdColumn};
 use super::{avatar, hline, style};
 use crate::app::Message;
+use crate::invoicing::{Pager, PagerTarget, total};
 use crate::model::document::{Document, human_size, kind_label};
+use crate::model::invoice_email::EmailStatus;
 use crate::model::patient::HistoryField;
-use crate::model::{Consultation, Patient};
+use crate::model::{Consultation, Invoice, Patient};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
 /// Tout ce qu'il faut pour afficher le dossier ouvert.
@@ -37,6 +40,13 @@ pub struct Dossier<'a> {
     /// dans la chronologie qui a reçu le patient (dossiers partagés).
     pub practitioner_names: &'a HashMap<i64, String>,
     pub current_practitioner: Option<i64>,
+    /// Factures et avoirs du praticien connecté pour ce patient (déjà filtrés),
+    /// leur état d'envoi, la facture en attente de confirmation d'annulation,
+    /// et la pagination de la liste.
+    pub invoices: Vec<&'a Invoice>,
+    pub email_statuses: &'a HashMap<i64, EmailStatus>,
+    pub confirm_cancel: Option<i64>,
+    pub invoice_pager: &'a Pager,
 }
 
 /// Les onglets du dossier.
@@ -95,9 +105,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
             consultations(c, d.consultations, d.editor, d.billing, author)
         }
         Tab::Documents => documents(c, d.documents, d.document_form, d.confirm_delete_document),
-        other => text(format!("L'onglet « {} » arrivera bientôt.", other.label()))
-            .color(c.muted)
-            .into(),
+        Tab::Invoices => patient_invoices(c, &d),
     };
 
     column![
@@ -430,4 +438,49 @@ fn card<'a>(
         .width(Length::Fill)
         .style(style::card(c))
         .into()
+}
+
+/// Onglet « Factures » : les pièces du patient, avec les mêmes actions que
+/// la page « Factures ».
+fn patient_invoices<'a>(c: &'static Colors, d: &Dossier<'a>) -> Element<'a, Message> {
+    if d.invoices.is_empty() {
+        return container(text("Aucune facture pour ce patient.").color(c.muted))
+            .padding([18, 22])
+            .width(Length::Fill)
+            .style(style::card(c))
+            .into();
+    }
+    let n = d.invoices.len();
+    // Le total porte sur toutes les pièces, pas seulement sur la page affichée.
+    let summary = text(format!(
+        "Total facturé : {} · {n} pièce(s)",
+        total(&d.invoices)
+    ))
+    .font(SEMIBOLD)
+    .color(c.text);
+
+    let rows = d.invoice_pager.slice(&d.invoices).iter().map(|&i| {
+        let status =
+            i.id.and_then(|id| d.email_statuses.get(&id))
+                .cloned()
+                .unwrap_or_default();
+        invoice_row::view(c, i, status, d.confirm_cancel, ThirdColumn::Label)
+    });
+    let list = column![
+        invoice_row::header(c, ThirdColumn::Label),
+        hline(c),
+        Column::with_children(rows).spacing(2),
+        super::pager::view(c, d.invoice_pager, n, PagerTarget::PatientInvoices),
+    ]
+    .spacing(8);
+
+    column![
+        summary,
+        container(list)
+            .padding([18, 22])
+            .width(Length::Fill)
+            .style(style::card(c)),
+    ]
+    .spacing(16)
+    .into()
 }

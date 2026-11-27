@@ -23,7 +23,9 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
 use crate::import::{self, ImportOptions, ImportPlan};
-use crate::invoicing::{self, Filter, InvoicePeriod, PeriodKind, Selection};
+use crate::invoicing::{
+    self, Filter, InvoicePeriod, Pager, PagerMessage, PagerTarget, PeriodKind, Selection,
+};
 use crate::mail::secrets::SecretStore;
 use crate::mail::{self, Account, MailError, Mailer, OutgoingMail};
 use crate::model::consultation::{Kind, Visit};
@@ -156,6 +158,8 @@ pub enum Message {
     AskCancelInvoice(i64),
     ConfirmCancelInvoice(i64),
     AbortCancelInvoice,
+    /// Pagination de la page « Factures » ou de l'onglet « Factures » du patient.
+    Pager(PagerTarget, PagerMessage),
     // Résultats des boîtes de dialogue de fichiers (asynchrones).
     ExportTo(Option<PathBuf>),
     RestoreChosen(Option<PathBuf>),
@@ -264,8 +268,13 @@ pub struct Osteo {
     invoice_selection: Selection,
     /// Calendrier de la période personnalisée.
     calendar: Calendar,
-    /// Facture dont on demande confirmation de l'annulation.
+    /// Facture dont on demande confirmation de l'annulation (page « Factures »
+    /// comme onglet patient : une seule à la fois).
     confirm_cancel: Option<i64>,
+    /// Pagination de la page « Factures » et de l'onglet « Factures » du
+    /// patient. La taille choisie dure le temps de la session.
+    invoice_pager: Pager,
+    patient_invoice_pager: Pager,
     /// Date de la dernière sauvegarde automatique et nombre conservé.
     last_backup: Option<NaiveDateTime>,
     backup_count: usize,
@@ -365,6 +374,8 @@ impl Osteo {
             invoice_selection: Selection::new(Local::now().date_naive()),
             calendar: Calendar::new(Local::now().date_naive()),
             confirm_cancel: None,
+            invoice_pager: Pager::default(),
+            patient_invoice_pager: Pager::default(),
             last_backup: None,
             backup_count: 0,
             changes_at_backup: 0,
@@ -473,6 +484,7 @@ impl Osteo {
                 // Un ajout de document en cours est abandonné.
                 self.document_form = None;
                 self.confirm_delete_document = None;
+                self.confirm_cancel = None;
                 self.tab = tab;
             }
 
@@ -650,8 +662,12 @@ impl Osteo {
                 }
             }
 
-            Message::InvoiceFilter(filter) => self.invoice_selection.set_filter(filter),
+            Message::InvoiceFilter(filter) => {
+                self.invoice_selection.set_filter(filter);
+                self.invoice_pager.page = 0;
+            }
             Message::InvoicePeriodKind(kind) => {
+                self.invoice_pager.page = 0;
                 let today = Local::now().date_naive();
                 let s = &mut self.invoice_selection;
                 match kind {
@@ -670,6 +686,7 @@ impl Osteo {
             Message::InvoicePeriodShift(steps) => {
                 let s = &mut self.invoice_selection;
                 s.period = s.period.shift(steps);
+                self.invoice_pager.page = 0;
             }
             Message::InvoicePeriodToday => {
                 let today = Local::now().date_naive();
@@ -679,13 +696,18 @@ impl Osteo {
                     _ => InvoicePeriod::month(today),
                 };
                 self.calendar.open = false;
+                self.invoice_pager.page = 0;
             }
             Message::Calendar(message) => {
                 if let Some((start, end)) = self.calendar.update(message) {
                     self.invoice_selection.period = InvoicePeriod::custom(start, end);
+                    self.invoice_pager.page = 0;
                 }
             }
-            Message::CashedOnly(on) => self.invoice_selection.set_cashed_only(on),
+            Message::CashedOnly(on) => {
+                self.invoice_selection.set_cashed_only(on);
+                self.invoice_pager.page = 0;
+            }
             Message::ExportCsv { anonymized } => {
                 if self.invoice_selection.apply(&self.invoices).is_empty() {
                     self.notice = Some("Aucune facture à exporter sur cette période.".into());
@@ -719,6 +741,10 @@ impl Osteo {
             }
             Message::AskCancelInvoice(id) => self.confirm_cancel = Some(id),
             Message::AbortCancelInvoice => self.confirm_cancel = None,
+            Message::Pager(target, message) => match target {
+                PagerTarget::Invoices => self.invoice_pager.update(message),
+                PagerTarget::PatientInvoices => self.patient_invoice_pager.update(message),
+            },
             Message::ConfirmCancelInvoice(id) => self.cancel_invoice(id),
 
             Message::LoadDemo => {
@@ -1014,6 +1040,10 @@ impl Osteo {
         self.invoice_draft = None;
         self.import = None;
         self.send_form = None;
+        self.confirm_cancel = None;
+        // La taille de page est gardée, la page revient à 1.
+        self.invoice_pager.page = 0;
+        self.patient_invoice_pager.page = 0;
         self.session = None;
         self.invoices.clear();
         self.user_menu_open = false;
@@ -1080,6 +1110,9 @@ impl Osteo {
         self.history_form = None;
         self.document_form = None;
         self.confirm_delete_document = None;
+        self.confirm_cancel = None;
+        // Nouveau patient : sa liste de factures repart de la page 1.
+        self.patient_invoice_pager.page = 0;
         self.selected = Some(id);
         self.reload_documents();
         self.consultations = self.db.consultations_of(id).unwrap_or_else(|e| {
@@ -1382,6 +1415,7 @@ impl Osteo {
                     .unwrap_or(today);
                 self.invoice_selection.period = InvoicePeriod::custom(oldest, today);
                 self.invoice_selection.set_filter(Filter::Unpaid);
+                self.invoice_pager.page = 0;
                 return self.update(Message::Navigate(Page::Invoices));
             }
             DashboardMessage::Toggle(list) => {
@@ -1448,6 +1482,20 @@ impl Osteo {
             Err(e) => self.error = Some(format!("Lecture des factures impossible : {e}")),
         }
         self.email_statuses = self.db.email_statuses(me).unwrap_or_default();
+    }
+
+    /// Les factures et avoirs du praticien connecté pour le patient ouvert,
+    /// du plus récent au plus ancien. Un simple filtre sur `self.invoices`,
+    /// rechargé après chaque action : l'onglet patient et la page « Factures »
+    /// voient donc toujours le même état.
+    fn patient_invoices(&self) -> Vec<&Invoice> {
+        let Some(patient) = self.selected else {
+            return Vec::new();
+        };
+        self.invoices
+            .iter()
+            .filter(|i| i.patient_id == patient)
+            .collect()
     }
 
     fn invoice(&self, id: i64) -> Option<&Invoice> {
@@ -2563,6 +2611,7 @@ impl Osteo {
                 &self.calendar,
                 &self.email_statuses,
                 self.confirm_cancel,
+                &self.invoice_pager,
             ),
             Page::Settings if self.import.is_some() => match &self.import {
                 Some(screen) => ui::import_view::view(colors, screen).map(Message::Import),
@@ -2667,6 +2716,10 @@ impl Osteo {
                     billing: self.billing(),
                     practitioner_names: &self.practitioner_names,
                     current_practitioner: self.practitioner_id(),
+                    invoices: self.patient_invoices(),
+                    email_statuses: &self.email_statuses,
+                    confirm_cancel: self.confirm_cancel,
+                    invoice_pager: &self.patient_invoice_pager,
                 }),
             ),
         };
@@ -4353,5 +4406,375 @@ mod tests {
             app.practitioner().unwrap().profile.mail.subject_template,
             mail::DEFAULT_SUBJECT
         );
+    }
+
+    // ─────────────── Onglet « Factures » du patient et pagination ───────────────
+
+    use crate::invoicing::PageSize;
+
+    /// Ajoute une collègue (Inès Moreau, même cabinet, son propre SIRET),
+    /// la connecte et complète son profil. Renvoie son identifiant.
+    fn login_colleague(app: &mut Osteo) -> i64 {
+        let _ = app.update(Message::Navigate(Page::Settings));
+        for (field, value) in [
+            (NewPractitionerField::FirstName, "Inès"),
+            (NewPractitionerField::FamilyName, "Moreau"),
+            (NewPractitionerField::Password, "collegue123"),
+            (NewPractitionerField::Confirm, "collegue123"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerChanged(
+                field,
+                value.into(),
+            )));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::AddPractitioner));
+        let colleague = app
+            .practitioners
+            .iter()
+            .find(|p| p.family_name == "Moreau")
+            .and_then(|p| p.id)
+            .unwrap();
+        let _ = app.update(Message::Lock);
+        login(app, colleague, "collegue123");
+        let cabinet = app.session.as_ref().unwrap().cabinet.clone().unwrap();
+        let _ = app.update(Message::Navigate(Page::Settings));
+        let _ = app.update(Message::Settings(SettingsMessage::EditCabinet(
+            cabinet.id.unwrap(),
+        )));
+        let _ = app.update(Message::Settings(SettingsMessage::CabinetChanged(
+            CabinetField::Siret,
+            "98765432100011".into(),
+        )));
+        let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
+        configure(app);
+        colleague
+    }
+
+    /// Ouvre le dossier du patient et son onglet « Factures ».
+    fn open_invoices_tab(app: &mut Osteo, patient: i64) {
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Invoices));
+    }
+
+    /// Un patient avec deux factures du praticien connecté.
+    fn patient_with_two_invoices() -> (Osteo, i64) {
+        let mut app = app();
+        configure(&mut app);
+        let a = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(a));
+        bill_new_consultation(&mut app);
+        bill_new_consultation(&mut app);
+        open_invoices_tab(&mut app, a);
+        (app, a)
+    }
+
+    fn ids(invoices: &[&Invoice]) -> Vec<i64> {
+        invoices.iter().map(|i| i.id.unwrap()).collect()
+    }
+
+    #[test]
+    fn factures_du_patient_seulement_les_siennes() {
+        let mut app = app();
+        configure(&mut app);
+        let me = app.practitioner_id().unwrap();
+        let (a, b) = (app.patients[0].id.unwrap(), app.patients[1].id.unwrap());
+        let _ = app.update(Message::PatientSelected(a));
+        bill_new_consultation(&mut app);
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::PatientSelected(b));
+        bill_new_consultation(&mut app);
+
+        // Une collègue facture aussi le patient A (les patients sont partagés).
+        login_colleague(&mut app);
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::PatientSelected(a));
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+
+        open_invoices_tab(&mut app, a);
+        let shown = app.patient_invoices();
+        assert_eq!(shown.len(), 2, "ni celle de B, ni celle de la collègue");
+        assert!(
+            shown
+                .iter()
+                .all(|i| i.patient_id == a && i.practitioner_id == me)
+        );
+        assert!(shown[0].date >= shown[1].date, "la plus récente d'abord");
+        assert!(
+            shown[0].sequence > shown[1].sequence,
+            "même ordre que la page Factures"
+        );
+
+        // Aucun patient sélectionné : rien.
+        app.selected = None;
+        assert!(app.patient_invoices().is_empty());
+    }
+
+    #[test]
+    fn pdf_depuis_l_onglet_patient() {
+        let (app, _) = patient_with_two_invoices();
+        // Le bouton « PDF » envoie `OpenInvoicePdf`, qui exporte puis lance une
+        // visionneuse : on vérifie ici l'export, sans rien ouvrir.
+        let invoice = app.patient_invoices()[0].clone();
+        let visuals = app.visuals(&invoice.snapshot.issuer);
+        let path = pdf::export(&invoice, None, &visuals, &app.dirs.invoices).unwrap();
+        assert!(path.starts_with(&app.dirs.invoices));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            pdf::render(&invoice, None, &visuals).unwrap()
+        );
+    }
+
+    #[test]
+    fn envoi_depuis_l_onglet_patient() {
+        let (mut app, a) = patient_with_two_invoices();
+        connect_mail(&mut app);
+        open_invoices_tab(&mut app, a);
+        let id = app.patient_invoices()[0].id.unwrap();
+        let _ = app.update(Message::OpenSendInvoice(id));
+        let form = app.send_form.as_ref().expect("fenêtre ouverte");
+        let email = app
+            .patients
+            .iter()
+            .find(|p| p.id == Some(a))
+            .unwrap()
+            .email
+            .clone();
+        assert_eq!(form.to, email, "pré-rempli avec l'adresse du patient");
+        let _ = app.update(Message::SendForm(SendMessage::To("lea@example.fr".into())));
+        let _ = app.update(Message::SendForm(SendMessage::Send));
+
+        assert_eq!(
+            app.fake_mailer.sent().last().unwrap().1.to,
+            "lea@example.fr"
+        );
+        assert!(app.send_form.is_none());
+        // Même état d'envoi pour les deux vues : une seule table.
+        assert!(matches!(
+            app.email_statuses.get(&id),
+            Some(EmailStatus::Sent(_))
+        ));
+        assert_eq!(app.tab, Tab::Invoices, "on reste dans le dossier");
+    }
+
+    #[test]
+    fn echec_d_envoi_depuis_l_onglet_patient() {
+        let (mut app, a) = patient_with_two_invoices();
+        connect_mail(&mut app);
+        open_invoices_tab(&mut app, a);
+        let id = app.patient_invoices()[0].id.unwrap();
+        app.fake_mailer.fail_with(Some(MailError::Auth));
+        let _ = app.update(Message::OpenSendInvoice(id));
+        let _ = app.update(Message::SendForm(SendMessage::To("lea@example.fr".into())));
+        let _ = app.update(Message::SendForm(SendMessage::Send));
+        assert!(matches!(
+            app.email_statuses.get(&id),
+            Some(EmailStatus::Failed(_))
+        ));
+        // Le bouton reste cliquable : on peut réessayer.
+        let _ = app.update(Message::Escape);
+        app.fake_mailer.fail_with(None);
+        let _ = app.update(Message::OpenSendInvoice(id));
+        assert!(app.send_form.is_some());
+    }
+
+    #[test]
+    fn annuler_depuis_l_onglet_patient() {
+        let (mut app, _) = patient_with_two_invoices();
+        let original = app.patient_invoices()[0].clone();
+        let id = original.id.unwrap();
+
+        let _ = app.update(Message::AskCancelInvoice(id));
+        assert_eq!(app.confirm_cancel, Some(id));
+        assert_eq!(app.patient_invoices().len(), 2, "rien d'émis avant « Oui »");
+
+        let _ = app.update(Message::ConfirmCancelInvoice(id));
+        let shown = app.patient_invoices();
+        assert_eq!(shown.len(), 3);
+        let credit = shown[0];
+        assert!(credit.is_credit_note());
+        assert_eq!(credit.amount.cents(), -original.amount.cents());
+        assert_eq!(credit.cancels, Some(id));
+        assert_eq!(
+            credit.sequence,
+            original.sequence + 1,
+            "numérotation continue"
+        );
+        assert!(
+            shown
+                .iter()
+                .find(|i| i.id == Some(id))
+                .unwrap()
+                .is_cancelled()
+        );
+        // Visible aussi sur la page « Factures ».
+        assert!(app.invoices.iter().any(|i| i.id == credit.id));
+        assert_eq!(app.confirm_cancel, None);
+    }
+
+    #[test]
+    fn quitter_abandonne_l_annulation() {
+        let leave: [fn(&mut Osteo, i64); 3] = [
+            |app, _| {
+                let _ = app.update(Message::TabSelected(Tab::Consultations));
+            },
+            |app, other| {
+                let _ = app.update(Message::PatientSelected(other));
+            },
+            |app, _| {
+                let _ = app.update(Message::Lock);
+            },
+        ];
+        for leave in leave {
+            let (mut app, _) = patient_with_two_invoices();
+            let other = app.patients[1].id.unwrap();
+            let id = app.patient_invoices()[0].id.unwrap();
+            let before = app.db.invoices().unwrap().len();
+            let _ = app.update(Message::AskCancelInvoice(id));
+            leave(&mut app, other);
+            assert_eq!(app.confirm_cancel, None);
+            assert_eq!(app.db.invoices().unwrap().len(), before, "aucun avoir");
+        }
+    }
+
+    #[test]
+    fn marquer_payee_depuis_l_onglet_patient() {
+        let (mut app, _) = patient_with_two_invoices();
+        let unpaid = app
+            .patient_invoices()
+            .into_iter()
+            .find(|i| invoicing::is_unpaid(i))
+            .map(|i| i.id.unwrap());
+        // Une facture émise réglée d'office : on la remet en impayée.
+        let id = unpaid.unwrap_or_else(|| {
+            let i = app.patient_invoices()[0].clone();
+            app.db
+                .set_payment(i.id.unwrap(), i.payment_method, None)
+                .unwrap();
+            app.reload_invoices();
+            i.id.unwrap()
+        });
+        let _ = app.update(Message::MarkInvoicePaid(id));
+        let paid = app
+            .patient_invoices()
+            .into_iter()
+            .find(|i| i.id == Some(id))
+            .unwrap();
+        assert!(paid.paid_on.is_some());
+    }
+
+    /// 45 factures sur le mois en cours, page « Factures » ouverte.
+    fn app_with_45_invoices() -> Osteo {
+        let mut app = app();
+        configure(&mut app);
+        let a = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(a));
+        for _ in 0..45 {
+            bill_new_consultation(&mut app);
+        }
+        let _ = app.update(Message::Navigate(Page::Invoices));
+        assert_eq!(app.invoice_selection.apply(&app.invoices).len(), 45);
+        app
+    }
+
+    #[test]
+    fn pagination_decoupe_la_page_factures() {
+        let mut app = app_with_45_invoices();
+        let page = |app: &Osteo| {
+            let shown = app.invoice_selection.apply(&app.invoices);
+            ids(app.invoice_pager.slice(&shown))
+        };
+        let all = ids(&app.invoice_selection.apply(&app.invoices));
+        assert_eq!(page(&app), all[..20]);
+        let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(1)));
+        assert_eq!(page(&app), all[20..40]);
+        let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(2)));
+        assert_eq!(page(&app), all[40..]);
+        let _ = app.update(Message::Pager(
+            PagerTarget::Invoices,
+            PagerMessage::Size(PageSize::P50),
+        ));
+        assert_eq!(page(&app), all);
+
+        // L'onglet patient a sa propre pagination, sans effet sur l'autre.
+        let a = app.patients[0].id.unwrap();
+        open_invoices_tab(&mut app, a);
+        assert_eq!(app.patient_invoice_pager.size, PageSize::P20);
+        assert_eq!(
+            app.patient_invoice_pager
+                .slice(&app.patient_invoices())
+                .len(),
+            20
+        );
+        assert_eq!(app.invoice_pager.size, PageSize::P50);
+    }
+
+    #[test]
+    fn pagination_revient_a_la_page_1() {
+        let mut app = app_with_45_invoices();
+        let goto = Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(2));
+        for message in [
+            Message::InvoiceFilter(Filter::Unpaid),
+            Message::InvoiceFilter(Filter::All),
+            Message::CashedOnly(true),
+            Message::InvoicePeriodShift(-1),
+            Message::InvoicePeriodToday,
+            Message::InvoicePeriodKind(PeriodKind::Year),
+            Message::Pager(PagerTarget::Invoices, PagerMessage::Size(PageSize::P100)),
+        ] {
+            let _ = app.update(goto.clone());
+            assert_eq!(app.invoice_pager.page, 2);
+            let _ = app.update(message.clone());
+            assert_eq!(app.invoice_pager.page, 0, "après {message:?}");
+        }
+
+        // Autre patient : page 1, mais la taille choisie est gardée.
+        let (a, b) = (app.patients[0].id.unwrap(), app.patients[1].id.unwrap());
+        open_invoices_tab(&mut app, a);
+        let target = PagerTarget::PatientInvoices;
+        let _ = app.update(Message::Pager(target, PagerMessage::Size(PageSize::P50)));
+        let _ = app.update(Message::Pager(target, PagerMessage::Goto(1)));
+        let _ = app.update(Message::PatientSelected(b));
+        assert_eq!(app.patient_invoice_pager.page, 0);
+        assert_eq!(app.patient_invoice_pager.size, PageSize::P50);
+
+        // Verrouiller : page 1 partout, tailles gardées.
+        let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(1)));
+        let _ = app.update(Message::Lock);
+        assert_eq!(app.invoice_pager.page, 0);
+        assert_eq!(app.invoice_pager.size, PageSize::P100);
+    }
+
+    #[test]
+    fn pagination_ne_change_pas_le_total_ni_le_csv() {
+        let mut app = app_with_45_invoices();
+        let dir = app.dirs.backups.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let measure = |app: &mut Osteo, name: &str| {
+            let total = invoicing::total(&app.invoice_selection.apply(&app.invoices));
+            let _ = app.update(Message::CsvSaveTo(Some(dir.join(name)), false));
+            (total, std::fs::read_to_string(dir.join(name)).unwrap())
+        };
+        let first = measure(&mut app, "page1.csv");
+        let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(2)));
+        let last = measure(&mut app, "page3.csv");
+        assert_eq!(first, last);
+        // 45 lignes, un en-tête et la ligne « Total ».
+        assert_eq!(first.1.lines().count(), 47);
+    }
+
+    #[test]
+    fn annuler_en_derniere_page_reste_sur_une_page_valide() {
+        let mut app = app_with_45_invoices();
+        let shown = app.invoice_selection.apply(&app.invoices).len();
+        let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(9)));
+        // Page trop loin : bornée à la dernière à l'affichage.
+        assert_eq!(app.invoice_pager.current(shown), 2);
+        let _ = app.update(Message::InvoiceFilter(Filter::Unpaid));
+        let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(9)));
+        let n = app.invoice_selection.apply(&app.invoices).len();
+        assert!(app.invoice_pager.current(n) < app.invoice_pager.pages(n));
     }
 }

@@ -3,6 +3,9 @@
 //! ne dépendent pas de l'interface et se testent seules.
 
 pub mod csv;
+pub mod pager;
+
+pub use pager::{PageSize, Pager, PagerMessage, PagerTarget};
 
 use chrono::{Datelike, NaiveDate};
 
