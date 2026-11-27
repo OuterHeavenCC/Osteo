@@ -9,6 +9,7 @@ mod auth;
 mod backup;
 mod db;
 mod import;
+mod invoicing;
 mod model;
 mod pdf;
 mod stats;

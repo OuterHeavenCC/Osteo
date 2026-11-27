@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod billing;
+pub mod calendar;
 pub mod consultation_editor;
 pub mod dashboard;
 pub mod document_form;

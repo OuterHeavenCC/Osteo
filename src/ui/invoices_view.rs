@@ -1,8 +1,10 @@
 //! La page « Factures » : toutes les factures et avoirs, avec les actions
 //! de suivi (règlement, annulation, PDF).
 
-use chrono::{Datelike, Local, NaiveDate};
-use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text};
+use chrono::{Local, NaiveDate};
+use iced::widget::{
+    Column, Row, button, checkbox, column, container, row, scrollable, space, text,
+};
 use iced::{Alignment, Element, Length};
 
 use super::style;
@@ -10,71 +12,77 @@ use crate::app::Message;
 use crate::model::{Amount, Invoice};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Filter {
-    #[default]
-    All,
-    Unpaid,
-}
-
-/// Une facture « à encaisser » : facture (pas un avoir), non annulée, non réglée.
-fn is_unpaid(i: &Invoice) -> bool {
-    !i.is_credit_note() && !i.is_cancelled() && i.paid_on.is_none()
-}
-
-/// Chiffre d'affaires du mois de `today` : factures moins avoirs. Une facture
-/// remplacée par une autre (ancien mode LibreOsteo, sans avoir) ne compte pas.
-fn month_total(invoices: &[Invoice], today: NaiveDate) -> Amount {
-    invoices
-        .iter()
-        .filter(|i| !i.is_replaced())
-        .filter(|i| i.date.year() == today.year() && i.date.month() == today.month())
-        .map(|i| i.amount)
-        .sum()
-}
+pub use crate::invoicing::Filter;
+use crate::invoicing::{PeriodKind, Selection, is_unpaid, total};
+use crate::ui::calendar::{self, Calendar};
 
 pub fn view<'a>(
     c: &'static Colors,
     invoices: &'a [Invoice],
-    filter: Filter,
+    selection: &Selection,
+    calendar: &Calendar,
     confirm_cancel: Option<i64>,
 ) -> Element<'a, Message> {
     let today = Local::now().date_naive();
-    // Chiffre d'affaires du mois : factures moins avoirs, datés de ce mois-ci.
-    let month_total = month_total(invoices, today);
+    let filter = selection.filter;
+    let shown: Vec<&Invoice> = selection.apply(invoices);
+    let period_total = total(&shown);
+    // « À encaisser » : toutes périodes confondues.
     let unpaid: Vec<&Invoice> = invoices.iter().filter(|i| is_unpaid(i)).collect();
     let unpaid_total: Amount = unpaid.iter().map(|i| i.amount).sum();
 
     let stats = row![
-        stat(c, "Facturé ce mois-ci", month_total.to_string()),
         stat(
             c,
-            "À encaisser",
+            "Total de la période",
+            format!("{period_total} · {} pièce(s)", shown.len())
+        ),
+        stat(
+            c,
+            "À encaisser (toutes périodes)",
             format!("{unpaid_total} · {} facture(s)", unpaid.len())
         ),
     ]
     .spacing(16);
 
-    let filters = Row::with_children(
-        [(Filter::All, "Toutes"), (Filter::Unpaid, "À encaisser")].map(|(f, label)| {
-            button(text(label).size(13))
-                .padding([8, 12])
-                .style(style::choice(c, filter == f))
-                .on_press(Message::InvoiceFilter(f))
-                .into()
-        }),
-    )
-    .spacing(6);
+    let period = period_bar(c, selection, calendar, today);
 
-    let shown: Vec<&Invoice> = invoices
-        .iter()
-        .filter(|i| filter == Filter::All || is_unpaid(i))
-        .collect();
+    let filters = row![
+        Row::with_children(
+            [(Filter::All, "Toutes"), (Filter::Unpaid, "À encaisser")].map(|(f, label)| {
+                button(text(label).size(13))
+                    .padding([8, 12])
+                    .style(style::choice(c, filter == f))
+                    .on_press(Message::InvoiceFilter(f))
+                    .into()
+            })
+        )
+        .spacing(6),
+        checkbox(selection.cashed_only)
+            .label("Uniquement les encaissements")
+            .on_toggle(Message::CashedOnly)
+            .size(16)
+            .text_size(13),
+        space::horizontal(),
+        button(text("Exporter en CSV").size(13))
+            .padding([8, 12])
+            .style(style::secondary_button(c))
+            .on_press(Message::ExportCsv { anonymized: false }),
+        button(text("Exporter en CSV anonymisé").size(13))
+            .padding([8, 12])
+            .style(style::secondary_button(c))
+            .on_press(Message::ExportCsv { anonymized: true }),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
 
     let list: Element<'a, Message> = if shown.is_empty() {
-        text(match filter {
-            Filter::All => "Aucune facture pour l'instant. On facture depuis une consultation.",
-            Filter::Unpaid => "Tout est encaissé.",
+        text(if invoices.is_empty() {
+            "Aucune facture pour l'instant. On facture depuis une consultation."
+        } else if filter == Filter::Unpaid {
+            "Tout est encaissé sur cette période."
+        } else {
+            "Aucune facture sur cette période."
         })
         .color(c.muted)
         .into()
@@ -118,6 +126,7 @@ pub fn view<'a>(
         container(
             column![
                 text("Factures").size(22).font(BOLD).color(c.text),
+                period,
                 stats,
                 filters,
                 container(list)
@@ -132,6 +141,66 @@ pub fn view<'a>(
     )
     .height(Length::Fill)
     .into()
+}
+
+/// Mois / Année / Personnalisée, puis ‹ titre › ou le calendrier.
+fn period_bar<'a>(
+    c: &'static Colors,
+    selection: &Selection,
+    cal: &Calendar,
+    today: NaiveDate,
+) -> Element<'a, Message> {
+    let p = selection.period;
+    let kinds = Row::with_children(PeriodKind::ALL.map(|kind| {
+        // « Personnalisée » est aussi actif pendant le choix des dates.
+        let active = p.kind == kind || (kind == PeriodKind::Custom && cal.open);
+        button(text(kind.label()).size(13))
+            .padding([8, 12])
+            .style(style::choice(c, active))
+            .on_press(Message::InvoicePeriodKind(kind))
+            .into()
+    }))
+    .spacing(6);
+    let small = |label: &'a str, message: Message| {
+        button(text(label).size(13))
+            .padding([8, 12])
+            .style(style::secondary_button(c))
+            .on_press(message)
+    };
+    let mut bar = row![kinds].spacing(16).align_y(Alignment::Center);
+    bar = if p.kind == PeriodKind::Custom {
+        let arrow = if cal.open { "▴" } else { "▾" };
+        bar.push(small_owned(
+            c,
+            format!("{} {arrow}", p.title(today)),
+            Message::Calendar(calendar::CalendarMessage::Toggle),
+        ))
+    } else {
+        bar.push(
+            row![
+                small("‹", Message::InvoicePeriodShift(-1)),
+                text(p.title(today)).font(SEMIBOLD).color(c.text),
+                small("›", Message::InvoicePeriodShift(1)),
+                small("Aujourd'hui", Message::InvoicePeriodToday),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+    };
+    let mut col = column![bar].spacing(12);
+    if cal.open {
+        let current = (p.kind == PeriodKind::Custom).then(|| p.bounds());
+        col = col.push(calendar::view(c, cal, current).map(Message::Calendar));
+    }
+    col.into()
+}
+
+fn small_owned<'a>(c: &'static Colors, label: String, message: Message) -> Element<'a, Message> {
+    button(text(label).size(13))
+        .padding([8, 12])
+        .style(style::secondary_button(c))
+        .on_press(message)
+        .into()
 }
 
 fn stat<'a>(c: &'static Colors, label: &'a str, value: String) -> Element<'a, Message> {
@@ -215,67 +284,4 @@ fn small_button<'a>(c: &'static Colors, label: &'a str, message: Message) -> Ele
         .style(style::secondary_button(c))
         .on_press(message)
         .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::Patient;
-    use crate::model::invoice::{InvoiceKind, Issuer, PatientSnapshot, PaymentMethod, Snapshot};
-
-    fn invoice(id: i64, cents: i64, date: NaiveDate) -> Invoice {
-        Invoice {
-            id: Some(id),
-            practitioner_id: 1,
-            cabinet_id: None,
-            kind: InvoiceKind::Invoice,
-            year: date.year(),
-            sequence: id,
-            date: date.and_hms_opt(10, 0, 0).unwrap(),
-            patient_id: 1,
-            consultation_id: None,
-            amount: Amount(cents),
-            payment_method: PaymentMethod::Card,
-            paid_on: None,
-            cancels: None,
-            cancelled_by: None,
-            cancelled_by_kind: None,
-            snapshot: Snapshot {
-                issuer: Issuer::default(),
-                patient: PatientSnapshot::from(&Patient::new("Martin", "Léa", date)),
-                label: "Consultation".into(),
-                service_date: date,
-                rate: None,
-                original_number: None,
-                replaces: None,
-            },
-        }
-    }
-
-    #[test]
-    fn total_du_mois() {
-        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
-        let annulee = Invoice {
-            cancelled_by: Some(2),
-            cancelled_by_kind: Some(InvoiceKind::CreditNote),
-            ..invoice(1, 6000, today)
-        };
-        let avoir = Invoice {
-            kind: InvoiceKind::CreditNote,
-            cancels: Some(1),
-            ..invoice(2, -6000, today)
-        };
-        let remplacee = Invoice {
-            cancelled_by: Some(4),
-            cancelled_by_kind: Some(InvoiceKind::Invoice),
-            ..invoice(3, 5000, today)
-        };
-        let remplacante = Invoice {
-            cancels: Some(3),
-            ..invoice(4, 5500, today)
-        };
-        let ancienne = invoice(5, 4000, NaiveDate::from_ymd_opt(2026, 10, 1).unwrap());
-        let total = month_total(&[annulee, avoir, remplacee, remplacante, ancienne], today);
-        assert_eq!(total, Amount(5500));
-    }
 }

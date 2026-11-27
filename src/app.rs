@@ -23,6 +23,7 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
 use crate::import::{self, ImportOptions, ImportPlan};
+use crate::invoicing::{self, Filter, InvoicePeriod, PeriodKind, Selection};
 use crate::model::consultation::{Kind, Visit};
 use crate::model::document::{self, Document, DocumentFile};
 use crate::model::image::{ImageFormat, StoredImage};
@@ -35,12 +36,12 @@ use crate::theme::ThemeName;
 use crate::ui;
 use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
 use crate::ui::billing::{Billing, BillingMessage, InvoiceDraft};
+use crate::ui::calendar::{Calendar, CalendarMessage};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::dashboard::{Dashboard, DashboardMessage};
 use crate::ui::document_form::{DocumentForm, DocumentMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
 use crate::ui::import_view::{ImportMessage, ImportScreen};
-use crate::ui::invoices_view::Filter;
 use crate::ui::patient_form::{FormMessage, PatientForm};
 use crate::ui::patient_view::{Dossier, Tab};
 use crate::ui::profile_view::{
@@ -135,6 +136,17 @@ pub enum Message {
     Settings(SettingsMessage),
     // Page « Factures ».
     InvoiceFilter(Filter),
+    InvoicePeriodKind(PeriodKind),
+    /// Mois / année précédent (-1) ou suivant (+1).
+    InvoicePeriodShift(i32),
+    InvoicePeriodToday,
+    Calendar(CalendarMessage),
+    /// Case « Uniquement les encaissements ».
+    CashedOnly(bool),
+    ExportCsv {
+        anonymized: bool,
+    },
+    CsvSaveTo(Option<PathBuf>, bool),
     OpenInvoicePdf(i64),
     MarkInvoicePaid(i64),
     AskCancelInvoice(i64),
@@ -232,7 +244,10 @@ pub struct Osteo {
     invoices: Vec<Invoice>,
     /// Facture en préparation pour la consultation ouverte.
     invoice_draft: Option<InvoiceDraft>,
-    invoice_filter: Filter,
+    /// Période et filtres de la page Factures.
+    invoice_selection: Selection,
+    /// Calendrier de la période personnalisée.
+    calendar: Calendar,
     /// Facture dont on demande confirmation de l'annulation.
     confirm_cancel: Option<i64>,
     /// Date de la dernière sauvegarde automatique et nombre conservé.
@@ -305,7 +320,8 @@ impl Osteo {
             settings_form: None,
             invoices: Vec::new(),
             invoice_draft: None,
-            invoice_filter: Filter::default(),
+            invoice_selection: Selection::new(Local::now().date_naive()),
+            calendar: Calendar::new(Local::now().date_naive()),
             confirm_cancel: None,
             last_backup: None,
             backup_count: 0,
@@ -582,7 +598,62 @@ impl Osteo {
                 }
             }
 
-            Message::InvoiceFilter(filter) => self.invoice_filter = filter,
+            Message::InvoiceFilter(filter) => self.invoice_selection.set_filter(filter),
+            Message::InvoicePeriodKind(kind) => {
+                let today = Local::now().date_naive();
+                let s = &mut self.invoice_selection;
+                match kind {
+                    PeriodKind::Month => {
+                        s.period = InvoicePeriod::month(today);
+                        self.calendar.open = false;
+                    }
+                    PeriodKind::Year => {
+                        s.period = InvoicePeriod::year(today);
+                        self.calendar.open = false;
+                    }
+                    // La période ne change qu'une fois les deux jours choisis.
+                    PeriodKind::Custom => self.calendar.open_at(s.period.bounds().0),
+                }
+            }
+            Message::InvoicePeriodShift(steps) => {
+                let s = &mut self.invoice_selection;
+                s.period = s.period.shift(steps);
+            }
+            Message::InvoicePeriodToday => {
+                let today = Local::now().date_naive();
+                let s = &mut self.invoice_selection;
+                s.period = match s.period.kind {
+                    PeriodKind::Year => InvoicePeriod::year(today),
+                    _ => InvoicePeriod::month(today),
+                };
+                self.calendar.open = false;
+            }
+            Message::Calendar(message) => {
+                if let Some((start, end)) = self.calendar.update(message) {
+                    self.invoice_selection.period = InvoicePeriod::custom(start, end);
+                }
+            }
+            Message::CashedOnly(on) => self.invoice_selection.set_cashed_only(on),
+            Message::ExportCsv { anonymized } => {
+                if self.invoice_selection.apply(&self.invoices).is_empty() {
+                    self.notice = Some("Aucune facture à exporter sur cette période.".into());
+                    return Task::none();
+                }
+                let suffix = if anonymized { " anonymisé" } else { "" };
+                let name = format!(
+                    "Factures {}{suffix}.csv",
+                    self.invoice_selection.period.file_stamp()
+                );
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Exporter les factures")
+                    .set_file_name(name)
+                    .add_filter("Tableur (CSV)", &["csv"]);
+                return Task::perform(dialog.save_file(), move |file| {
+                    Message::CsvSaveTo(file.map(|f| f.path().to_path_buf()), anonymized)
+                });
+            }
+            Message::CsvSaveTo(None, _) => {}
+            Message::CsvSaveTo(Some(path), anonymized) => self.write_csv(path, anonymized),
             Message::OpenInvoicePdf(id) => self.open_invoice_pdf(id),
             Message::MarkInvoicePaid(id) => {
                 let method = self.invoice(id).map(|i| i.payment_method);
@@ -1231,7 +1302,18 @@ impl Osteo {
             DashboardMessage::Next => d.anchor = d.period.shift(d.anchor, 1),
             DashboardMessage::Today => d.anchor = Local::now().date_naive(),
             DashboardMessage::ShowUnpaid => {
-                self.invoice_filter = Filter::Unpaid;
+                // Toutes les factures à encaisser, même anciennes : de la plus
+                // ancienne jusqu'à aujourd'hui.
+                let today = Local::now().date_naive();
+                let oldest = self
+                    .invoices
+                    .iter()
+                    .filter(|i| invoicing::is_unpaid(i))
+                    .map(|i| i.date.date())
+                    .min()
+                    .unwrap_or(today);
+                self.invoice_selection.period = InvoicePeriod::custom(oldest, today);
+                self.invoice_selection.set_filter(Filter::Unpaid);
                 return self.update(Message::Navigate(Page::Invoices));
             }
             DashboardMessage::Toggle(list) => {
@@ -1855,6 +1937,27 @@ impl Osteo {
         }
     }
 
+    // ───────────────────────── Export CSV ─────────────────────────
+
+    /// Écrit l'export CSV de la sélection actuelle. Le fichier est d'abord
+    /// écrit à côté, puis renommé : jamais de fichier à moitié écrit.
+    fn write_csv(&mut self, mut path: PathBuf, anonymized: bool) {
+        if path.extension().is_none() {
+            path.set_extension("csv");
+        }
+        let rows = self.invoice_selection.apply(&self.invoices);
+        let content = invoicing::csv::to_csv(&rows, &self.invoices, anonymized);
+        let tmp = path.with_extension("csv.tmp");
+        let result = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &path));
+        match result {
+            Ok(()) => self.notice = Some(format!("Export enregistré : {}", path.display())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.error = Some(format!("Export impossible : {e}"));
+            }
+        }
+    }
+
     // ───────────────────────── Import ─────────────────────────
 
     fn update_import(&mut self, message: ImportMessage) -> Task<Message> {
@@ -2026,7 +2129,8 @@ impl Osteo {
             Page::Invoices => ui::invoices_view::view(
                 colors,
                 &self.invoices,
-                self.invoice_filter,
+                &self.invoice_selection,
+                &self.calendar,
                 self.confirm_cancel,
             ),
             Page::Settings if self.import.is_some() => match &self.import {
@@ -2461,7 +2565,7 @@ mod tests {
         // « Factures à encaisser » mène aux factures impayées.
         let _ = app.update(Message::Dashboard(DashboardMessage::ShowUnpaid));
         assert_eq!(app.page, Page::Invoices);
-        assert_eq!(app.invoice_filter, Filter::Unpaid);
+        assert_eq!(app.invoice_selection.filter, Filter::Unpaid);
     }
 
     #[test]
@@ -3441,5 +3545,124 @@ mod tests {
         let text = stored(&app)[0].text(TextField::Anamnesis).to_string();
         assert_eq!(text, "Douleur lombaire\ndepuis 3 jours\nMieux ce matin.");
         assert!(!text.contains('<') && !text.contains("&nbsp;"));
+    }
+
+    // ─────────────────────── Factures : période et export ───────────────────────
+
+    /// Une application avec trois factures émises aujourd'hui : une réglée,
+    /// deux à encaisser.
+    fn app_with_invoices() -> Osteo {
+        let mut app = app();
+        configure(&mut app);
+        for _ in 0..3 {
+            bill_new_consultation(&mut app);
+        }
+        for i in app.invoices.clone().iter().skip(1) {
+            app.db
+                .set_payment(i.id.unwrap(), i.payment_method, None)
+                .unwrap();
+        }
+        app.reload_invoices();
+        let _ = app.update(Message::Navigate(Page::Invoices));
+        app
+    }
+
+    #[test]
+    fn factures_periode() {
+        let mut app = app_with_invoices();
+        let today = Local::now().date_naive();
+        let s = &app.invoice_selection;
+        assert_eq!(s.period.kind, PeriodKind::Month);
+        assert!(s.period.contains(today));
+        assert_eq!(s.apply(&app.invoices).len(), 3);
+
+        let _ = app.update(Message::InvoicePeriodShift(-1));
+        assert!(!app.invoice_selection.period.contains(today));
+        assert!(app.invoice_selection.apply(&app.invoices).is_empty());
+        let _ = app.update(Message::InvoicePeriodToday);
+        assert!(app.invoice_selection.period.contains(today));
+
+        let _ = app.update(Message::InvoicePeriodKind(PeriodKind::Year));
+        assert_eq!(app.invoice_selection.period.kind, PeriodKind::Year);
+
+        // Personnalisée : le calendrier s'ouvre, la période change au 2e clic.
+        let _ = app.update(Message::InvoicePeriodKind(PeriodKind::Custom));
+        assert!(app.calendar.open);
+        assert_eq!(app.invoice_selection.period.kind, PeriodKind::Year);
+        let yesterday = today.pred_opt().unwrap();
+        let _ = app.update(Message::Calendar(CalendarMessage::Pick(today)));
+        let _ = app.update(Message::Calendar(CalendarMessage::Pick(yesterday)));
+        assert!(!app.calendar.open);
+        assert_eq!(
+            app.invoice_selection.period,
+            InvoicePeriod::custom(yesterday, today)
+        );
+        assert_eq!(app.invoice_selection.apply(&app.invoices).len(), 3);
+    }
+
+    #[test]
+    fn factures_filtres_exclusifs() {
+        let mut app = app_with_invoices();
+        let _ = app.update(Message::InvoiceFilter(Filter::Unpaid));
+        assert_eq!(app.invoice_selection.apply(&app.invoices).len(), 2);
+        let _ = app.update(Message::CashedOnly(true));
+        assert_eq!(app.invoice_selection.filter, Filter::All);
+        assert_eq!(
+            app.invoice_selection.apply(&app.invoices).len(),
+            1,
+            "seule la réglée"
+        );
+        let _ = app.update(Message::InvoiceFilter(Filter::Unpaid));
+        assert!(!app.invoice_selection.cashed_only);
+    }
+
+    #[test]
+    fn factures_export_csv() {
+        let mut app = app_with_invoices();
+        let dir = app.dirs.backups.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Sans extension : « .csv » est ajouté ; pas de fichier temporaire restant.
+        let _ = app.update(Message::CsvSaveTo(Some(dir.join("novembre")), false));
+        let path = dir.join("novembre.csv");
+        let written = std::fs::read_to_string(&path).unwrap();
+        let rows = app.invoice_selection.apply(&app.invoices);
+        assert_eq!(written, invoicing::csv::to_csv(&rows, &app.invoices, false));
+        assert!(!dir.join("novembre.csv.tmp").exists());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Export enregistré"))
+        );
+
+        // Anonymisé : le nom du patient n'apparaît pas.
+        let name = app.invoices[0].snapshot.patient.family_name.clone();
+        assert!(written.contains(&name));
+        let _ = app.update(Message::CsvSaveTo(Some(dir.join("anonyme.csv")), true));
+        let anonymous = std::fs::read_to_string(dir.join("anonyme.csv")).unwrap();
+        assert!(!anonymous.contains(&name));
+        assert!(anonymous.contains("Patient 001"));
+
+        // Période vide : rien à exporter.
+        app.notice = None;
+        let _ = app.update(Message::InvoicePeriodShift(-1));
+        let _ = app.update(Message::ExportCsv { anonymized: false });
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Aucune facture à exporter sur cette période.")
+        );
+    }
+
+    #[test]
+    fn factures_a_encaisser_depuis_le_tableau_de_bord() {
+        let mut app = app_with_invoices();
+        let _ = app.update(Message::InvoicePeriodShift(-1));
+        let _ = app.update(Message::Dashboard(DashboardMessage::ShowUnpaid));
+        assert_eq!(app.invoice_selection.filter, Filter::Unpaid);
+        assert_eq!(
+            app.invoice_selection.apply(&app.invoices).len(),
+            2,
+            "toutes les impayées, même hors du mois choisi"
+        );
     }
 }
