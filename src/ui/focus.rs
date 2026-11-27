@@ -1,0 +1,161 @@
+//! Tab et Maj+Tab : passer d'un champ de saisie à l'autre.
+//!
+//! Iced sait déjà donner le focus au champ suivant (`focus_next`), mais ne
+//! boucle pas : après le dernier champ, plus rien n'a le focus. On écrit donc
+//! notre propre « opération » sur l'arbre des widgets :
+//! 1. compter les champs focalisables et repérer celui qui a le focus ;
+//! 2. parcourir à nouveau l'arbre et donner le focus au bon champ.
+//!
+//! Seuls les champs de saisie (`text_input`, `text_editor`) sont
+//! focalisables dans Iced : ce sont exactement les « zones où écrire ».
+//! L'ordre est celui de l'affichage, sans rien à déclarer écran par écran.
+
+use iced::advanced::widget::operation::focusable::{Count, Focusable, count};
+use iced::advanced::widget::operation::{self, Operation};
+use iced::advanced::widget::{Id, operate};
+use iced::keyboard::{self, Key, key::Named};
+use iced::{Event, Rectangle, Task, event, window};
+
+use crate::app::Message;
+
+/// L'index du champ qui doit recevoir le focus, parmi `total` champs.
+/// `None` : aucun champ à l'écran.
+pub fn next_index(focused: Option<usize>, total: usize, forward: bool) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    Some(match (focused, forward) {
+        (None, true) => 0,
+        (None, false) => total - 1,
+        // `% total` : après le dernier, on revient au premier.
+        (Some(i), true) => (i + 1) % total,
+        (Some(i), false) => (i + total - 1) % total,
+    })
+}
+
+/// Seconde passe : seul le champ numéro `target` garde (ou prend) le focus.
+struct FocusAt {
+    target: Option<usize>,
+    current: usize,
+}
+
+impl Operation for FocusAt {
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if Some(self.current) == self.target {
+            state.focus();
+        } else {
+            state.unfocus();
+        }
+        self.current += 1;
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+}
+
+fn forward(count: Count) -> FocusAt {
+    FocusAt {
+        target: next_index(count.focused, count.total, true),
+        current: 0,
+    }
+}
+
+fn backward(count: Count) -> FocusAt {
+    FocusAt {
+        target: next_index(count.focused, count.total, false),
+        current: 0,
+    }
+}
+
+/// Donne le focus au champ suivant (`forward`) ou précédent, en bouclant.
+pub fn cycle<T: Send + 'static>(forward_: bool) -> Task<T> {
+    // `then` attend une fonction simple (pas de variable capturée) : d'où
+    // les deux fonctions `forward` et `backward`.
+    let next: fn(Count) -> FocusAt = if forward_ { forward } else { backward };
+    operate(operation::then(count(), next)).discard()
+}
+
+/// Traduit une touche en message : Tab → suivant, Maj+Tab → précédent.
+///
+/// Le statut de l'événement est ignoré exprès : aucun champ d'Iced n'insère
+/// de tabulation, et un champ qui « capturerait » la touche ne doit pas
+/// empêcher de changer de champ.
+pub fn key_to_message(
+    event: Event,
+    _status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Tab),
+            modifiers,
+            ..
+        }) => Some(if modifiers.shift() {
+            Message::FocusPrevious
+        } else {
+            Message::FocusNext
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{Location, Modifiers, key::Physical};
+
+    #[test]
+    fn champ_suivant_et_precedent_en_boucle() {
+        assert_eq!(next_index(None, 0, true), None);
+        assert_eq!(next_index(None, 5, true), Some(0));
+        assert_eq!(next_index(None, 5, false), Some(4));
+        assert_eq!(next_index(Some(1), 5, true), Some(2));
+        assert_eq!(
+            next_index(Some(4), 5, true),
+            Some(0),
+            "après le dernier : le premier"
+        );
+        assert_eq!(
+            next_index(Some(0), 5, false),
+            Some(4),
+            "avant le premier : le dernier"
+        );
+        assert_eq!(next_index(Some(0), 1, true), Some(0));
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn touches_reconnues() {
+        let tab = Key::Named(Named::Tab);
+        for status in [event::Status::Ignored, event::Status::Captured] {
+            let msg = key_to_message(
+                press(tab.clone(), Modifiers::empty()),
+                status,
+                window::Id::unique(),
+            );
+            assert!(matches!(msg, Some(Message::FocusNext)));
+            let msg = key_to_message(
+                press(tab.clone(), Modifiers::SHIFT),
+                status,
+                window::Id::unique(),
+            );
+            assert!(matches!(msg, Some(Message::FocusPrevious)));
+        }
+        let enter = press(Key::Named(Named::Enter), Modifiers::empty());
+        assert!(key_to_message(enter, event::Status::Ignored, window::Id::unique()).is_none());
+        let a = press(Key::Character("a".into()), Modifiers::empty());
+        assert!(key_to_message(a, event::Status::Ignored, window::Id::unique()).is_none());
+    }
+}

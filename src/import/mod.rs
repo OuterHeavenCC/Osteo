@@ -9,6 +9,7 @@
 //! Ce module ne dépend pas de l'interface : il se teste seul. Il y a un
 //! fichier par logiciel source (`libreosteo.rs` pour commencer).
 
+pub mod html;
 pub mod libreosteo;
 #[cfg(test)]
 pub mod test_base;

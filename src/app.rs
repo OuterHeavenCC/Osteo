@@ -154,6 +154,9 @@ pub enum Message {
     DismissError,
     /// L'utilisateur ferme la fenêtre.
     CloseRequested,
+    /// Tab / Maj+Tab : champ de saisie suivant ou précédent.
+    FocusNext,
+    FocusPrevious,
 }
 
 /// Les dossiers où l'application écrit des fichiers.
@@ -342,7 +345,8 @@ impl Osteo {
             Subscription::none()
         };
         let close = iced::window::close_requests().map(|_| Message::CloseRequested);
-        Subscription::batch([autosave, close])
+        let tab = iced::event::listen_with(ui::focus::key_to_message);
+        Subscription::batch([autosave, close, tab])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -607,6 +611,8 @@ impl Osteo {
                 self.error = None;
                 self.notice = None;
             }
+            Message::FocusNext => return ui::focus::cycle(true),
+            Message::FocusPrevious => return ui::focus::cycle(false),
             Message::CloseRequested => {
                 // Dernière chance d'enregistrer avant de quitter.
                 self.close_editor();
@@ -3382,5 +3388,58 @@ mod tests {
         assert_eq!(app.selected, Some(patient));
         assert_eq!(app.tab, Tab::Consultations);
         assert_eq!(app.editor.as_ref().and_then(|e| e.id()), Some(consultation));
+    }
+
+    // ─────────────────────── Tab / Maj+Tab ───────────────────────
+
+    #[test]
+    fn tab_ne_change_rien_d_autre_que_le_focus() {
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        let (page, selected, editor) = (
+            app.page,
+            app.selected,
+            app.editor.as_ref().and_then(|e| e.id()),
+        );
+        let _ = app.update(Message::FocusNext);
+        let _ = app.update(Message::FocusPrevious);
+        assert_eq!(app.page, page);
+        assert_eq!(app.selected, selected);
+        assert_eq!(app.editor.as_ref().and_then(|e| e.id()), editor);
+    }
+
+    #[test]
+    fn consultation_importee_modifiable_sans_balises() {
+        let mut app = empty_app();
+        let base = libreosteo_base("html", 2026);
+        base.exec(
+            "UPDATE libreosteoweb_examination SET status = 0,
+                reason_description = '<div>Douleur lombaire<br>depuis 3&nbsp;jours</div>'
+             WHERE reason = 'Lombalgie'",
+            &[],
+        );
+        import_until_summary(&mut app, &base);
+        let _ = app.update(Message::Import(ImportMessage::Confirm));
+        let lea = app
+            .patients
+            .iter()
+            .find(|p| p.family_name == "Martin")
+            .unwrap()
+            .id
+            .unwrap();
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::PatientSelected(lea));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        // La consultation en cours est rouverte : on ajoute une phrase à la fin.
+        let _ = app.update(Message::Editor(EditorMessage::Edit(
+            TextField::Anamnesis,
+            Action::Move(iced::widget::text_editor::Motion::DocumentEnd),
+        )));
+        type_text(&mut app, TextField::Anamnesis, "\nMieux ce matin.");
+        let _ = app.update(Message::Autosave);
+
+        let text = stored(&app)[0].text(TextField::Anamnesis).to_string();
+        assert_eq!(text, "Douleur lombaire\ndepuis 3 jours\nMieux ce matin.");
+        assert!(!text.contains('<') && !text.contains("&nbsp;"));
     }
 }

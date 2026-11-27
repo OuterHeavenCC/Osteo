@@ -153,6 +153,12 @@ fn uri_escape(path: &str) -> String {
 struct Rec(HashMap<&'static str, String>);
 
 impl Rec {
+    /// Un texte libre saisi dans l'éditeur visuel de LibreOsteo : son HTML
+    /// éventuel est converti en texte simple.
+    fn rich(&self, column: &str) -> String {
+        super::html::to_text(&self.text(column))
+    }
+
     fn text(&self, column: &str) -> String {
         self.0
             .get(column)
@@ -621,12 +627,12 @@ impl<'a> Reader<'a> {
             p.email = rec.text("email");
             p.phone = rec.text("phone");
             p.mobile_phone = rec.text("mobile_phone");
-            p.job = rec.text("job");
-            p.hobbies = rec.text("hobbies");
+            p.job = rec.rich("job");
+            p.hobbies = rec.rich("hobbies");
             p.smoker = matches!(rec.text("smoker").as_str(), "1" | "true" | "True");
             p.sex = Sex::from_code(&rec.text("sex"));
             p.laterality = Laterality::from_code(&rec.text("laterality"));
-            p.important_info = rec.text("important_info");
+            p.important_info = rec.rich("important_info");
             if let Some(list) = children.get(&id) {
                 if !p.important_info.is_empty() {
                     p.important_info.push_str("\n\n");
@@ -634,12 +640,12 @@ impl<'a> Reader<'a> {
                 p.important_info
                     .push_str(&format!("Enfants : {}", list.join(", ")));
             }
-            p.current_treatment = rec.text("current_treatment");
-            p.surgical_history = rec.text("surgical_history");
-            p.medical_history = rec.text("medical_history");
-            p.family_history = rec.text("family_history");
-            p.trauma_history = rec.text("trauma_history");
-            p.medical_reports = rec.text("medical_reports");
+            p.current_treatment = rec.rich("current_treatment");
+            p.surgical_history = rec.rich("surgical_history");
+            p.medical_history = rec.rich("medical_history");
+            p.family_history = rec.rich("family_history");
+            p.trauma_history = rec.rich("trauma_history");
+            p.medical_reports = rec.rich("medical_reports");
             p.consent_date = rec.date("consent");
             if let Some(created) = rec.date("creation_date") {
                 p.created_at = created;
@@ -681,7 +687,7 @@ impl<'a> Reader<'a> {
                 .unwrap_or_default();
             comments.entry(exam).or_default().push(format!(
                 "Commentaire{when}{author} : {}",
-                rec.text("comment")
+                rec.rich("comment")
             ));
         }
 
@@ -741,7 +747,7 @@ impl<'a> Reader<'a> {
             } else {
                 Status::Closed
             };
-            c.reason = rec.text("reason");
+            c.reason = rec.rich("reason");
             for (field, column) in [
                 (TextField::Anamnesis, "reason_description"),
                 (TextField::GeneralState, "general_state"),
@@ -755,7 +761,7 @@ impl<'a> Reader<'a> {
                 (TextField::Treatment, "treatments"),
                 (TextField::Conclusion, "conclusion"),
             ] {
-                c.set_text(field, rec.text(column));
+                c.set_text(field, rec.rich(column));
             }
             if let Some(list) = comments.get(&id) {
                 let mut conclusion = c.text(TextField::Conclusion).to_string();
@@ -1202,7 +1208,7 @@ impl<'a> Reader<'a> {
                 fields: DocumentFields {
                     name: name.trim().to_string(),
                     date,
-                    description: doc.text("notes"),
+                    description: doc.rich("notes"),
                 },
                 file,
                 added_by,
@@ -1633,5 +1639,70 @@ mod tests {
         let kinds: Vec<WarningKind> = plan.warnings.iter().map(|w| w.kind).collect();
         assert!(kinds.contains(&WarningKind::MissingDocumentFile));
         assert!(kinds.contains(&WarningKind::DocumentRejected));
+    }
+
+    #[test]
+    fn textes_html_convertis() {
+        let (base, [lea, ..]) = sample();
+        base.exec(
+            "UPDATE libreosteoweb_patient SET medical_history = '<div>Appendicectomie<br>en 2010</div>',
+                important_info = '<b>Allergie</b> &agrave; la p&eacute;nicilline', address_city = 'Lyon<b>'
+             WHERE id = ?1",
+            &[&lea],
+        );
+        base.exec(
+            "UPDATE libreosteoweb_examination SET reason = 'Lombalgie&nbsp;aigu&euml;',
+                reason_description = '<div>Douleur lombaire<br>depuis 3&nbsp;jours</div><ul><li>Pire le matin</li></ul>'
+             WHERE id = 1",
+            &[],
+        );
+        base.exec(
+            "UPDATE libreosteoweb_examinationcomment SET comment = '<p>Rappel&nbsp;: mieux</p>'",
+            &[],
+        );
+        base.document(lea, 1, "Radio", "documents/radio.pdf", Some(b"%PDF-1.7"));
+        base.exec(
+            "UPDATE libreosteoweb_document SET notes = '<div>Face<br>profil</div>'",
+            &[],
+        );
+        let f = base.invoice(&InvoiceRow {
+            content_invoice: "<b>Séance</b>",
+            ..Default::default()
+        });
+        base.link_invoice(1, f);
+
+        let plan = analyze(base.path()).unwrap();
+        let p = &plan
+            .patients
+            .iter()
+            .find(|p| p.source_id == lea)
+            .unwrap()
+            .patient;
+        assert_eq!(p.medical_history, "Appendicectomie\nen 2010");
+        assert!(p.important_info.starts_with("Allergie à la pénicilline"));
+        assert_eq!(
+            p.address_city, "Lyon<b>",
+            "les adresses ne sont pas converties"
+        );
+        let c = &plan
+            .consultations
+            .iter()
+            .find(|c| c.source_id == 1)
+            .unwrap()
+            .consultation;
+        assert_eq!(c.reason, "Lombalgie aiguë");
+        assert_eq!(
+            c.text(TextField::Anamnesis),
+            "Douleur lombaire\ndepuis 3 jours\n• Pire le matin"
+        );
+        assert!(
+            c.text(TextField::Conclusion)
+                .ends_with("(Camille Dupont) : Rappel : mieux")
+        );
+        assert_eq!(plan.documents[0].fields.description, "Face\nprofil");
+        assert_eq!(
+            plan.invoices[0].snapshot.label, "<b>Séance</b>",
+            "les factures restent figées"
+        );
     }
 }
