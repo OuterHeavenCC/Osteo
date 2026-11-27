@@ -227,7 +227,7 @@ impl Patient {
 }
 
 /// Âge en années révolues à une date donnée (séparé pour être testable).
-fn age_on(birth: NaiveDate, today: NaiveDate) -> i32 {
+pub fn age_on(birth: NaiveDate, today: NaiveDate) -> i32 {
     let mut age = today.year() - birth.year();
     // Anniversaire pas encore passé cette année ? On retire un an.
     if (today.month(), today.day()) < (birth.month(), birth.day()) {

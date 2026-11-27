@@ -175,6 +175,19 @@ impl Consultation {
     }
 }
 
+/// Le résumé d'une consultation, sans ses textes : ce dont le tableau de
+/// bord a besoin, et rien de plus (on évite de charger des milliers
+/// d'anamnèses pour compter des séances).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visit {
+    pub id: i64,
+    pub patient_id: i64,
+    pub date: NaiveDateTime,
+    pub kind: Kind,
+    pub reason: String,
+    pub closed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

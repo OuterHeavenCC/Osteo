@@ -10,6 +10,7 @@ mod backup;
 mod db;
 mod model;
 mod pdf;
+mod stats;
 mod theme;
 mod ui;
 

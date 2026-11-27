@@ -21,16 +21,18 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
-use crate::model::consultation::Kind;
+use crate::model::consultation::{Kind, Visit};
 use crate::model::image::{ImageFormat, StoredImage};
 use crate::model::invoice::{Issuer, PatientSnapshot, Snapshot};
 use crate::model::practitioner::Profile;
 use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
 use crate::pdf;
+use crate::stats;
 use crate::theme::ThemeName;
 use crate::ui;
 use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
 use crate::ui::billing::{Billing, BillingMessage, InvoiceDraft};
+use crate::ui::dashboard::{Dashboard, DashboardMessage};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
 use crate::ui::invoices_view::Filter;
@@ -87,6 +89,8 @@ pub enum Message {
     /// Retour à l'écran de connexion.
     Lock,
     Navigate(Page),
+    /// Page « Tableau de bord ».
+    Dashboard(DashboardMessage),
     SearchChanged(String),
     PatientSelected(i64),
     TabSelected(Tab),
@@ -163,6 +167,9 @@ pub struct Osteo {
     user_menu_open: bool,
     theme: ThemeName,
     page: Page,
+    dashboard: Dashboard,
+    /// Consultations du praticien connecté, en résumé (pour le tableau de bord).
+    visits: Vec<Visit>,
     /// Copie en mémoire de la table `patients` (commune à tous les praticiens).
     patients: Vec<Patient>,
     /// Date de dernière consultation par patient (affichée dans la liste).
@@ -230,6 +237,8 @@ impl Osteo {
             user_menu_open: false,
             theme: ThemeName::default(),
             page: Page::Patients,
+            dashboard: Dashboard::new(Local::now().date_naive()),
+            visits: Vec::new(),
             patients: Vec::new(),
             last_visits: HashMap::new(),
             search: String::new(),
@@ -307,8 +316,12 @@ impl Osteo {
                 {
                     self.profile_form = Some(ProfileForm::new(&session.practitioner));
                 }
+                if page == Page::Dashboard {
+                    self.refresh_dashboard();
+                }
                 self.page = page;
             }
+            Message::Dashboard(message) => return self.update_dashboard(message),
             Message::SearchChanged(query) => self.search = query,
             Message::PatientSelected(id) => {
                 if self.selected != Some(id) {
@@ -602,11 +615,14 @@ impl Osteo {
         }
 
         self.screen = Screen::Main;
-        self.page = Page::Patients;
+        // On arrive sur le tableau de bord : le résumé de l'activité.
+        self.page = Page::Dashboard;
         self.user_menu_open = false;
         self.profile_form = None;
         self.settings_form = None;
         self.reload_invoices();
+        self.dashboard = Dashboard::new(Local::now().date_naive());
+        self.refresh_dashboard();
         self.refresh_image_previews();
         self.selected = None;
         if let Some(id) = self.patients.first().and_then(|p| p.id) {
@@ -879,6 +895,38 @@ impl Osteo {
             }
         }
         Task::none()
+    }
+
+    fn update_dashboard(&mut self, message: DashboardMessage) -> Task<Message> {
+        let d = &mut self.dashboard;
+        match message {
+            DashboardMessage::Period(period) => d.period = period,
+            DashboardMessage::Previous => d.anchor = d.period.shift(d.anchor, -1),
+            DashboardMessage::Next => d.anchor = d.period.shift(d.anchor, 1),
+            DashboardMessage::Today => d.anchor = Local::now().date_naive(),
+            DashboardMessage::ShowUnpaid => {
+                self.invoice_filter = Filter::Unpaid;
+                return self.update(Message::Navigate(Page::Invoices));
+            }
+        }
+        self.recompute_dashboard();
+        Task::none()
+    }
+
+    /// Relit les consultations du praticien, puis recalcule les chiffres.
+    fn refresh_dashboard(&mut self) {
+        let Some(me) = self.practitioner_id() else { return };
+        match self.db.visits_of(me) {
+            Ok(visits) => self.visits = visits,
+            Err(e) => self.error = Some(format!("Lecture des consultations impossible : {e}")),
+        }
+        self.recompute_dashboard();
+    }
+
+    fn recompute_dashboard(&mut self) {
+        let d = &mut self.dashboard;
+        let today = Local::now().date_naive();
+        d.stats = stats::compute(d.period, d.anchor, today, &self.visits, &self.invoices, &self.patients);
     }
 
     /// Les factures du praticien connecté.
@@ -1408,6 +1456,15 @@ impl Osteo {
         let colors = self.theme.colors();
 
         let content: Element<'_, Message> = match self.page {
+            Page::Dashboard => {
+                let today = Local::now().date_naive();
+                // `responsive` donne la largeur disponible : la page choisit
+                // son nombre de colonnes en fonction.
+                iced::widget::responsive(move |size| {
+                    ui::dashboard::view(colors, &self.dashboard, today, size.width).map(Message::Dashboard)
+                })
+                .into()
+            }
             Page::Patients => self.patients_view(),
             Page::Invoices => ui::invoices_view::view(colors, &self.invoices, self.invoice_filter, self.confirm_cancel),
             Page::Settings => match &self.settings_form {
@@ -1704,6 +1761,45 @@ mod tests {
         assert_eq!(invoice.cabinet_id, Some(second));
         assert_eq!(invoice.snapshot.issuer.siret, "12345678900020", "le SIRET de ce cabinet");
         assert_eq!(invoice.snapshot.issuer.address_city, "Villeurbanne");
+    }
+
+    // ─────────────── Tableau de bord ───────────────
+
+    #[test]
+    fn tableau_de_bord_a_la_connexion() {
+        let mut app = app();
+        let id = app.practitioner_id().unwrap();
+        configure(&mut app);
+        // Une séance facturée (réglée sur-le-champ), une autre seulement commencée.
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged("Cervicalgie".into())));
+
+        // On se reconnecte : on arrive sur le tableau de bord, à jour.
+        let _ = app.update(Message::Lock);
+        login(&mut app, id, PASSWORD);
+        assert_eq!(app.page, Page::Dashboard);
+        let s = &app.dashboard.stats;
+        assert_eq!(s.consultations, 2, "les deux séances de ce mois-ci");
+        assert_eq!(s.patients_seen, 1);
+        assert_eq!(s.reasons.len(), 2);
+        assert_eq!(s.todo.in_progress, 1, "la facturation a clôturé la première");
+        assert_eq!(s.todo.unbilled, 0);
+        assert_eq!(s.todo.unpaid, 0);
+        assert!(s.revenue.cents() > 0);
+        assert_eq!(s.cashed, s.revenue);
+
+        // Changer de période recalcule ; l'année dernière est vide.
+        let _ = app.update(Message::Dashboard(DashboardMessage::Period(stats::Period::Year)));
+        let _ = app.update(Message::Dashboard(DashboardMessage::Previous));
+        assert_eq!(app.dashboard.stats.consultations, 0);
+        let _ = app.update(Message::Dashboard(DashboardMessage::Today));
+        assert_eq!(app.dashboard.stats.consultations, 2);
+
+        // « Factures à encaisser » mène aux factures impayées.
+        let _ = app.update(Message::Dashboard(DashboardMessage::ShowUnpaid));
+        assert_eq!(app.page, Page::Invoices);
+        assert_eq!(app.invoice_filter, Filter::Unpaid);
     }
 
     #[test]

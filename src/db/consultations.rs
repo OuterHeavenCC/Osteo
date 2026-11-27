@@ -11,7 +11,7 @@ use rusqlite::types::Value;
 use rusqlite::{Row, params, params_from_iter};
 
 use super::{Db, Result};
-use crate::model::consultation::{Consultation, Kind, Status, TextField};
+use crate::model::consultation::{Consultation, Kind, Status, TextField, Visit};
 
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
@@ -133,6 +133,27 @@ impl Db {
     pub fn delete_consultation(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM consultations WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Toutes les consultations d'un praticien, en résumé (tableau de bord).
+    pub fn visits_of(&self, practitioner_id: i64) -> Result<Vec<Visit>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, patient_id, date, kind, reason, status FROM consultations
+             WHERE practitioner_id = ?1 ORDER BY date",
+        )?;
+        stmt.query_map([practitioner_id], |row| {
+            let kind: String = row.get("kind")?;
+            let status: String = row.get("status")?;
+            Ok(Visit {
+                id: row.get("id")?,
+                patient_id: row.get("patient_id")?,
+                date: row.get("date")?,
+                kind: Kind::from_code(&kind).unwrap_or(Kind::Normal),
+                reason: row.get("reason")?,
+                closed: Status::from_code(&status) == Some(Status::Closed),
+            })
+        })?
+        .collect()
     }
 
     /// Date de la dernière consultation de chaque patient (pour la liste).

@@ -100,6 +100,24 @@ pub fn tag(c: &'static Colors, background: Color) -> impl Fn(&Theme) -> containe
     }
 }
 
+/// Barre d'un graphique (tableau de bord), de la couleur principale.
+pub fn bar(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(c.accent.into()),
+        border: Border::default().rounded(c.shape.radius_small.min(4.0)),
+        ..Default::default()
+    }
+}
+
+/// Rail sur lequel court une barre horizontale.
+pub fn bar_track(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(c.chip.into()),
+        border: Border::default().rounded(c.shape.radius_small.min(4.0)),
+        ..Default::default()
+    }
+}
+
 // ───────────────────────────── Boutons ─────────────────────────────
 
 /// Élément du menu latéral : teinté s'il est actif, grisé au survol.
