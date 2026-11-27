@@ -73,4 +73,24 @@
 #d.payment
 
 #v(1fr)
-#align(right)[Fait à #d.issuer.city, le #d.date]
+
+// Lieu, date, puis tampon et signature superposés (s'ils sont fournis).
+// Les images arrivent en octets dans `sys.inputs.stamp` / `.signature`,
+// leur format dans `d.stamp` / `d.signature` (« png », « jpg » ou « pdf »).
+#align(right, block(width: 9cm)[
+  #align(right)[Fait à #d.issuer.city, le #d.date]
+  #if d.stamp != none or d.signature != none {
+    v(0.2cm)
+    block(width: 100%, height: 3.6cm, {
+      if d.stamp != none {
+        // À gauche s'il y a aussi une signature, sinon à droite.
+        let where = if d.signature != none { left + horizon } else { right + horizon }
+        place(where, image(sys.inputs.stamp, format: d.stamp, width: 5cm, height: 3.4cm, fit: "contain"))
+      }
+      if d.signature != none {
+        // En bas à droite, en chevauchant le tampon.
+        place(right + bottom, image(sys.inputs.signature, format: d.signature, width: 5cm, height: 2.2cm, fit: "contain"))
+      }
+    })
+  }
+])

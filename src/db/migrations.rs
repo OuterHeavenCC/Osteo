@@ -6,14 +6,31 @@
 //!
 //! Règle d'or : **ne jamais modifier une migration déjà livrée**. Pour
 //! changer le schéma, on ajoute une nouvelle entrée à la fin de la liste.
+//!
+//! Une migration est soit du SQL, soit une fonction Rust, quand il faut
+//! transformer des données (lire du JSON, prendre des décisions…).
 
-use rusqlite::Connection;
+use chrono::Local;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 
 use super::Result;
+use crate::model::Amount;
+use crate::model::cabinet::Cabinet;
+use crate::model::practitioner::{Profile, Rate};
+use crate::model::settings::Settings;
 
-pub(super) const MIGRATIONS: &[&str] = &[
+pub(super) enum Migration {
+    Sql(&'static str),
+    /// Un pointeur de fonction (`fn`) : la migration est du code Rust.
+    Code(fn(&Connection) -> Result<()>),
+}
+
+use Migration::{Code, Sql};
+
+pub(super) const MIGRATIONS: &[Migration] = &[
     // 1 — Patients et médecins traitants.
-    "
+    Sql("
     CREATE TABLE doctors (
         id          INTEGER PRIMARY KEY,
         family_name TEXT NOT NULL,
@@ -58,9 +75,9 @@ pub(super) const MIGRATIONS: &[&str] = &[
     );
 
     CREATE INDEX patients_by_name ON patients (family_name COLLATE NOCASE, first_name COLLATE NOCASE);
-    ",
+    "),
     // 2 — Consultations (champs repris de l'« Examination » de LibreOsteo).
-    "
+    Sql("
     CREATE TABLE consultations (
         id            INTEGER PRIMARY KEY,
         patient_id    INTEGER NOT NULL REFERENCES patients(id) ON DELETE RESTRICT,
@@ -83,9 +100,9 @@ pub(super) const MIGRATIONS: &[&str] = &[
     );
 
     CREATE INDEX consultations_by_patient ON consultations (patient_id, date DESC);
-    ",
+    "),
     // 3 — Paramètres du cabinet et facturation.
-    "
+    Sql("
     -- Une seule ligne (id = 1), les paramètres en JSON.
     CREATE TABLE settings (
         id   INTEGER PRIMARY KEY CHECK (id = 1),
@@ -125,8 +142,267 @@ pub(super) const MIGRATIONS: &[&str] = &[
     BEGIN
         SELECT RAISE(ABORT, 'une facture émise ne peut pas être supprimée');
     END;
-    ",
+    "),
+    // 4 — Images (tampon, signature) : immuables, car les factures émises
+    // y font référence par leur numéro.
+    Sql("
+    CREATE TABLE images (
+        id         INTEGER PRIMARY KEY,
+        format     TEXT NOT NULL CHECK (format IN ('png', 'jpg', 'pdf')),
+        data       BLOB NOT NULL,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER images_immutable
+    BEFORE UPDATE ON images
+    BEGIN
+        SELECT RAISE(ABORT, 'une image enregistrée ne peut pas être modifiée');
+    END;
+
+    CREATE TRIGGER images_never_deleted
+    BEFORE DELETE ON images
+    BEGIN
+        SELECT RAISE(ABORT, 'une image enregistrée ne peut pas être supprimée');
+    END;
+    "),
+    // 5 — Plusieurs praticiens et plusieurs cabinets.
+    Code(multi_practitioners),
 ];
+
+/// Schéma de la migration 5 (les données sont reprises par le code).
+const SCHEMA_5: &str = "
+    CREATE TABLE practitioners (
+        id            INTEGER PRIMARY KEY,
+        first_name    TEXT NOT NULL DEFAULT '',
+        family_name   TEXT NOT NULL,
+        password_hash TEXT,                    -- NULL : à définir (reprise)
+        profile       TEXT NOT NULL,           -- JSON : tarifs, préférences…
+        created_at    TEXT NOT NULL
+    );
+
+    CREATE TABLE cabinets (
+        id   INTEGER PRIMARY KEY,
+        data TEXT NOT NULL                     -- JSON : nom, adresse…
+    );
+
+    -- Qui exerce où, avec le SIRET de ce lieu d'exercice.
+    CREATE TABLE memberships (
+        practitioner_id INTEGER NOT NULL REFERENCES practitioners(id) ON DELETE CASCADE,
+        cabinet_id      INTEGER NOT NULL REFERENCES cabinets(id) ON DELETE CASCADE,
+        siret           TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (practitioner_id, cabinet_id)
+    );
+
+    ALTER TABLE consultations ADD COLUMN practitioner_id INTEGER REFERENCES practitioners(id);
+    ALTER TABLE consultations ADD COLUMN cabinet_id INTEGER REFERENCES cabinets(id);
+
+    -- Les factures gagnent un praticien (numérotation propre à chacun) et un
+    -- cabinet. SQLite ne sait pas modifier une contrainte UNIQUE : on recrée
+    -- la table, on y recopie les factures, puis on remplace l'ancienne.
+    CREATE TABLE invoices_v5 (
+        id              INTEGER PRIMARY KEY,
+        kind            TEXT NOT NULL CHECK (kind IN ('invoice', 'credit_note')),
+        practitioner_id INTEGER NOT NULL REFERENCES practitioners(id) ON DELETE RESTRICT,
+        cabinet_id      INTEGER REFERENCES cabinets(id) ON DELETE RESTRICT,
+        year            INTEGER NOT NULL,
+        sequence        INTEGER NOT NULL,
+        date            TEXT NOT NULL,
+        patient_id      INTEGER NOT NULL REFERENCES patients(id) ON DELETE RESTRICT,
+        consultation_id INTEGER REFERENCES consultations(id) ON DELETE RESTRICT,
+        amount_cents    INTEGER NOT NULL,
+        payment_method  TEXT NOT NULL CHECK (payment_method IN ('card', 'cash', 'check', 'transfer')),
+        paid_on         TEXT,
+        cancels         INTEGER UNIQUE REFERENCES invoices_v5(id),
+        snapshot        TEXT NOT NULL,
+        UNIQUE (practitioner_id, year, sequence)
+    );
+";
+
+/// Fin de la migration 5, une fois les factures recopiées.
+const SCHEMA_5_END: &str = "
+    DROP TABLE invoices;
+    ALTER TABLE invoices_v5 RENAME TO invoices;
+
+    CREATE INDEX invoices_by_patient ON invoices (patient_id);
+    CREATE INDEX invoices_by_consultation ON invoices (consultation_id);
+
+    CREATE TRIGGER invoices_immutable
+    BEFORE UPDATE OF kind, practitioner_id, cabinet_id, year, sequence, date, patient_id,
+                     consultation_id, amount_cents, cancels, snapshot ON invoices
+    BEGIN
+        SELECT RAISE(ABORT, 'une facture émise ne peut pas être modifiée');
+    END;
+
+    CREATE TRIGGER invoices_never_deleted
+    BEFORE DELETE ON invoices
+    BEGIN
+        SELECT RAISE(ABORT, 'une facture émise ne peut pas être supprimée');
+    END;
+";
+
+/// Les paramètres tels qu'ils étaient avant la migration 5 : ils mêlaient
+/// praticien, cabinet et réglages globaux. On ne s'en sert que pour la reprise.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LegacySettings {
+    practitioner_family_name: String,
+    practitioner_first_name: String,
+    practitioner_title: String,
+    professional_id_label: String,
+    professional_id: String,
+    siret: String,
+    office_name: String,
+    address_street: String,
+    address_complement: String,
+    address_zipcode: String,
+    address_city: String,
+    phone: String,
+    email: String,
+    rates: Vec<Rate>,
+    default_rate: usize,
+    default_amount: Option<Amount>,
+    default_label: Option<String>,
+    invoice_footer: Option<String>,
+    invoice_start_number: Option<i64>,
+    stamp_image: Option<i64>,
+    signature_image: Option<i64>,
+    theme: Option<String>,
+    backup_dir: String,
+    backup_keep: Option<i64>,
+}
+
+impl LegacySettings {
+    fn profile(&self) -> Profile {
+        let defaults = Profile::default();
+        // Le tout premier format n'avait qu'un tarif unique.
+        let rates = if self.rates.is_empty() {
+            let standard = Rate::standard();
+            vec![Rate {
+                name: standard.name,
+                label: self.default_label.clone().unwrap_or(standard.label),
+                amount: self.default_amount.unwrap_or(standard.amount),
+            }]
+        } else {
+            self.rates.clone()
+        };
+        let non_empty = |value: &str, default: String| {
+            if value.trim().is_empty() { default } else { value.to_string() }
+        };
+        Profile {
+            title: non_empty(&self.practitioner_title, defaults.title),
+            professional_id_label: non_empty(&self.professional_id_label, defaults.professional_id_label),
+            professional_id: self.professional_id.clone(),
+            email: self.email.clone(),
+            rates,
+            default_rate: self.default_rate,
+            invoice_footer: self.invoice_footer.clone().unwrap_or(defaults.invoice_footer),
+            invoice_start_number: self.invoice_start_number.unwrap_or(1),
+            stamp_image: self.stamp_image,
+            signature_image: self.signature_image,
+            theme: self.theme.clone().unwrap_or(defaults.theme),
+            default_cabinet: None,
+        }
+        .normalize()
+    }
+
+    fn cabinet(&self) -> Cabinet {
+        Cabinet {
+            id: None,
+            name: self.office_name.clone(),
+            address_street: self.address_street.clone(),
+            address_complement: self.address_complement.clone(),
+            address_zipcode: self.address_zipcode.clone(),
+            address_city: self.address_city.clone(),
+            phone: self.phone.clone(),
+            email: self.email.clone(),
+        }
+    }
+}
+
+/// Migration 5 : plusieurs praticiens et cabinets, avec reprise des données.
+///
+/// Les anciens paramètres deviennent un premier praticien (sans mot de passe :
+/// il le choisira à sa première connexion) et un premier cabinet, auxquels on
+/// rattache les consultations et factures existantes.
+fn multi_practitioners(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_5)?;
+
+    let json: Option<String> = conn
+        .query_row("SELECT data FROM settings WHERE id = 1", [], |r| r.get(0))
+        .optional()?;
+    let legacy: LegacySettings = json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    let has_invoices: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM invoices)", [], |r| r.get(0))?;
+
+    let mut practitioner_id = None;
+    let mut cabinet_id = None;
+    if !legacy.practitioner_family_name.trim().is_empty() || has_invoices {
+        let mut profile = legacy.profile();
+        let cabinet = legacy.cabinet();
+        if cabinet != Cabinet::default() || has_invoices {
+            conn.execute(
+                "INSERT INTO cabinets (data) VALUES (?1)",
+                [serde_json::to_string(&cabinet).expect("Cabinet se sérialise toujours")],
+            )?;
+            cabinet_id = Some(conn.last_insert_rowid());
+            profile.default_cabinet = cabinet_id;
+        }
+        let family_name = match legacy.practitioner_family_name.trim() {
+            "" => "Praticien",
+            name => name,
+        };
+        conn.execute(
+            "INSERT INTO practitioners (first_name, family_name, password_hash, profile, created_at)
+             VALUES (?1, ?2, NULL, ?3, ?4)",
+            params![
+                legacy.practitioner_first_name.trim(),
+                family_name,
+                serde_json::to_string(&profile).expect("Profile se sérialise toujours"),
+                Local::now().naive_local(),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        practitioner_id = Some(id);
+        if let Some(cabinet_id) = cabinet_id {
+            conn.execute(
+                "INSERT INTO memberships (practitioner_id, cabinet_id, siret) VALUES (?1, ?2, ?3)",
+                params![id, cabinet_id, legacy.siret.trim()],
+            )?;
+        }
+        conn.execute(
+            "UPDATE consultations SET practitioner_id = ?1, cabinet_id = ?2",
+            params![id, cabinet_id],
+        )?;
+    }
+
+    // Recopie des factures (dans l'ordre : un avoir référence une facture
+    // antérieure), rattachées au praticien repris.
+    conn.execute(
+        "INSERT INTO invoices_v5 (id, kind, practitioner_id, cabinet_id, year, sequence, date,
+            patient_id, consultation_id, amount_cents, payment_method, paid_on, cancels, snapshot)
+         SELECT id, kind, ?1, ?2, year, sequence, date, patient_id, consultation_id,
+            amount_cents, payment_method, paid_on, cancels, snapshot
+         FROM invoices ORDER BY id",
+        params![practitioner_id, cabinet_id],
+    )?;
+    conn.execute_batch(SCHEMA_5_END)?;
+
+    // Il ne reste dans les paramètres que les réglages globaux.
+    let settings = Settings {
+        backup_dir: legacy.backup_dir.clone(),
+        backup_keep: legacy.backup_keep.unwrap_or(30),
+        last_practitioner: practitioner_id,
+    };
+    if json.is_some() {
+        conn.execute(
+            "UPDATE settings SET data = ?1 WHERE id = 1",
+            [serde_json::to_string(&settings).expect("Settings se sérialise toujours")],
+        )?;
+    }
+    Ok(())
+}
 
 /// Version du schéma que cette version du logiciel sait lire.
 pub fn current_version() -> i64 {
@@ -134,15 +410,25 @@ pub fn current_version() -> i64 {
 }
 
 pub fn run(conn: &mut Connection) -> Result<()> {
+    run_until(conn, MIGRATIONS.len())
+}
+
+/// Applique les migrations jusqu'à la version `target` incluse (les tests
+/// s'en servent pour fabriquer une base d'une ancienne version).
+pub(super) fn run_until(conn: &mut Connection, target: usize) -> Result<()> {
     // SQLite ne connaît que des entiers signés : on lit un `i64`, puis on le
     // convertit en `usize` (le type des indices de tableau en Rust).
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
     // `skip(current)` saute les migrations déjà appliquées.
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    for (index, migration) in MIGRATIONS.iter().enumerate().take(target).skip(current as usize) {
         // Une transaction par migration : soit tout passe, soit rien.
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+        match migration {
+            Sql(sql) => tx.execute_batch(sql)?,
+            // `&tx` : une `Transaction` s'utilise comme une `Connection`.
+            Code(step) => step(&tx)?,
+        }
         tx.pragma_update(None, "user_version", index as i64 + 1)?;
         tx.commit()?;
     }
@@ -163,5 +449,116 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version as usize, MIGRATIONS.len());
+    }
+
+    /// Une base telle qu'elle était en version 4, avec les paramètres d'un
+    /// praticien unique, une consultation, une facture et son avoir.
+    fn legacy_v4_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_until(&mut conn, 4).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO settings (id, data) VALUES (1, '{"practitioner_family_name":"Dupont",
+                "practitioner_first_name":"Camille","professional_id":"123456789",
+                "siret":"12345678900012","office_name":"Cabinet Bellecour",
+                "address_street":"1 place Bellecour","address_city":"Lyon",
+                "rates":[{"name":"Enfant","label":"Consultation enfant","amount":5000}],
+                "theme":"nord","stamp_image":null,"backup_keep":12}');
+            INSERT INTO patients (id, family_name, first_name, birth_date, created_at)
+                VALUES (1, 'Martin', 'Léa', '1992-03-12', '2026-01-01');
+            INSERT INTO consultations (id, patient_id, date, kind, status)
+                VALUES (1, 1, '2026-11-27 10:00:00', 'normal', 'closed');
+            INSERT INTO invoices (id, kind, year, sequence, date, patient_id, consultation_id,
+                amount_cents, payment_method, paid_on, cancels, snapshot)
+                VALUES (1, 'invoice', 2026, 1, '2026-11-27 10:30:00', 1, 1, 6000, 'card', NULL, NULL, '{}'),
+                       (2, 'credit_note', 2026, 2, '2026-11-27 11:00:00', 1, 1, -6000, 'card', NULL, 1, '{}');
+            "#,
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn reprise_vers_plusieurs_praticiens() {
+        let mut conn = legacy_v4_db();
+        run(&mut conn).unwrap();
+
+        // Le praticien repris, sans mot de passe, avec son profil.
+        let (pid, family, hash, profile): (i64, String, Option<String>, String) = conn
+            .query_row("SELECT id, family_name, password_hash, profile FROM practitioners", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(family, "Dupont");
+        assert!(hash.is_none(), "il choisira son mot de passe à la connexion");
+        let profile: Profile = serde_json::from_str(&profile).unwrap();
+        assert_eq!(profile.rates[0].name, "Enfant");
+        assert_eq!(profile.theme, "nord");
+        assert_eq!(profile.professional_id, "123456789");
+
+        // Le cabinet, et le SIRET porté par le lien praticien–cabinet.
+        let (cid, siret): (i64, String) = conn
+            .query_row("SELECT cabinet_id, siret FROM memberships WHERE practitioner_id = ?1", [pid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(siret, "12345678900012");
+        assert_eq!(profile.default_cabinet, Some(cid));
+
+        // Consultations et factures rattachées, avoir compris.
+        let linked: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM consultations WHERE practitioner_id = ?1 AND cabinet_id = ?2)
+                      + (SELECT COUNT(*) FROM invoices WHERE practitioner_id = ?1 AND cabinet_id = ?2)",
+                [pid, cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 3);
+        let cancels: Option<i64> = conn.query_row("SELECT cancels FROM invoices WHERE id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(cancels, Some(1));
+
+        // Les factures restent immuables après reconstruction de la table.
+        assert!(conn.execute("UPDATE invoices SET amount_cents = 1", []).is_err());
+        assert!(conn.execute("DELETE FROM invoices", []).is_err());
+
+        // Les paramètres ne gardent que le global.
+        let settings: String = conn.query_row("SELECT data FROM settings", [], |r| r.get(0)).unwrap();
+        let settings: Settings = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings.backup_keep, 12);
+        assert_eq!(settings.last_practitioner, Some(pid));
+        assert!(!serde_json::to_string(&settings).unwrap().contains("siret"));
+    }
+
+    #[test]
+    fn reprise_d_une_base_vierge() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_until(&mut conn, 4).unwrap();
+        run(&mut conn).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM practitioners", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "aucun praticien inventé : l'assistant de démarrage s'en chargera");
+    }
+
+    #[test]
+    fn numerotation_propre_a_chaque_praticien() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at) VALUES (1, 'A', '{}', ''), (2, 'B', '{}', '');
+             INSERT INTO patients (id, family_name, birth_date, created_at) VALUES (1, 'P', '2000-01-01', '');",
+        )
+        .unwrap();
+        let insert = |practitioner: i64| {
+            conn.execute(
+                "INSERT INTO invoices (kind, practitioner_id, year, sequence, date, patient_id,
+                    amount_cents, payment_method, snapshot)
+                 VALUES ('invoice', ?1, 2026, 1, '', 1, 6000, 'card', '{}')",
+                [practitioner],
+            )
+        };
+        assert!(insert(1).is_ok());
+        assert!(insert(2).is_ok(), "chacun sa numérotation : 2026-0001 pour les deux");
+        assert!(insert(1).is_err(), "mais pas deux fois le même numéro pour un praticien");
     }
 }

@@ -1,5 +1,7 @@
 //! Le dossier du patient ouvert : en-tête, onglets, contenu.
 
+use std::collections::HashMap;
+
 use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -24,6 +26,10 @@ pub struct Dossier<'a> {
     pub history_form: Option<&'a HistoryForm>,
     /// Le panneau de facturation de la consultation ouverte.
     pub billing: Option<Billing<'a>>,
+    /// Noms courts des praticiens, et praticien connecté : pour indiquer
+    /// dans la chronologie qui a reçu le patient (dossiers partagés).
+    pub practitioner_names: &'a HashMap<i64, String>,
+    pub current_practitioner: Option<i64>,
 }
 
 /// Les onglets du dossier.
@@ -73,7 +79,14 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
             Some(form) => history_form::view(c, form).map(Message::History),
             None => history(c, p),
         },
-        Tab::Consultations => consultations(c, d.consultations, d.editor, d.billing),
+        Tab::Consultations => {
+            let (names, me) = (d.practitioner_names, d.current_practitioner);
+            let author = move |consultation: &Consultation| {
+                let id = consultation.practitioner_id.filter(|id| Some(*id) != me)?;
+                names.get(&id).cloned()
+            };
+            consultations(c, d.consultations, d.editor, d.billing, author)
+        }
         other => text(format!("L'onglet « {} » arrivera bientôt.", other.label()))
             .color(c.muted)
             .into(),
@@ -92,6 +105,7 @@ fn consultations<'a>(
     list: &'a [Consultation],
     editor: Option<&'a ConsultationEditor>,
     billing: Option<Billing<'a>>,
+    author: impl Fn(&Consultation) -> Option<String>,
 ) -> Element<'a, Message> {
     let timeline = consultation_editor::timeline(
         c,
@@ -99,6 +113,7 @@ fn consultations<'a>(
         editor.and_then(|e| e.id()),
         Message::NewConsultation,
         Message::ConsultationSelected,
+        author,
     );
     let mut main = column![match editor {
         Some(editor) => consultation_editor::view(c, editor).map(Message::Editor),
@@ -151,13 +166,22 @@ fn header<'a>(c: &'static Colors, p: &'a Patient, current: Tab) -> Element<'a, M
 
     let tabs = Row::with_children(Tab::ALL.into_iter().map(|tab| {
         let active = tab == current;
-        let underline = if active { c.accent } else { Color::TRANSPARENT };
+        // Soulignement de l'onglet actif : couleur d'accent, ou trait noir
+        // épais pour les thèmes « cerclés » (néobrutaliste).
+        let underline = match (active, c.shape.outlined) {
+            (false, _) => Color::TRANSPARENT,
+            (true, false) => c.accent,
+            (true, true) => c.border,
+        };
         column![
             button(text(tab.label()).font(if active { SEMIBOLD } else { Font::DEFAULT }))
                 .padding([10, 12])
                 .style(style::tab(c, active))
                 .on_press(Message::TabSelected(tab)),
-            container(space()).width(Length::Fill).height(2).style(style::filled(underline)),
+            container(space())
+                .width(Length::Fill)
+                .height(2.0 * c.shape.border_width)
+                .style(style::filled(underline)),
         ]
         .width(Length::Shrink)
         .into()

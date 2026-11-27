@@ -125,6 +125,11 @@ impl TextField {
 pub struct Consultation {
     pub id: Option<i64>,
     pub patient_id: i64,
+    /// Le praticien qui a reçu le patient (absent sur les consultations
+    /// antérieures à la gestion de plusieurs praticiens).
+    pub practitioner_id: Option<i64>,
+    /// Le cabinet où a eu lieu la séance.
+    pub cabinet_id: Option<i64>,
     pub date: NaiveDateTime,
     pub kind: Kind,
     pub status: Status,
@@ -140,6 +145,8 @@ impl Consultation {
         Self {
             id: None,
             patient_id,
+            practitioner_id: None,
+            cabinet_id: None,
             // Précision à la seconde : inutile de stocker les nanosecondes.
             // (`with_nanosecond` vient du trait `Timelike`, importé en haut.)
             date: Local::now().naive_local().with_nanosecond(0).unwrap_or_default(),

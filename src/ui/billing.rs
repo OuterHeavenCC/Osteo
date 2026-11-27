@@ -6,8 +6,8 @@ use iced::{Alignment, Element, Length};
 use super::style;
 use crate::model::Invoice;
 use crate::model::invoice::PaymentMethod;
-use crate::model::settings::Rate;
-use crate::model::{Amount, Settings};
+use crate::model::Amount;
+use crate::model::practitioner::{Profile, Rate};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub enum BillingMessage {
     Issue,
     Abort,
     OpenPdf(i64),
+    /// Ouvre la page où compléter ce qui manque (profil ou cabinet).
     GoToSettings,
 }
 
@@ -40,7 +41,7 @@ pub struct InvoiceDraft {
 }
 
 impl InvoiceDraft {
-    pub fn new(settings: &Settings) -> Self {
+    pub fn new(profile: &Profile) -> Self {
         let mut draft = Self {
             rate: None,
             label: String::new(),
@@ -49,7 +50,7 @@ impl InvoiceDraft {
             paid: true,
             error: None,
         };
-        draft.apply(&settings.default_rate());
+        draft.apply(&profile.default_rate());
         draft
     }
 
@@ -131,7 +132,7 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
             text(format!("Pour facturer, complétez les paramètres : {}.", missing.join(", ")))
                 .color(c.muted)
                 .width(Length::Fill),
-            button(text("Ouvrir les paramètres").font(SEMIBOLD))
+            button(text("Compléter").font(SEMIBOLD))
                 .padding([8, 14])
                 .style(style::secondary_button(c))
                 .on_press(BillingMessage::GoToSettings),
@@ -242,14 +243,14 @@ fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft, rates: &'a [Rate]
 mod tests {
     use super::*;
 
-    fn settings() -> Settings {
-        Settings {
+    fn settings() -> Profile {
+        Profile {
             rates: vec![
                 Rate::standard(),
                 Rate { name: "Enfant".into(), label: "Consultation enfant".into(), amount: Amount(5000) },
             ],
             default_rate: 0,
-            ..Settings::default()
+            ..Profile::default()
         }
     }
 

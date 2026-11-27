@@ -1,7 +1,8 @@
 //! Factures (notes d'honoraires) et avoirs.
 //!
 //! Règles légales appliquées :
-//! - **numérotation** unique, chronologique et continue, par année :
+//! - **numérotation** unique, chronologique et continue, par année et **par
+//!   praticien** (chaque ostéopathe est une entreprise distincte) :
 //!   « 2026-0001 », « 2026-0002 »… sans trou ;
 //! - une facture émise est **immuable** : on n'en modifie jamais le contenu.
 //!   Pour corriger une erreur, on l'annule par un **avoir** (une facture de
@@ -13,9 +14,10 @@
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
-use super::money::Amount;
-use super::settings::Settings;
 use super::Patient;
+use super::cabinet::Cabinet;
+use super::money::Amount;
+use super::practitioner::Practitioner;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaymentMethod {
@@ -108,10 +110,86 @@ impl From<&Patient> for PatientSnapshot {
     }
 }
 
+/// L'émetteur de la facture (praticien et cabinet), figé à l'émission.
+///
+/// Les noms des champs sont ceux des anciens paramètres, qui servaient
+/// d'émetteur avant l'arrivée des praticiens et cabinets multiples : les
+/// factures émises avec les versions précédentes se relisent donc telles
+/// quelles (serde ignore les champs devenus inutiles).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Issuer {
+    pub practitioner_family_name: String,
+    pub practitioner_first_name: String,
+    pub practitioner_title: String,
+    pub professional_id_label: String,
+    pub professional_id: String,
+    pub siret: String,
+    pub office_name: String,
+    pub address_street: String,
+    pub address_complement: String,
+    pub address_zipcode: String,
+    pub address_city: String,
+    pub phone: String,
+    pub email: String,
+    pub invoice_footer: String,
+    pub stamp_image: Option<i64>,
+    pub signature_image: Option<i64>,
+}
+
+impl Issuer {
+    /// L'émetteur pour un praticien exerçant dans un cabinet, avec le SIRET
+    /// de ce lieu d'exercice.
+    pub fn new(practitioner: &Practitioner, cabinet: &Cabinet, siret: &str) -> Self {
+        let p = &practitioner.profile;
+        Self {
+            practitioner_family_name: practitioner.family_name.clone(),
+            practitioner_first_name: practitioner.first_name.clone(),
+            practitioner_title: p.title.clone(),
+            professional_id_label: p.professional_id_label.clone(),
+            professional_id: p.professional_id.clone(),
+            siret: siret.to_string(),
+            office_name: cabinet.name.clone(),
+            address_street: cabinet.address_street.clone(),
+            address_complement: cabinet.address_complement.clone(),
+            address_zipcode: cabinet.address_zipcode.clone(),
+            address_city: cabinet.address_city.clone(),
+            phone: cabinet.phone.clone(),
+            // L'e-mail du praticien s'il en a un, sinon celui du cabinet.
+            email: if p.email.is_empty() { cabinet.email.clone() } else { p.email.clone() },
+            invoice_footer: p.invoice_footer.clone(),
+            stamp_image: p.stamp_image,
+            signature_image: p.signature_image,
+        }
+    }
+
+    pub fn practitioner_name(&self) -> String {
+        format!("{} {}", self.practitioner_first_name, self.practitioner_family_name)
+            .trim()
+            .to_string()
+    }
+
+    /// Les informations obligatoires manquantes pour pouvoir facturer.
+    pub fn missing_for_invoicing(&self) -> Vec<&'static str> {
+        let checks = [
+            (self.practitioner_family_name.as_str(), "nom du praticien (Mon profil)"),
+            (&self.professional_id, "identifiant ADELI/RPPS (Mon profil)"),
+            (&self.siret, "SIRET pour ce cabinet (Paramètres › Cabinets)"),
+            (&self.address_street, "adresse du cabinet (Paramètres › Cabinets)"),
+            (&self.address_city, "ville du cabinet (Paramètres › Cabinets)"),
+        ];
+        checks
+            .into_iter()
+            .filter(|(value, _)| value.trim().is_empty())
+            .map(|(_, label)| label)
+            .collect()
+    }
+}
+
 /// Tout ce qui est imprimé sur la facture, en dehors du numéro et du montant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub issuer: Settings,
+    pub issuer: Issuer,
     pub patient: PatientSnapshot,
     /// Désignation de l'acte (« Consultation d'ostéopathie »).
     pub label: String,
@@ -126,6 +204,10 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invoice {
     pub id: Option<i64>,
+    /// Le praticien émetteur : la numérotation lui est propre.
+    pub practitioner_id: i64,
+    /// Le cabinet où a eu lieu la séance.
+    pub cabinet_id: Option<i64>,
     pub kind: InvoiceKind,
     pub year: i32,
     /// Rang dans l'année : 12 pour « 2026-0012 ».
@@ -184,5 +266,34 @@ mod tests {
     fn numero() {
         assert_eq!(format_number(2026, 12), "2026-0012");
         assert_eq!(format_number(2026, 12345), "2026-12345");
+    }
+
+    #[test]
+    fn les_anciennes_factures_se_relisent() {
+        // Copie figée telle qu'écrite par une version précédente (l'émetteur
+        // était alors l'ensemble des paramètres, avec des champs en plus).
+        let json = r#"{"issuer":{"practitioner_family_name":"Dupont","siret":"123",
+            "address_city":"Lyon","rates":[],"theme":"nord","backup_keep":30},
+            "patient":{"family_name":"Martin","birth_name":"","first_name":"Léa",
+            "address_street":"","address_complement":"","address_zipcode":"",
+            "address_city":"","email":""},
+            "label":"Consultation","service_date":"2026-11-27"}"#;
+        let snapshot: Snapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snapshot.issuer.practitioner_family_name, "Dupont");
+        assert_eq!(snapshot.issuer.siret, "123");
+        assert_eq!(snapshot.rate, None);
+    }
+
+    #[test]
+    fn emetteur_complet_ou_non() {
+        let mut practitioner = Practitioner::new("Camille", "Dupont");
+        practitioner.profile.professional_id = "123456789".into();
+        let cabinet = Cabinet {
+            address_street: "1 rue A".into(),
+            address_city: "Lyon".into(),
+            ..Cabinet::default()
+        };
+        assert_eq!(Issuer::new(&practitioner, &cabinet, "").missing_for_invoicing().len(), 1);
+        assert!(Issuer::new(&practitioner, &cabinet, "12345678900012").missing_for_invoicing().is_empty());
     }
 }

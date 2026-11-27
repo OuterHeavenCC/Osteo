@@ -124,7 +124,7 @@ fn invoice_row<'a>(c: &'static Colors, i: &'a Invoice, confirm_cancel: Option<i6
     };
     let status = container(text(i.status_label()).size(12).font(SEMIBOLD).color(tag_fg))
         .padding([3, 8])
-        .style(style::tag(tag_bg));
+        .style(style::tag(c, tag_bg));
 
     let mut actions = Row::new().spacing(6).align_y(Alignment::Center);
     actions = actions.push(small_button(c, "PDF", Message::OpenInvoicePdf(id)));

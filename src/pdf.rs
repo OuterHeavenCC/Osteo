@@ -6,13 +6,15 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::Local;
 use serde::Serialize;
-use typst::foundations::{Dict, IntoValue};
+use typst::foundations::{Bytes, Dict, IntoValue};
 use typst_as_lib::TypstEngine;
 
+use crate::model::image::StoredImage;
+use crate::model::invoice::{InvoiceKind, Issuer, PatientSnapshot, PaymentMethod, Snapshot};
+use crate::model::practitioner::Rate;
 use crate::model::Invoice;
-use crate::model::invoice::{InvoiceKind, PatientSnapshot};
-use crate::model::settings::Settings;
 
 static TEMPLATE: &str = include_str!("../assets/invoice.typ");
 static FONTS: [&[u8]; 3] = [
@@ -20,6 +22,13 @@ static FONTS: [&[u8]; 3] = [
     include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../assets/fonts/Inter-Bold.ttf"),
 ];
+
+/// Le tampon et la signature à apposer (chargés depuis la base par l'appelant).
+#[derive(Debug, Clone, Default)]
+pub struct Visuals {
+    pub stamp: Option<StoredImage>,
+    pub signature: Option<StoredImage>,
+}
 
 /// Les données envoyées au modèle Typst, déjà mises en forme.
 #[derive(Serialize)]
@@ -36,6 +45,9 @@ struct InvoiceDoc {
     amount: String,
     payment: String,
     footer: String,
+    /// Format du tampon et de la signature (« png »…), ou `None` si absents.
+    stamp: Option<&'static str>,
+    signature: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -67,8 +79,8 @@ fn address_lines(street: &str, complement: &str, zipcode: &str, city: &str) -> V
         .collect()
 }
 
-impl From<&Settings> for IssuerDoc {
-    fn from(s: &Settings) -> Self {
+impl From<&Issuer> for IssuerDoc {
+    fn from(s: &Issuer) -> Self {
         Self {
             name: s.practitioner_name(),
             title: s.practitioner_title.clone(),
@@ -97,7 +109,7 @@ impl From<&PatientSnapshot> for PatientDoc {
     }
 }
 
-fn document(invoice: &Invoice, cancels: Option<String>) -> InvoiceDoc {
+fn document(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> InvoiceDoc {
     let s = &invoice.snapshot;
     let payment = match (invoice.kind, invoice.paid_on) {
         (InvoiceKind::CreditNote, _) => String::new(),
@@ -123,24 +135,96 @@ fn document(invoice: &Invoice, cancels: Option<String>) -> InvoiceDoc {
         amount: invoice.amount.to_string(),
         payment,
         footer: s.issuer.invoice_footer.clone(),
+        stamp: visuals.stamp.as_ref().map(|i| i.format.code()),
+        signature: visuals.signature.as_ref().map(|i| i.format.code()),
     }
 }
 
 /// Produit le PDF d'une facture (ou d'un avoir) en mémoire.
 ///
 /// `cancels` : pour un avoir, le numéro de la facture qu'il annule.
-pub fn render(invoice: &Invoice, cancels: Option<String>) -> Result<Vec<u8>, String> {
-    let json = serde_json::to_string(&document(invoice, cancels)).map_err(|e| e.to_string())?;
+/// `visuals` : tampon et signature **de la facture** (ceux de sa copie figée).
+pub fn render(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_string(&document(invoice, cancels, visuals)).map_err(|e| e.to_string())?;
     let mut inputs = Dict::new();
     inputs.insert("data".into(), json.into_value());
+    // Les images passent en octets bruts, à côté du JSON.
+    if let Some(stamp) = &visuals.stamp {
+        inputs.insert("stamp".into(), Bytes::new(stamp.data.clone()).into_value());
+    }
+    if let Some(signature) = &visuals.signature {
+        inputs.insert("signature".into(), Bytes::new(signature.data.clone()).into_value());
+    }
+    compile(TEMPLATE, inputs)
+}
 
-    let engine = TypstEngine::builder().main_file(TEMPLATE).fonts(FONTS).build();
+/// Compile un modèle Typst et l'exporte en PDF.
+fn compile(template: &str, inputs: Dict) -> Result<Vec<u8>, String> {
+    let engine = TypstEngine::builder().main_file(template).fonts(FONTS).build();
     let doc = engine
         .compile_with_input(inputs)
         .output
         .map_err(|e| format!("mise en page impossible : {e:?}"))?;
     typst_pdf::pdf(&doc, &Default::default()).map_err(|e| format!("export PDF impossible : {e:?}"))
 }
+
+/// Vérifie qu'une image importée peut vraiment être placée dans un PDF
+/// (fichier abîmé, PDF protégé par mot de passe…), avant de l'accepter.
+pub fn check_image(image: &StoredImage) -> Result<(), String> {
+    let mut inputs = Dict::new();
+    inputs.insert("img".into(), Bytes::new(image.data.clone()).into_value());
+    inputs.insert("format".into(), image.format.code().into_value());
+    compile("#image(sys.inputs.img, format: sys.inputs.format, width: 3cm)", inputs)
+        .map(|_| ())
+        .map_err(|_| "le fichier ne peut pas être lu comme image (abîmé ou protégé ?)".to_string())
+}
+
+/// Une facture d'exemple avec l'émetteur et le tarif donnés, pour l'aperçu.
+fn sample(issuer: Issuer, rate: Rate) -> Invoice {
+    let now = Local::now().naive_local();
+    Invoice {
+        id: None,
+        practitioner_id: 0,
+        cabinet_id: None,
+        kind: InvoiceKind::Invoice,
+        year: 2026,
+        sequence: 1,
+        date: now,
+        patient_id: 0,
+        consultation_id: None,
+        amount: rate.amount,
+        payment_method: PaymentMethod::Card,
+        paid_on: Some(now.date()),
+        cancels: None,
+        cancelled_by: None,
+        snapshot: Snapshot {
+            issuer,
+            patient: PatientSnapshot {
+                family_name: "Exemple".into(),
+                birth_name: String::new(),
+                first_name: "Patient".into(),
+                address_street: "1 rue de l'Exemple".into(),
+                address_complement: String::new(),
+                address_zipcode: "00000".into(),
+                address_city: "Ville".into(),
+                email: String::new(),
+            },
+            label: rate.label,
+            service_date: now.date(),
+            rate: Some(rate.name),
+        },
+    }
+}
+
+/// Génère une facture d'exemple pour cet émetteur (dans le dossier
+/// temporaire du système) et renvoie son chemin. Rien n'est enregistré.
+pub fn preview(issuer: &Issuer, rate: &Rate, visuals: &Visuals) -> Result<PathBuf, String> {
+    let bytes = render(&sample(issuer.clone(), rate.clone()), None, visuals)?;
+    let path = std::env::temp_dir().join("osteo-apercu-facture.pdf");
+    std::fs::write(&path, bytes).map_err(|e| format!("écriture de {path:?} : {e}"))?;
+    Ok(path)
+}
+
 
 /// Dossier où sont rangées les factures : ~/Documents/Osteo/Factures.
 pub fn default_dir() -> PathBuf {
@@ -152,8 +236,13 @@ pub fn default_dir() -> PathBuf {
 }
 
 /// Génère le PDF, l'écrit dans `<base>/<année>/` et renvoie son chemin.
-pub fn export(invoice: &Invoice, cancels: Option<String>, base: &Path) -> Result<PathBuf, String> {
-    let bytes = render(invoice, cancels)?;
+pub fn export(
+    invoice: &Invoice,
+    cancels: Option<String>,
+    visuals: &Visuals,
+    base: &Path,
+) -> Result<PathBuf, String> {
+    let bytes = render(invoice, cancels, visuals)?;
     let dir = base.join(invoice.year.to_string());
     std::fs::create_dir_all(&dir).map_err(|e| format!("création du dossier {dir:?} : {e}"))?;
 
@@ -175,11 +264,10 @@ fn sanitize(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::model::Amount;
-    use crate::model::invoice::{PaymentMethod, Snapshot};
-    use chrono::NaiveDate;
+    use crate::model::image::{ImageFormat, TINY_PNG};
 
     fn sample_invoice() -> Invoice {
-        let issuer = Settings {
+        let issuer = Issuer {
             practitioner_family_name: "Dupont".into(),
             practitioner_first_name: "Camille".into(),
             professional_id: "123456789".into(),
@@ -189,42 +277,20 @@ mod tests {
             address_city: "Lyon".into(),
             ..Default::default()
         };
-        Invoice {
-            id: Some(1),
-            kind: InvoiceKind::Invoice,
-            year: 2026,
-            sequence: 42,
-            date: NaiveDate::from_ymd_opt(2026, 11, 27).unwrap().and_hms_opt(18, 0, 0).unwrap(),
-            patient_id: 1,
-            consultation_id: Some(1),
-            amount: Amount(6000),
-            payment_method: PaymentMethod::Card,
-            paid_on: NaiveDate::from_ymd_opt(2026, 11, 27),
-            cancels: None,
-            cancelled_by: None,
-            snapshot: Snapshot {
-                issuer,
-                patient: PatientSnapshot {
-                    family_name: "Martin".into(),
-                    birth_name: String::new(),
-                    // Des caractères Typst spéciaux pour vérifier qu'ils restent du texte.
-                    first_name: "Léa *#[x]".into(),
-                    address_street: "3 place Bellecour".into(),
-                    address_complement: String::new(),
-                    address_zipcode: "69002".into(),
-                    address_city: "Lyon".into(),
-                    email: String::new(),
-                },
-                label: "Consultation d'ostéopathie".into(),
-                service_date: NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),
-                rate: None,
-            },
-        }
+        let mut invoice = sample(issuer, Rate::standard());
+        invoice.sequence = 42;
+        // Des caractères Typst spéciaux pour vérifier qu'ils restent du texte.
+        invoice.snapshot.patient.first_name = "Léa *#[x]".into();
+        invoice
+    }
+
+    fn png() -> StoredImage {
+        StoredImage { format: ImageFormat::Png, data: TINY_PNG.to_vec() }
     }
 
     #[test]
     fn genere_un_pdf() {
-        let pdf = render(&sample_invoice(), None).unwrap();
+        let pdf = render(&sample_invoice(), None, &Visuals::default()).unwrap();
         assert!(pdf.starts_with(b"%PDF"), "le résultat doit être un PDF");
     }
 
@@ -233,18 +299,52 @@ mod tests {
         let mut avoir = sample_invoice();
         avoir.kind = InvoiceKind::CreditNote;
         avoir.amount = Amount(-6000);
-        assert!(render(&avoir, Some("2026-0041".into())).unwrap().starts_with(b"%PDF"));
+        assert!(render(&avoir, Some("2026-0041".into()), &Visuals::default()).unwrap().starts_with(b"%PDF"));
     }
 
     /// Écrit une facture d'exemple pour vérifier la mise en page après une
     /// retouche de `assets/invoice.typ` :
     /// `OSTEO_PDF=/tmp/facture.pdf cargo test apercu_facture -- --ignored`
+    /// Facultatif : `OSTEO_STAMP=tampon.png OSTEO_SIGNATURE=signature.pdf`.
     #[test]
     #[ignore]
     fn apercu_facture() {
+        let load = |var: &str| {
+            let path = std::env::var(var).ok()?;
+            Some(StoredImage::from_file_bytes(std::fs::read(path).unwrap()).unwrap())
+        };
+        let visuals = Visuals { stamp: load("OSTEO_STAMP"), signature: load("OSTEO_SIGNATURE") };
         let path = std::env::var("OSTEO_PDF").unwrap_or_else(|_| "facture-exemple.pdf".into());
-        std::fs::write(&path, render(&sample_invoice(), None).unwrap()).unwrap();
+        std::fs::write(&path, render(&sample_invoice(), None, &visuals).unwrap()).unwrap();
         println!("Aperçu écrit dans {path}");
+    }
+
+    #[test]
+    fn tampon_et_signature_png() {
+        let visuals = Visuals { stamp: Some(png()), signature: Some(png()) };
+        assert!(render(&sample_invoice(), None, &visuals).unwrap().starts_with(b"%PDF"));
+        // Un seul des deux suffit aussi.
+        let only_stamp = Visuals { stamp: Some(png()), signature: None };
+        assert!(render(&sample_invoice(), None, &only_stamp).is_ok());
+    }
+
+    #[test]
+    fn tampon_au_format_pdf() {
+        // Un vrai PDF (une facture, justement) utilisé comme image de tampon.
+        let pdf = render(&sample_invoice(), None, &Visuals::default()).unwrap();
+        let stamp = StoredImage { format: ImageFormat::Pdf, data: pdf };
+        check_image(&stamp).unwrap();
+        let visuals = Visuals { stamp: Some(stamp), signature: None };
+        assert!(render(&sample_invoice(), None, &visuals).is_ok());
+    }
+
+    #[test]
+    fn image_abimee_refusee() {
+        // Bonne signature PNG, mais contenu illisible.
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(b"pas vraiment une image");
+        assert!(check_image(&StoredImage { format: ImageFormat::Png, data }).is_err());
+        assert!(check_image(&png()).is_ok());
     }
 
     #[test]

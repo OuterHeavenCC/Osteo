@@ -5,6 +5,7 @@
 //! (l'affichage).
 
 mod app;
+mod auth;
 mod backup;
 mod db;
 mod model;

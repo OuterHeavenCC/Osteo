@@ -5,3 +5,6 @@
 
 # Sortie par défaut du test d'aperçu de facture (`cargo test apercu_facture -- --ignored`).
 facture-exemple.pdf
+
+# Cache de direnv / nix-direnv.
+.direnv/

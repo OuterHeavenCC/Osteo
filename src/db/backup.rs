@@ -225,9 +225,8 @@ mod tests {
         let dir = tmp_dir("ancienne");
         let file = dir.join("v1.osteo");
         // Une base telle qu'elle était après la toute première version.
-        let conn = Connection::open(&file).unwrap();
-        conn.execute_batch(migrations::MIGRATIONS[0]).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        let mut conn = Connection::open(&file).unwrap();
+        migrations::run_until(&mut conn, 1).unwrap();
         conn.execute(
             "INSERT INTO patients (family_name, first_name, birth_date, created_at)
              VALUES ('Martin', 'Léa', '1992-03-12', '2026-01-01')",

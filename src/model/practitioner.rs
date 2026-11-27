@@ -1,0 +1,164 @@
+//! Les praticiens (utilisateurs du logiciel).
+//!
+//! Chaque praticien a son identité, son mot de passe (géré à part, voir
+//! `auth.rs` et `db/practitioners.rs`) et son **profil** : tarifs, mentions
+//! de facture, tampon, signature, thème, cabinet par défaut. Le profil est
+//! stocké en JSON, comme l'étaient les paramètres : on peut y ajouter un
+//! réglage sans migration de base.
+
+use serde::{Deserialize, Serialize};
+
+use super::money::Amount;
+
+/// Un tarif prédéfini (« Enfant », « Partenariat Be Good Fitness »…).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rate {
+    /// Nom court, affiché sur le bouton de choix à la facturation.
+    pub name: String,
+    /// Désignation de l'acte imprimée sur la facture.
+    pub label: String,
+    pub amount: Amount,
+}
+
+impl Rate {
+    pub fn standard() -> Self {
+        Self {
+            name: "Consultation".into(),
+            label: "Consultation d'ostéopathie".into(),
+            amount: Amount(6000),
+        }
+    }
+}
+
+/// Les réglages propres à un praticien.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    /// « Ostéopathe D.O. »
+    pub title: String,
+    /// Libellé de l'identifiant professionnel (« N° ADELI », « N° RPPS »).
+    pub professional_id_label: String,
+    pub professional_id: String,
+    pub email: String,
+
+    /// Les tarifs proposés à la facturation (au moins un).
+    pub rates: Vec<Rate>,
+    /// Position dans `rates` du tarif proposé par défaut.
+    pub default_rate: usize,
+    /// Mentions en bas de facture.
+    pub invoice_footer: String,
+    /// Numéro à partir duquel reprendre la numérotation de l'année en cours
+    /// (utile si l'on arrive d'un autre logiciel en cours d'année).
+    pub invoice_start_number: i64,
+
+    /// Numéros (table `images`) du tampon et de la signature.
+    pub stamp_image: Option<i64>,
+    pub signature_image: Option<i64>,
+
+    /// Thème de l'interface (code stable : « clair », « gruvbox »…).
+    pub theme: String,
+    /// Cabinet ouvert par défaut à la connexion.
+    pub default_cabinet: Option<i64>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            title: "Ostéopathe D.O.".into(),
+            professional_id_label: "N° ADELI".into(),
+            professional_id: String::new(),
+            email: String::new(),
+            rates: vec![Rate::standard()],
+            default_rate: 0,
+            invoice_footer: "TVA non applicable, article 261-4-1° du CGI.".into(),
+            invoice_start_number: 1,
+            stamp_image: None,
+            signature_image: None,
+            theme: "clair".into(),
+            default_cabinet: None,
+        }
+    }
+}
+
+impl Profile {
+    /// Remet le profil d'aplomb après lecture : au moins un tarif, et un
+    /// tarif par défaut valide.
+    pub fn normalize(mut self) -> Self {
+        if self.rates.is_empty() {
+            self.rates.push(Rate::standard());
+        }
+        if self.default_rate >= self.rates.len() {
+            self.default_rate = 0;
+        }
+        self
+    }
+
+    /// Le tarif proposé par défaut.
+    pub fn default_rate(&self) -> Rate {
+        self.rates.get(self.default_rate).cloned().unwrap_or_else(Rate::standard)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Practitioner {
+    pub id: Option<i64>,
+    pub first_name: String,
+    pub family_name: String,
+    /// Faux pour un praticien repris d'une ancienne version : il devra
+    /// choisir son mot de passe à sa première connexion.
+    pub has_password: bool,
+    pub profile: Profile,
+}
+
+impl Practitioner {
+    pub fn new(first_name: &str, family_name: &str) -> Self {
+        Self {
+            id: None,
+            first_name: first_name.trim().to_string(),
+            family_name: family_name.trim().to_string(),
+            has_password: false,
+            profile: Profile::default(),
+        }
+    }
+
+    pub fn full_name(&self) -> String {
+        format!("{} {}", self.first_name, self.family_name).trim().to_string()
+    }
+
+    /// « C. Dupont » : pour les espaces restreints (menu latéral).
+    pub fn short_name(&self) -> String {
+        match self.first_name.chars().next() {
+            Some(initial) => format!("{initial}. {}", self.family_name),
+            None => self.family_name.clone(),
+        }
+    }
+
+    pub fn initials(&self) -> String {
+        self.first_name
+            .chars()
+            .take(1)
+            .chain(self.family_name.chars().take(1))
+            .collect::<String>()
+            .to_uppercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noms() {
+        let p = Practitioner::new(" Camille ", "Dupont");
+        assert_eq!(p.full_name(), "Camille Dupont");
+        assert_eq!(p.short_name(), "C. Dupont");
+        assert_eq!(p.initials(), "CD");
+    }
+
+    #[test]
+    fn profil_normalise() {
+        let p = Profile { rates: vec![], default_rate: 5, ..Profile::default() }.normalize();
+        assert_eq!(p.rates.len(), 1);
+        assert_eq!(p.default_rate, 0);
+    }
+}

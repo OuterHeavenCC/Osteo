@@ -4,6 +4,7 @@
 //! `view(...) -> Element<Message>`. Ces fonctions ne font que *décrire*
 //! l'interface : elles lisent l'état, ne le modifient jamais.
 
+pub mod auth;
 pub mod billing;
 pub mod consultation_editor;
 pub mod history_form;
@@ -11,6 +12,7 @@ pub mod invoices_view;
 pub mod patient_form;
 pub mod patient_list;
 pub mod patient_view;
+pub mod profile_view;
 pub mod settings_view;
 pub mod sidebar;
 pub mod style;
@@ -27,7 +29,7 @@ use crate::theme::{BOLD, Colors};
 /// servir aussi bien dans l'application que dans le formulaire.
 pub fn vline<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
     container(text(""))
-        .width(1)
+        .width(c.shape.border_width)
         .height(Length::Fill)
         .style(style::filled(c.border))
         .into()
@@ -37,13 +39,13 @@ pub fn vline<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
 pub fn hline<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
     container(text(""))
         .width(Length::Fill)
-        .height(1)
+        .height(c.shape.border_width)
         .style(style::filled(c.border))
         .into()
 }
 
 /// Pastille ronde avec des initiales.
-pub fn avatar(c: &'static Colors, initials: String, size: f32) -> Element<'static, Message> {
+pub fn avatar<'a, M: 'a>(c: &'static Colors, initials: String, size: f32) -> Element<'a, M> {
     container(text(initials).size(size * 0.36).font(BOLD).color(c.accent_text))
         .width(size)
         .height(size)

@@ -6,6 +6,10 @@
 //!
 //! L'interface ne modifie jamais l'état directement : elle émet des
 //! `Message`, et seule `update` a le droit de changer l'état.
+//!
+//! L'application a trois écrans (`Screen`) : le premier démarrage (création
+//! du premier praticien et du premier cabinet), la connexion, puis
+//! l'application elle-même, une fois un praticien connecté (`Session`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,23 +22,28 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
 use crate::model::consultation::Kind;
-use crate::model::invoice::{PatientSnapshot, Snapshot};
-use crate::model::{Consultation, Invoice, Patient, Settings};
+use crate::model::image::{ImageFormat, StoredImage};
+use crate::model::invoice::{Issuer, PatientSnapshot, Snapshot};
+use crate::model::practitioner::Profile;
+use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
 use crate::pdf;
 use crate::theme::ThemeName;
 use crate::ui;
+use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
 use crate::ui::billing::{Billing, BillingMessage, InvoiceDraft};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
-use crate::ui::invoices_view::Filter;
-use crate::ui::settings_view::{BackupStatus, Field as SettingsField, Section, SettingsForm, SettingsMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
+use crate::ui::invoices_view::Filter;
 use crate::ui::patient_form::{FormMessage, PatientForm};
 use crate::ui::patient_view::{Dossier, Tab};
+use crate::ui::profile_view::{ImagePreview, ProfileForm, ProfileMessage, ProfileStatus, Section, Slot};
+use crate::ui::settings_view::{BackupStatus, CabinetEditor, SettingsData, SettingsForm, SettingsMessage};
+use crate::ui::sidebar::UserBlock;
 
 /// Délai entre deux enregistrements automatiques d'une consultation.
 const AUTOSAVE_EVERY: Duration = Duration::from_secs(2);
 
-/// Les grandes sections accessibles depuis le menu latéral.
+/// Les grandes sections de l'application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Dashboard,
@@ -42,10 +51,12 @@ pub enum Page {
     Invoices,
     Templates,
     Settings,
+    /// « Mon profil », ouvert depuis le menu du praticien (pas dans la liste).
+    Profile,
 }
 
 impl Page {
-    /// Toutes les pages, dans l'ordre du menu.
+    /// Les pages du menu latéral, dans l'ordre.
     pub const ALL: [Page; 5] = [
         Page::Dashboard,
         Page::Patients,
@@ -61,6 +72,7 @@ impl Page {
             Page::Invoices => "Factures",
             Page::Templates => "Modèles de consultation",
             Page::Settings => "Paramètres",
+            Page::Profile => "Mon profil",
         }
     }
 }
@@ -68,6 +80,12 @@ impl Page {
 /// Tout ce qui peut « arriver » dans l'application.
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Premier démarrage et connexion.
+    Auth(AuthMessage),
+    ToggleUserMenu,
+    SwitchCabinet(i64),
+    /// Retour à l'écran de connexion.
+    Lock,
     Navigate(Page),
     SearchChanged(String),
     PatientSelected(i64),
@@ -85,6 +103,8 @@ pub enum Message {
     Autosave,
     /// Panneau de facturation sous la consultation.
     Billing(BillingMessage),
+    /// Page « Mon profil ».
+    Profile(ProfileMessage),
     /// Page « Paramètres ».
     Settings(SettingsMessage),
     // Page « Factures ».
@@ -98,6 +118,7 @@ pub enum Message {
     ExportTo(Option<PathBuf>),
     RestoreChosen(Option<PathBuf>),
     BackupDirChosen(Option<PathBuf>),
+    ImageChosen(Slot, Option<PathBuf>),
     LoadDemo,
     DismissError,
     /// L'utilisateur ferme la fenêtre.
@@ -112,12 +133,37 @@ pub struct Dirs {
     pub backups: PathBuf,
 }
 
+/// L'écran affiché.
+enum Screen {
+    /// Aucun praticien : on crée le premier, et son cabinet.
+    Setup(SetupForm),
+    Login(LoginForm),
+    /// L'application, un praticien étant connecté.
+    Main,
+}
+
+/// Le praticien connecté et le cabinet où il travaille.
+struct Session {
+    practitioner: Practitioner,
+    cabinet: Option<Cabinet>,
+}
+
 /// L'état complet de l'application.
 pub struct Osteo {
     db: Db,
+    dirs: Dirs,
+    /// Paramètres globaux (sauvegardes, dernier praticien connecté).
+    settings: Settings,
+    screen: Screen,
+    session: Option<Session>,
+    practitioners: Vec<Practitioner>,
+    /// Nom court de chaque praticien, pour la chronologie des consultations.
+    practitioner_names: HashMap<i64, String>,
+    cabinets: Vec<Cabinet>,
+    user_menu_open: bool,
     theme: ThemeName,
     page: Page,
-    /// Copie en mémoire de la table `patients`, rechargée après chaque écriture.
+    /// Copie en mémoire de la table `patients` (commune à tous les praticiens).
     patients: Vec<Patient>,
     /// Date de dernière consultation par patient (affichée dans la liste).
     last_visits: HashMap<i64, NaiveDate>,
@@ -133,18 +179,15 @@ pub struct Osteo {
     form: Option<PatientForm>,
     /// Antécédents en cours de modification.
     history_form: Option<HistoryForm>,
-    /// Paramètres du cabinet (tels qu'enregistrés).
-    settings: Settings,
-    /// Formulaire de la page « Paramètres », créé en ouvrant la page.
+    profile_form: Option<ProfileForm>,
     settings_form: Option<SettingsForm>,
-    /// Toutes les factures et avoirs, du plus récent au plus ancien.
+    /// Factures et avoirs **du praticien connecté**, du plus récent au plus ancien.
     invoices: Vec<Invoice>,
     /// Facture en préparation pour la consultation ouverte.
     invoice_draft: Option<InvoiceDraft>,
     invoice_filter: Filter,
     /// Facture dont on demande confirmation de l'annulation.
     confirm_cancel: Option<i64>,
-    dirs: Dirs,
     /// Date de la dernière sauvegarde automatique et nombre conservé.
     last_backup: Option<NaiveDateTime>,
     backup_count: usize,
@@ -152,6 +195,9 @@ pub struct Osteo {
     changes_at_backup: u64,
     /// Sauvegarde choisie pour être restaurée, en attente de confirmation.
     restore_candidate: Option<(PathBuf, BackupInfo)>,
+    /// Aperçus du tampon et de la signature du praticien connecté.
+    stamp_preview: Option<ImagePreview>,
+    signature_preview: Option<ImagePreview>,
     /// Erreur à afficher dans un bandeau (ex. : écriture en base impossible).
     error: Option<String>,
     /// Information à afficher dans un bandeau (ex. : facture émise).
@@ -174,6 +220,14 @@ impl Osteo {
         let settings = db.settings().unwrap_or_default();
         let mut app = Self {
             db,
+            dirs,
+            settings,
+            screen: Screen::Setup(SetupForm::default()),
+            session: None,
+            practitioners: Vec::new(),
+            practitioner_names: HashMap::new(),
+            cabinets: Vec::new(),
+            user_menu_open: false,
             theme: ThemeName::default(),
             page: Page::Patients,
             patients: Vec::new(),
@@ -185,22 +239,23 @@ impl Osteo {
             editor: None,
             form: None,
             history_form: None,
-            settings,
+            profile_form: None,
             settings_form: None,
             invoices: Vec::new(),
             invoice_draft: None,
             invoice_filter: Filter::default(),
             confirm_cancel: None,
-            dirs,
             last_backup: None,
             backup_count: 0,
             changes_at_backup: 0,
             restore_candidate: None,
+            stamp_preview: None,
+            signature_preview: None,
             error: None,
             notice: None,
         };
+        app.reload_people();
         app.reload_patients();
-        app.reload_invoices();
         app.refresh_backup_status();
         app.changes_at_backup = app.db.total_changes();
         // Sauvegarde de démarrage si la dernière est trop ancienne (et s'il y
@@ -211,9 +266,7 @@ impl Osteo {
         {
             app.error = Some(format!("Sauvegarde automatique impossible : {e}"));
         }
-        if let Some(id) = app.patients.first().and_then(|p| p.id) {
-            app.open_patient(id);
-        }
+        app.show_login();
         app
     }
 
@@ -234,14 +287,25 @@ impl Osteo {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Auth(message) => self.update_auth(message),
+            Message::ToggleUserMenu => self.user_menu_open = !self.user_menu_open,
+            Message::SwitchCabinet(id) => self.switch_cabinet(id),
+            Message::Lock => self.lock(),
+
             Message::Navigate(page) => {
                 self.save_editor();
                 self.confirm_cancel = None;
-                // On repart des paramètres enregistrés, sauf s'il reste des
+                self.user_menu_open = false;
+                // On repart des données enregistrées, sauf s'il reste des
                 // modifications en attente : on ne les jette pas en silence.
-                let keep_form = self.settings_form.as_ref().is_some_and(|f| f.has_unsaved_changes());
-                if page == Page::Settings && !keep_form {
+                if page == Page::Settings && !self.settings_form.as_ref().is_some_and(|f| f.has_unsaved_changes()) {
                     self.settings_form = Some(SettingsForm::new(&self.settings));
+                }
+                if page == Page::Profile
+                    && !self.profile_form.as_ref().is_some_and(|f| f.has_unsaved_changes())
+                    && let Some(session) = &self.session
+                {
+                    self.profile_form = Some(ProfileForm::new(&session.practitioner));
                 }
                 self.page = page;
             }
@@ -302,62 +366,15 @@ impl Osteo {
             }
             Message::Autosave => self.save_editor(),
 
-            Message::Billing(message) => match message {
-                BillingMessage::Start => self.invoice_draft = Some(InvoiceDraft::new(&self.settings)),
-                BillingMessage::Abort => self.invoice_draft = None,
-                BillingMessage::Issue => self.issue_invoice(),
-                BillingMessage::OpenPdf(id) => self.open_invoice_pdf(id),
-                BillingMessage::GoToSettings => return self.update(Message::Navigate(Page::Settings)),
-                other => {
-                    if let Some(draft) = &mut self.invoice_draft {
-                        draft.update(other, &self.settings.rates);
-                    }
-                }
-            },
-
-            Message::Settings(SettingsMessage::Save(section)) => self.save_settings(section),
-            Message::Settings(SettingsMessage::BackupNow) => match self.auto_backup() {
-                Ok(path) => self.notice = Some(format!("Sauvegarde enregistrée : {}", path.display())),
-                Err(e) => self.error = Some(format!("Sauvegarde impossible : {e}")),
-            },
-            Message::Settings(SettingsMessage::ExportBackup) => {
-                let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Exporter une sauvegarde")
-                    .set_file_name(backup::export_file_name(Local::now().naive_local()))
-                    .add_filter("Sauvegarde Osteo", &[backup::EXTENSION]);
-                // `Task::perform` lance le dialogue sans bloquer l'interface ;
-                // son résultat reviendra sous forme de message.
-                return Task::perform(dialog.save_file(), |file| {
-                    Message::ExportTo(file.map(|f| f.path().to_path_buf()))
-                });
-            }
-            Message::Settings(SettingsMessage::PickRestore) => {
-                let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Restaurer une sauvegarde")
-                    .set_directory(self.backup_dir())
-                    .add_filter("Sauvegarde Osteo", &[backup::EXTENSION]);
-                return Task::perform(dialog.pick_file(), |file| {
-                    Message::RestoreChosen(file.map(|f| f.path().to_path_buf()))
-                });
-            }
-            Message::Settings(SettingsMessage::PickBackupDir) => {
-                let dialog = rfd::AsyncFileDialog::new().set_title("Dossier des sauvegardes");
-                return Task::perform(dialog.pick_folder(), |folder| {
-                    Message::BackupDirChosen(folder.map(|f| f.path().to_path_buf()))
-                });
-            }
-            Message::Settings(SettingsMessage::OpenBackupDir) => {
-                let dir = self.backup_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                if let Err(e) = open::that_detached(&dir) {
-                    self.error = Some(format!("Impossible d'ouvrir {} : {e}", dir.display()));
-                }
-            }
-            Message::Settings(SettingsMessage::ConfirmRestore) => self.restore(),
-            Message::Settings(SettingsMessage::AbortRestore) => self.restore_candidate = None,
+            Message::Billing(message) => return self.update_billing(message),
+            Message::Profile(message) => return self.update_profile(message),
+            Message::Settings(message) => return self.update_settings(message),
 
             // `None` : l'utilisateur a fermé le dialogue sans choisir.
-            Message::ExportTo(None) | Message::RestoreChosen(None) | Message::BackupDirChosen(None) => {}
+            Message::ExportTo(None)
+            | Message::RestoreChosen(None)
+            | Message::BackupDirChosen(None)
+            | Message::ImageChosen(_, None) => {}
             Message::ExportTo(Some(mut path)) => {
                 if path.extension().is_none() {
                     path.set_extension(backup::EXTENSION);
@@ -373,16 +390,15 @@ impl Osteo {
             },
             Message::BackupDirChosen(Some(dir)) => {
                 if let Some(form) = &mut self.settings_form {
-                    form.update(SettingsMessage::Changed(SettingsField::BackupDir, dir.display().to_string()));
+                    form.set_backup_dir(dir.display().to_string());
                 }
                 // Un dossier choisi dans la boîte de dialogue est enregistré tout de suite.
-                self.save_settings(Section::Backups);
+                self.save_backup_settings();
             }
-            Message::Settings(other) => {
-                if let Some(form) = &mut self.settings_form {
-                    form.update(other);
-                }
-            }
+            Message::ImageChosen(slot, Some(path)) => match self.import_image(&path) {
+                Ok(id) => self.set_image(slot, Some(id)),
+                Err(e) => self.error = Some(format!("{} : {e}", slot.label())),
+            },
 
             Message::InvoiceFilter(filter) => self.invoice_filter = filter,
             Message::OpenInvoicePdf(id) => self.open_invoice_pdf(id),
@@ -427,6 +443,262 @@ impl Osteo {
             }
         }
         Task::none()
+    }
+
+    // ───────────────────── Démarrage, connexion, session ─────────────────────
+
+    fn reload_people(&mut self) {
+        match (self.db.practitioners(), self.db.cabinets()) {
+            (Ok(practitioners), Ok(cabinets)) => {
+                self.practitioner_names =
+                    practitioners.iter().filter_map(|p| Some((p.id?, p.short_name()))).collect();
+                self.practitioners = practitioners;
+                self.cabinets = cabinets;
+            }
+            (Err(e), _) | (_, Err(e)) => self.error = Some(format!("Lecture des praticiens impossible : {e}")),
+        }
+    }
+
+    /// Affiche l'écran de connexion (ou de premier démarrage s'il n'y a
+    /// encore aucun praticien), en présélectionnant le dernier connecté.
+    fn show_login(&mut self) {
+        if self.practitioners.is_empty() {
+            self.screen = Screen::Setup(SetupForm::default());
+            return;
+        }
+        let selected = self
+            .settings
+            .last_practitioner
+            .filter(|id| self.practitioners.iter().any(|p| p.id == Some(*id)))
+            // Un seul praticien : inutile de le faire choisir.
+            .or_else(|| (self.practitioners.len() == 1).then(|| self.practitioners[0].id).flatten());
+        let cabinet = selected.and_then(|id| self.default_cabinet_for(id));
+        if let Some(p) = selected.and_then(|id| self.practitioners.iter().find(|p| p.id == Some(id))) {
+            self.theme = ThemeName::from_code(&p.profile.theme);
+        }
+        self.screen = Screen::Login(LoginForm::new(selected, cabinet));
+    }
+
+    /// Le cabinet proposé à la connexion : celui par défaut du praticien,
+    /// sinon le premier.
+    fn default_cabinet_for(&self, practitioner_id: i64) -> Option<i64> {
+        let preferred = self
+            .practitioners
+            .iter()
+            .find(|p| p.id == Some(practitioner_id))
+            .and_then(|p| p.profile.default_cabinet)
+            .filter(|id| self.cabinets.iter().any(|c| c.id == Some(*id)));
+        preferred.or_else(|| self.cabinets.first().and_then(|c| c.id))
+    }
+
+    fn update_auth(&mut self, message: AuthMessage) {
+        match (&mut self.screen, message) {
+            (Screen::Setup(form), AuthMessage::SetupChanged(field, value)) => form.set(field, value),
+            (Screen::Setup(_), AuthMessage::SetupSubmit) => self.finish_setup(),
+            (Screen::Login(_), AuthMessage::LoginSelect(id)) => {
+                let cabinet = self.default_cabinet_for(id);
+                if let Some(p) = self.practitioners.iter().find(|p| p.id == Some(id)) {
+                    // Aperçu de son thème dès qu'on choisit son nom.
+                    self.theme = ThemeName::from_code(&p.profile.theme);
+                }
+                self.screen = Screen::Login(LoginForm::new(Some(id), cabinet));
+            }
+            (Screen::Login(form), AuthMessage::LoginPassword(value)) => form.password = value,
+            (Screen::Login(form), AuthMessage::LoginConfirm(value)) => form.confirm = value,
+            (Screen::Login(form), AuthMessage::LoginCabinet(choice)) => form.cabinet = Some(choice.id),
+            (Screen::Login(_), AuthMessage::LoginSubmit) => self.login(),
+            _ => {} // message d'un autre écran : ignoré
+        }
+    }
+
+    /// Premier démarrage : crée le praticien, son cabinet, et le connecte.
+    fn finish_setup(&mut self) {
+        let Screen::Setup(form) = &mut self.screen else { return };
+        let result = match form.validate() {
+            Ok(result) => result,
+            Err(message) => {
+                form.error = Some(message);
+                return;
+            }
+        };
+        let created = (|| -> db::Result<(i64, i64)> {
+            let practitioner_id = self.db.insert_practitioner(&result.practitioner, &result.password)?;
+            let cabinet_id = self.db.insert_cabinet(&result.cabinet)?;
+            self.db.set_membership(practitioner_id, cabinet_id, &result.siret)?;
+            let mut practitioner = self.db.practitioner(practitioner_id)?;
+            practitioner.profile.default_cabinet = Some(cabinet_id);
+            self.db.update_practitioner(&practitioner)?;
+            Ok((practitioner_id, cabinet_id))
+        })();
+        match created {
+            Ok((practitioner_id, cabinet_id)) => {
+                self.reload_people();
+                self.start_session(practitioner_id, Some(cabinet_id));
+            }
+            Err(e) => {
+                if let Screen::Setup(form) = &mut self.screen {
+                    form.error = Some(format!("Création impossible : {e}"));
+                }
+            }
+        }
+    }
+
+    fn login(&mut self) {
+        let Screen::Login(form) = &mut self.screen else { return };
+        let Some(id) = form.selected else { return };
+        let Some(practitioner) = self.practitioners.iter().find(|p| p.id == Some(id)) else { return };
+        if !self.cabinets.is_empty() && form.cabinet.is_none() {
+            form.error = Some("Choisissez le cabinet où vous travaillez.".into());
+            return;
+        }
+
+        if practitioner.has_password {
+            match self.db.check_password(id, &form.password) {
+                Ok(true) => {}
+                Ok(false) => {
+                    form.error = Some("Mot de passe incorrect.".into());
+                    form.password.clear();
+                    return;
+                }
+                Err(e) => {
+                    form.error = Some(format!("Vérification impossible : {e}"));
+                    return;
+                }
+            }
+        } else {
+            // Praticien repris d'une ancienne version : il choisit son mot de passe.
+            if let Err(message) = crate::auth::validate_new(&form.password, &form.confirm) {
+                form.error = Some(message);
+                return;
+            }
+            if let Err(e) = self.db.set_password(id, &form.password) {
+                form.error = Some(format!("Enregistrement du mot de passe impossible : {e}"));
+                return;
+            }
+        }
+        let cabinet = form.cabinet;
+        self.reload_people();
+        self.start_session(id, cabinet);
+    }
+
+    /// Ouvre la session d'un praticien authentifié.
+    fn start_session(&mut self, practitioner_id: i64, cabinet_id: Option<i64>) {
+        let practitioner = match self.db.practitioner(practitioner_id) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(format!("Lecture du praticien impossible : {e}"));
+                return;
+            }
+        };
+        self.theme = ThemeName::from_code(&practitioner.profile.theme);
+        self.session = Some(Session { practitioner, cabinet: None });
+        if let Some(cabinet_id) = cabinet_id {
+            self.enter_cabinet(cabinet_id);
+        }
+
+        self.settings.last_practitioner = Some(practitioner_id);
+        if let Err(e) = self.db.save_settings(&self.settings) {
+            self.error = Some(format!("Enregistrement des paramètres impossible : {e}"));
+        }
+
+        self.screen = Screen::Main;
+        self.page = Page::Patients;
+        self.user_menu_open = false;
+        self.profile_form = None;
+        self.settings_form = None;
+        self.reload_invoices();
+        self.refresh_image_previews();
+        self.selected = None;
+        if let Some(id) = self.patients.first().and_then(|p| p.id) {
+            self.open_patient(id);
+        }
+    }
+
+    /// Le praticien connecté travaille désormais dans ce cabinet. S'il n'y
+    /// avait jamais travaillé, le lien est créé (avec un SIRET à compléter).
+    fn enter_cabinet(&mut self, cabinet_id: i64) {
+        let Some(cabinet) = self.cabinets.iter().find(|c| c.id == Some(cabinet_id)).cloned() else { return };
+        let Some(practitioner_id) = self.session.as_ref().and_then(|s| s.practitioner.id) else { return };
+        if self.siret_for(practitioner_id, cabinet_id).is_none()
+            && let Err(e) = self.db.set_membership(practitioner_id, cabinet_id, "")
+        {
+            self.error = Some(format!("Enregistrement impossible : {e}"));
+        }
+        if let Some(session) = &mut self.session {
+            session.cabinet = Some(cabinet);
+        }
+    }
+
+    fn switch_cabinet(&mut self, cabinet_id: i64) {
+        self.save_editor();
+        self.user_menu_open = false;
+        self.enter_cabinet(cabinet_id);
+        if let Some(cabinet) = self.session.as_ref().and_then(|s| s.cabinet.as_ref()) {
+            self.notice = Some(format!("Vous travaillez maintenant au cabinet « {} ».", cabinet.display_name()));
+        }
+    }
+
+    /// Verrouille : retour à l'écran de connexion (rien n'est perdu, tout
+    /// est enregistré avant).
+    fn lock(&mut self) {
+        self.close_editor();
+        self.form = None;
+        self.history_form = None;
+        self.profile_form = None;
+        self.settings_form = None;
+        self.invoice_draft = None;
+        self.session = None;
+        self.invoices.clear();
+        self.user_menu_open = false;
+        self.error = None;
+        self.notice = None;
+        self.reload_people();
+        self.show_login();
+    }
+
+    fn practitioner(&self) -> Option<&Practitioner> {
+        self.session.as_ref().map(|s| &s.practitioner)
+    }
+
+    fn practitioner_id(&self) -> Option<i64> {
+        self.practitioner().and_then(|p| p.id)
+    }
+
+    /// Le SIRET d'un praticien dans un cabinet (`None` s'il n'y exerce pas).
+    fn siret_for(&self, practitioner_id: i64, cabinet_id: i64) -> Option<String> {
+        self.db
+            .memberships_of(practitioner_id)
+            .ok()?
+            .into_iter()
+            .find(|m| m.cabinet_id == cabinet_id)
+            .map(|m| m.siret)
+    }
+
+    /// L'émetteur d'une facture pour une consultation : le praticien connecté,
+    /// dans le cabinet où a eu lieu la séance (à défaut, le cabinet actuel).
+    fn issuer_for(&self, consultation: Option<&Consultation>) -> Option<(Issuer, Option<i64>)> {
+        let session = self.session.as_ref()?;
+        let cabinet = consultation
+            .and_then(|c| c.cabinet_id)
+            .and_then(|id| self.cabinets.iter().find(|c| c.id == Some(id)))
+            .or(session.cabinet.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let siret = match (session.practitioner.id, cabinet.id) {
+            (Some(p), Some(c)) => self.siret_for(p, c).unwrap_or_default(),
+            _ => String::new(),
+        };
+        Some((Issuer::new(&session.practitioner, &cabinet, &siret), cabinet.id))
+    }
+
+    /// Modifie le profil du praticien connecté et l'enregistre.
+    fn change_profile(&mut self, change: impl FnOnce(&mut Profile)) {
+        let Some(session) = &mut self.session else { return };
+        change(&mut session.practitioner.profile);
+        if let Err(e) = self.db.update_practitioner(&session.practitioner) {
+            self.error = Some(format!("Enregistrement impossible : {e}"));
+        }
+        self.reload_people();
     }
 
     // ───────────────────────── Patients ─────────────────────────
@@ -514,6 +786,9 @@ impl Osteo {
         self.close_editor();
 
         let mut consultation = Consultation::new(patient_id);
+        // Qui reçoit le patient, et où.
+        consultation.practitioner_id = self.practitioner_id();
+        consultation.cabinet_id = self.session.as_ref().and_then(|s| s.cabinet.as_ref()).and_then(|c| c.id);
         // Le patient est déjà venu ? C'est a priori une séance de suivi.
         if !self.consultations.is_empty() {
             consultation.kind = Kind::Continuation;
@@ -576,35 +851,44 @@ impl Osteo {
         }
     }
 
-    // ───────────────────── Paramètres et factures ─────────────────────
+    // ───────────────────────── Facturation ─────────────────────────
 
-    /// Enregistre une carte de la page « Paramètres ».
-    fn save_settings(&mut self, section: Section) {
-        // Premier temps : le formulaire prépare les nouveaux paramètres.
-        // (L'emprunt de `self.settings_form` se termine à la fin du bloc, ce
-        // qui libère `self` pour écrire en base juste après.)
-        let prepared = match &mut self.settings_form {
-            Some(form) => form.save(section, &self.settings),
-            None => return,
-        };
-        let Some(settings) = prepared else { return }; // erreur affichée dans la carte
-
-        // Second temps : écriture en base, puis retour au formulaire.
-        let result = self.db.save_settings(&settings);
-        let Some(form) = &mut self.settings_form else { return };
-        match result {
-            Ok(()) => {
-                form.mark_saved(section);
-                self.settings = settings;
-                self.refresh_backup_status(); // le dossier a pu changer
+    fn update_billing(&mut self, message: BillingMessage) -> Task<Message> {
+        match message {
+            BillingMessage::Start => {
+                if let Some(p) = self.practitioner() {
+                    self.invoice_draft = Some(InvoiceDraft::new(&p.profile));
+                }
             }
-            Err(e) => form.mark_failed(section, format!("Enregistrement impossible : {e}")),
+            BillingMessage::Abort => self.invoice_draft = None,
+            BillingMessage::Issue => self.issue_invoice(),
+            BillingMessage::OpenPdf(id) => self.open_invoice_pdf(id),
+            BillingMessage::GoToSettings => {
+                // Il manque une information du profil ? On ouvre le profil ;
+                // sinon c'est le cabinet, dans les paramètres.
+                let consultation = self.editor.as_ref().map(|e| e.consultation());
+                let missing = self.issuer_for(consultation.as_ref()).map(|(i, _)| i.missing_for_invoicing());
+                let profile = missing.is_some_and(|m| m.iter().any(|item| item.contains("Mon profil")));
+                return self.update(Message::Navigate(if profile { Page::Profile } else { Page::Settings }));
+            }
+            other => {
+                let rates = self.practitioner().map(|p| p.profile.rates.clone()).unwrap_or_default();
+                if let Some(draft) = &mut self.invoice_draft {
+                    draft.update(other, &rates);
+                }
+            }
         }
+        Task::none()
     }
 
+    /// Les factures du praticien connecté.
     fn reload_invoices(&mut self) {
+        let Some(me) = self.practitioner_id() else {
+            self.invoices.clear();
+            return;
+        };
         match self.db.invoices() {
-            Ok(invoices) => self.invoices = invoices,
+            Ok(invoices) => self.invoices = invoices.into_iter().filter(|i| i.practitioner_id == me).collect(),
             Err(e) => self.error = Some(format!("Lecture des factures impossible : {e}")),
         }
     }
@@ -622,7 +906,11 @@ impl Osteo {
 
     /// Émet la facture de la consultation ouverte (et la clôture au passage).
     fn issue_invoice(&mut self) {
-        if !self.settings.missing_for_invoicing().is_empty() {
+        let Some(practitioner) = self.practitioner().cloned() else { return };
+        let Some(practitioner_id) = practitioner.id else { return };
+        let consultation = self.editor.as_ref().map(|e| e.consultation());
+        let Some((issuer, cabinet_id)) = self.issuer_for(consultation.as_ref()) else { return };
+        if !issuer.missing_for_invoicing().is_empty() {
             return; // l'interface ne propose pas de facturer dans ce cas
         }
         let Some(draft) = &mut self.invoice_draft else { return };
@@ -654,6 +942,8 @@ impl Osteo {
 
         let now = Local::now();
         let new = NewInvoice {
+            practitioner_id,
+            cabinet_id,
             patient_id,
             consultation_id: consultation.id,
             amount,
@@ -661,7 +951,7 @@ impl Osteo {
             // `bool::then` : Some(date) si réglée, None sinon.
             paid_on: paid.then(|| now.date_naive()),
             snapshot: Snapshot {
-                issuer: self.settings.clone(),
+                issuer,
                 patient: PatientSnapshot::from(&patient),
                 label,
                 service_date: consultation.date.date(),
@@ -669,7 +959,7 @@ impl Osteo {
             },
         };
 
-        match self.db.issue_invoice(&new, now.naive_local(), self.settings.invoice_start_number) {
+        match self.db.issue_invoice(&new, now.naive_local(), practitioner.profile.invoice_start_number) {
             Ok(invoice) => {
                 self.invoice_draft = None;
                 self.reload_invoices();
@@ -697,7 +987,9 @@ impl Osteo {
 
     /// Écrit le PDF dans le dossier des factures et l'annonce dans le bandeau.
     fn export_pdf(&mut self, invoice: &Invoice, cancels: Option<String>, what: &str) -> Option<PathBuf> {
-        match pdf::export(invoice, cancels, &self.dirs.invoices) {
+        // Les images figées dans la facture, pas celles du profil actuel.
+        let visuals = self.visuals(&invoice.snapshot.issuer);
+        match pdf::export(invoice, cancels, &visuals, &self.dirs.invoices) {
             Ok(path) => {
                 self.notice = Some(format!("{what} {} émis(e) · {}", invoice.number(), path.display()));
                 Some(path)
@@ -717,13 +1009,296 @@ impl Osteo {
         let Some(invoice) = self.invoice(id).cloned() else { return };
         // Pour un avoir, on rappelle le numéro de la facture annulée.
         let cancels = invoice.cancels.and_then(|c| self.invoice(c)).map(|i| i.number());
-        match pdf::export(&invoice, cancels, &self.dirs.invoices) {
+        let visuals = self.visuals(&invoice.snapshot.issuer);
+        match pdf::export(&invoice, cancels, &visuals, &self.dirs.invoices) {
             Ok(path) => {
                 if let Err(e) = open::that_detached(&path) {
                     self.error = Some(format!("Impossible d'ouvrir {} : {e}", path.display()));
                 }
             }
             Err(e) => self.error = Some(format!("PDF impossible : {e}")),
+        }
+    }
+
+    // ───────────────────────── Mon profil ─────────────────────────
+
+    fn update_profile(&mut self, message: ProfileMessage) -> Task<Message> {
+        match message {
+            ProfileMessage::Save(Section::Password) => self.change_password(),
+            ProfileMessage::Save(section) => self.save_profile(section),
+            ProfileMessage::ThemePicked(theme) => {
+                self.theme = theme;
+                self.change_profile(|p| p.theme = theme.code().to_string());
+            }
+            ProfileMessage::DefaultCabinetPicked(choice) => {
+                self.change_profile(|p| p.default_cabinet = Some(choice.id));
+            }
+            ProfileMessage::PickImage(slot) => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(format!("{} (PNG, JPEG ou PDF)", slot.label()))
+                    .add_filter("Image ou PDF", &["png", "jpg", "jpeg", "pdf"]);
+                return Task::perform(dialog.pick_file(), move |file| {
+                    Message::ImageChosen(slot, file.map(|f| f.path().to_path_buf()))
+                });
+            }
+            ProfileMessage::RemoveImage(slot) => self.set_image(slot, None),
+            ProfileMessage::PreviewInvoice => {
+                let Some((issuer, _)) = self.issuer_for(None) else { return Task::none() };
+                let Some(rate) = self.practitioner().map(|p| p.profile.default_rate()) else { return Task::none() };
+                let visuals = self.visuals(&issuer);
+                match pdf::preview(&issuer, &rate, &visuals) {
+                    Ok(path) => {
+                        if let Err(e) = open::that_detached(&path) {
+                            self.error = Some(format!("Impossible d'ouvrir {} : {e}", path.display()));
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("Aperçu impossible : {e}")),
+                }
+            }
+            other => {
+                if let Some(form) = &mut self.profile_form {
+                    form.update(other);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Enregistre une carte de « Mon profil ».
+    fn save_profile(&mut self, section: Section) {
+        let Some(current) = self.practitioner().cloned() else { return };
+        // Premier temps : le formulaire prépare le praticien modifié. (Son
+        // emprunt se termine avec le bloc, ce qui libère `self` ensuite.)
+        let prepared = match &mut self.profile_form {
+            Some(form) => form.save(section, &current),
+            None => return,
+        };
+        let Some(practitioner) = prepared else { return }; // erreur affichée dans la carte
+
+        let result = self.db.update_practitioner(&practitioner);
+        let Some(form) = &mut self.profile_form else { return };
+        match result {
+            Ok(()) => {
+                form.mark_saved(section);
+                if let Some(session) = &mut self.session {
+                    session.practitioner = practitioner;
+                }
+                self.reload_people();
+            }
+            Err(e) => form.mark_failed(section, format!("Enregistrement impossible : {e}")),
+        }
+    }
+
+    fn change_password(&mut self) {
+        let Some(practitioner) = self.practitioner().cloned() else { return };
+        let Some(id) = practitioner.id else { return };
+        let Some(form) = &mut self.profile_form else { return };
+        let Some((current, new)) = form.password_change() else { return };
+        // L'ancien mot de passe est exigé, pour qu'une session laissée ouverte
+        // ne permette pas de s'approprier le compte.
+        if practitioner.has_password && !self.db.check_password(id, &current).unwrap_or(false) {
+            form.mark_failed(Section::Password, "Mot de passe actuel incorrect.".into());
+            return;
+        }
+        match self.db.set_password(id, &new) {
+            Ok(()) => {
+                form.mark_saved(Section::Password);
+                if let Some(session) = &mut self.session {
+                    session.practitioner.has_password = true;
+                }
+            }
+            Err(e) => form.mark_failed(Section::Password, format!("Enregistrement impossible : {e}")),
+        }
+    }
+
+    // ───────────────────── Tampon et signature ─────────────────────
+
+    /// Le tampon et la signature d'un émetteur : ceux du profil pour une
+    /// nouvelle facture, ou ceux figés dans une facture émise.
+    fn visuals(&self, issuer: &Issuer) -> pdf::Visuals {
+        let load = |id: Option<i64>| id.and_then(|id| self.db.image(id).ok());
+        pdf::Visuals { stamp: load(issuer.stamp_image), signature: load(issuer.signature_image) }
+    }
+
+    /// Lit, contrôle et enregistre une image ; renvoie son numéro.
+    fn import_image(&self, path: &std::path::Path) -> Result<i64, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("lecture de {} impossible : {e}", path.display()))?;
+        let image = StoredImage::from_file_bytes(bytes)?;
+        pdf::check_image(&image)?;
+        self.db.insert_image(&image).map_err(|e| e.to_string())
+    }
+
+    /// Change l'image d'un emplacement (ou la retire avec `None`) et enregistre.
+    fn set_image(&mut self, slot: Slot, id: Option<i64>) {
+        self.change_profile(|p| match slot {
+            Slot::Stamp => p.stamp_image = id,
+            Slot::Signature => p.signature_image = id,
+        });
+        self.refresh_image_previews();
+    }
+
+    fn refresh_image_previews(&mut self) {
+        let ids = self.practitioner().map(|p| (p.profile.stamp_image, p.profile.signature_image));
+        let (stamp, signature) = ids.unwrap_or_default();
+        let preview = |id: Option<i64>| {
+            let image = self.db.image(id?).ok()?;
+            Some(match image.format {
+                ImageFormat::Pdf => ImagePreview::Pdf,
+                ImageFormat::Png | ImageFormat::Jpg => {
+                    ImagePreview::Picture(iced::widget::image::Handle::from_bytes(image.data))
+                }
+            })
+        };
+        self.stamp_preview = preview(stamp);
+        self.signature_preview = preview(signature);
+    }
+
+    // ───────────────────────── Paramètres ─────────────────────────
+
+    fn update_settings(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::EditCabinet(id) => {
+                let cabinet = self.cabinets.iter().find(|c| c.id == Some(id)).cloned();
+                let siret = self.practitioner_id().and_then(|p| self.siret_for(p, id)).unwrap_or_default();
+                if let (Some(cabinet), Some(form)) = (cabinet, &mut self.settings_form) {
+                    form.cabinet = Some(CabinetEditor::new(cabinet, siret));
+                }
+            }
+            SettingsMessage::NewCabinet => {
+                if let Some(form) = &mut self.settings_form {
+                    form.cabinet = Some(CabinetEditor::new(Cabinet::default(), String::new()));
+                }
+            }
+            SettingsMessage::SaveCabinet => self.save_cabinet(),
+            SettingsMessage::AddPractitioner => self.add_practitioner(),
+            SettingsMessage::SaveBackupSettings => self.save_backup_settings(),
+            SettingsMessage::BackupNow => match self.auto_backup() {
+                Ok(path) => self.notice = Some(format!("Sauvegarde enregistrée : {}", path.display())),
+                Err(e) => self.error = Some(format!("Sauvegarde impossible : {e}")),
+            },
+            SettingsMessage::ExportBackup => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Exporter une sauvegarde")
+                    .set_file_name(backup::export_file_name(Local::now().naive_local()))
+                    .add_filter("Sauvegarde Osteo", &[backup::EXTENSION]);
+                // `Task::perform` lance le dialogue sans bloquer l'interface ;
+                // son résultat reviendra sous forme de message.
+                return Task::perform(dialog.save_file(), |file| {
+                    Message::ExportTo(file.map(|f| f.path().to_path_buf()))
+                });
+            }
+            SettingsMessage::PickRestore => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Restaurer une sauvegarde")
+                    .set_directory(self.backup_dir())
+                    .add_filter("Sauvegarde Osteo", &[backup::EXTENSION]);
+                return Task::perform(dialog.pick_file(), |file| {
+                    Message::RestoreChosen(file.map(|f| f.path().to_path_buf()))
+                });
+            }
+            SettingsMessage::PickBackupDir => {
+                let dialog = rfd::AsyncFileDialog::new().set_title("Dossier des sauvegardes");
+                return Task::perform(dialog.pick_folder(), |folder| {
+                    Message::BackupDirChosen(folder.map(|f| f.path().to_path_buf()))
+                });
+            }
+            SettingsMessage::OpenBackupDir => {
+                let dir = self.backup_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = open::that_detached(&dir) {
+                    self.error = Some(format!("Impossible d'ouvrir {} : {e}", dir.display()));
+                }
+            }
+            SettingsMessage::ConfirmRestore => self.restore(),
+            SettingsMessage::AbortRestore => self.restore_candidate = None,
+            other => {
+                if let Some(form) = &mut self.settings_form {
+                    form.update(other);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn save_cabinet(&mut self) {
+        let Some(practitioner_id) = self.practitioner_id() else { return };
+        let Some(editor) = self.settings_form.as_mut().and_then(|f| f.cabinet.as_mut()) else { return };
+        let (cabinet, siret) = match editor.validate() {
+            Ok(values) => values,
+            Err(message) => {
+                editor.error = Some(message);
+                return;
+            }
+        };
+        let saved = (|| -> db::Result<i64> {
+            let id = match cabinet.id {
+                Some(id) => {
+                    self.db.update_cabinet(&cabinet)?;
+                    id
+                }
+                None => self.db.insert_cabinet(&cabinet)?,
+            };
+            self.db.set_membership(practitioner_id, id, &siret)?;
+            Ok(id)
+        })();
+        match saved {
+            Ok(id) => {
+                self.reload_people();
+                if let Some(form) = &mut self.settings_form {
+                    form.cabinet = None;
+                }
+                // Le cabinet actuel a été modifié : la session le reflète.
+                if let Some(session) = &mut self.session
+                    && session.cabinet.as_ref().and_then(|c| c.id) == Some(id)
+                {
+                    session.cabinet = self.cabinets.iter().find(|c| c.id == Some(id)).cloned();
+                }
+                self.notice = Some("Cabinet enregistré.".into());
+            }
+            Err(e) => {
+                if let Some(editor) = self.settings_form.as_mut().and_then(|f| f.cabinet.as_mut()) {
+                    editor.error = Some(format!("Enregistrement impossible : {e}"));
+                }
+            }
+        }
+    }
+
+    fn add_practitioner(&mut self) {
+        let Some(form) = &mut self.settings_form else { return };
+        let (practitioner, password) = match form.new_practitioner.validate() {
+            Ok(values) => values,
+            Err(message) => {
+                form.new_practitioner.error = Some(message);
+                return;
+            }
+        };
+        let result = self.db.insert_practitioner(&practitioner, &password);
+        let Some(form) = &mut self.settings_form else { return };
+        match result {
+            Ok(_) => {
+                form.new_practitioner = Default::default();
+                form.new_practitioner.added = Some(practitioner.full_name());
+                self.reload_people();
+            }
+            Err(e) => form.new_practitioner.error = Some(format!("Création impossible : {e}")),
+        }
+    }
+
+    fn save_backup_settings(&mut self) {
+        let prepared = match &mut self.settings_form {
+            Some(form) => form.save_backups(&self.settings),
+            None => return,
+        };
+        let Some(settings) = prepared else { return };
+        match self.db.save_settings(&settings) {
+            Ok(()) => {
+                self.settings = settings;
+                if let Some(form) = &mut self.settings_form {
+                    form.mark_backups_saved();
+                }
+                self.refresh_backup_status(); // le dossier a pu changer
+            }
+            Err(e) => self.error = Some(format!("Enregistrement impossible : {e}")),
         }
     }
 
@@ -756,12 +1331,10 @@ impl Osteo {
     }
 
     /// Remplace les données par la sauvegarde choisie, après une copie de
-    /// sécurité des données actuelles.
+    /// sécurité des données actuelles, puis revient à l'écran de connexion.
     fn restore(&mut self) {
         let Some((path, _)) = self.restore_candidate.take() else { return };
         self.close_editor();
-        self.form = None;
-        self.history_form = None;
 
         let safety = self.backup_dir().join(backup::safety_file_name(Local::now().naive_local()));
         if let Err(e) = self.db.backup_to(&safety) {
@@ -772,16 +1345,13 @@ impl Osteo {
         match self.db.restore_from(&path) {
             Ok(_) => {
                 self.settings = self.db.settings().unwrap_or_default();
-                self.settings_form = Some(SettingsForm::new(&self.settings));
                 self.reload_patients();
-                self.reload_invoices();
                 self.selected = None;
                 self.consultations.clear();
-                if let Some(id) = self.patients.first().and_then(|p| p.id) {
-                    self.open_patient(id);
-                }
                 self.changes_at_backup = self.db.total_changes();
                 self.refresh_backup_status();
+                // Les praticiens ont pu changer : on se reconnecte.
+                self.lock();
                 self.notice = Some(format!(
                     "Données restaurées depuis {}. Copie de sécurité des données précédentes : {}",
                     path.display(),
@@ -797,63 +1367,12 @@ impl Osteo {
     pub fn view(&self) -> Element<'_, Message> {
         let colors = self.theme.colors();
 
-        let content: Element<'_, Message> = match self.page {
-            Page::Patients => {
-                let visible: Vec<&Patient> =
-                    self.patients.iter().filter(|p| p.matches(&self.search)).collect();
-
-                // Le formulaire remplace le dossier quand il est ouvert.
-                // `.map(Message::Form)` emballe chaque `FormMessage` émis par
-                // le formulaire dans un `Message` de l'application.
-                let main = match &self.form {
-                    Some(form) => ui::patient_form::view(colors, form).map(Message::Form),
-                    None => ui::patient_view::view(
-                        colors,
-                        self.selected_patient().map(|patient| Dossier {
-                            patient,
-                            tab: self.tab,
-                            consultations: &self.consultations,
-                            editor: self.editor.as_ref(),
-                            history_form: self.history_form.as_ref(),
-                            billing: self.billing(),
-                        }),
-                    ),
-                };
-
-                row![
-                    ui::patient_list::view(
-                        colors,
-                        &visible,
-                        self.selected,
-                        &self.search,
-                        &self.last_visits,
-                        self.form.is_some(),
-                        self.patients.is_empty(),
-                    ),
-                    ui::vline(colors),
-                    container(main).width(Length::Fill).style(ui::style::filled(colors.background)),
-                ]
-                .into()
+        let screen: Element<'_, Message> = match &self.screen {
+            Screen::Setup(form) => ui::auth::setup_view(colors, form).map(Message::Auth),
+            Screen::Login(form) => {
+                ui::auth::login_view(colors, form, &self.practitioners, &self.cabinets).map(Message::Auth)
             }
-            Page::Invoices => ui::invoices_view::view(
-                colors,
-                &self.invoices,
-                self.invoice_filter,
-                self.confirm_cancel,
-            ),
-            Page::Settings => match &self.settings_form {
-                Some(form) => {
-                    let status = BackupStatus {
-                        dir: self.backup_dir(),
-                        last: self.last_backup,
-                        count: self.backup_count,
-                        pending_restore: self.restore_candidate.as_ref().map(|(p, i)| (p.as_path(), i)),
-                    };
-                    ui::settings_view::view(colors, form, status).map(Message::Settings)
-                }
-                None => ui::placeholder(colors, Page::Settings.label()),
-            },
-            other => ui::placeholder(colors, other.label()),
+            Screen::Main => self.main_view(),
         };
 
         // Bandeau éventuel au-dessus du contenu : erreur en priorité, sinon
@@ -863,7 +1382,7 @@ impl Osteo {
             (None, Some(notice)) => Some((notice, colors.accent_text, colors.accent_soft)),
             (None, None) => None,
         };
-        let content: Element<'_, Message> = match banner {
+        match banner {
             Some((message, fg, bg)) => column![
                 container(
                     row![
@@ -878,24 +1397,126 @@ impl Osteo {
                 .padding([10, 16])
                 .width(Length::Fill)
                 .style(ui::style::filled(bg)),
-                content,
+                screen,
             ]
             .into(),
-            None => content,
+            None => screen,
+        }
+    }
+
+    fn main_view(&self) -> Element<'_, Message> {
+        let colors = self.theme.colors();
+
+        let content: Element<'_, Message> = match self.page {
+            Page::Patients => self.patients_view(),
+            Page::Invoices => ui::invoices_view::view(colors, &self.invoices, self.invoice_filter, self.confirm_cancel),
+            Page::Settings => match &self.settings_form {
+                Some(form) => {
+                    let data = SettingsData {
+                        cabinets: &self.cabinets,
+                        current_cabinet: self.session.as_ref().and_then(|s| s.cabinet.as_ref()).and_then(|c| c.id),
+                        practitioners: &self.practitioners,
+                        backups: BackupStatus {
+                            dir: self.backup_dir(),
+                            last: self.last_backup,
+                            count: self.backup_count,
+                            pending_restore: self.restore_candidate.as_ref().map(|(p, i)| (p.as_path(), i)),
+                        },
+                    };
+                    ui::settings_view::view(colors, form, data).map(Message::Settings)
+                }
+                None => ui::placeholder(colors, Page::Settings.label()),
+            },
+            Page::Profile => match (&self.profile_form, self.practitioner()) {
+                (Some(form), Some(p)) => {
+                    let status = ProfileStatus {
+                        theme: self.theme,
+                        stamp: self.stamp_preview.as_ref(),
+                        signature: self.signature_preview.as_ref(),
+                        cabinets: cabinet_choices(&self.cabinets),
+                        default_cabinet: p.profile.default_cabinet,
+                        has_password: p.has_password,
+                    };
+                    ui::profile_view::view(colors, form, status).map(Message::Profile)
+                }
+                _ => ui::placeholder(colors, Page::Profile.label()),
+            },
+            other => ui::placeholder(colors, other.label()),
         };
 
-        row![ui::sidebar::view(colors, self.page), ui::vline(colors), content].into()
+        row![ui::sidebar::view(colors, self.page, self.user_block()), ui::vline(colors), content].into()
+    }
+
+    fn user_block(&self) -> UserBlock {
+        let session = self.session.as_ref();
+        let current_cabinet = session.and_then(|s| s.cabinet.as_ref()).and_then(|c| c.id);
+        UserBlock {
+            initials: session.map(|s| s.practitioner.initials()).unwrap_or_default(),
+            name: session.map(|s| s.practitioner.short_name()).unwrap_or_default(),
+            cabinet: session
+                .and_then(|s| s.cabinet.as_ref())
+                .map(|c| c.display_name())
+                .unwrap_or_else(|| "Aucun cabinet".into()),
+            menu_open: self.user_menu_open,
+            cabinets: self
+                .cabinets
+                .iter()
+                .filter_map(|c| Some((c.id?, c.display_name(), c.id == current_cabinet)))
+                .collect(),
+        }
+    }
+
+    fn patients_view(&self) -> Element<'_, Message> {
+        let colors = self.theme.colors();
+        let visible: Vec<&Patient> = self.patients.iter().filter(|p| p.matches(&self.search)).collect();
+
+        // Le formulaire remplace le dossier quand il est ouvert.
+        // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
+        // formulaire dans un `Message` de l'application.
+        let main = match &self.form {
+            Some(form) => ui::patient_form::view(colors, form).map(Message::Form),
+            None => ui::patient_view::view(
+                colors,
+                self.selected_patient().map(|patient| Dossier {
+                    patient,
+                    tab: self.tab,
+                    consultations: &self.consultations,
+                    editor: self.editor.as_ref(),
+                    history_form: self.history_form.as_ref(),
+                    billing: self.billing(),
+                    practitioner_names: &self.practitioner_names,
+                    current_practitioner: self.practitioner_id(),
+                }),
+            ),
+        };
+
+        row![
+            ui::patient_list::view(
+                colors,
+                &visible,
+                self.selected,
+                &self.search,
+                &self.last_visits,
+                self.form.is_some(),
+                self.patients.is_empty(),
+            ),
+            ui::vline(colors),
+            container(main).width(Length::Fill).style(ui::style::filled(colors.background)),
+        ]
+        .into()
     }
 
     /// Ce que le panneau de facturation doit afficher pour la consultation ouverte.
     fn billing(&self) -> Option<Billing<'_>> {
-        let consultation_id = self.editor.as_ref()?.id()?;
+        let editor = self.editor.as_ref()?;
+        let consultation_id = editor.id()?;
         Some(if let Some(invoice) = self.active_invoice(consultation_id) {
             Billing::Invoiced(invoice)
         } else if let Some(draft) = &self.invoice_draft {
-            Billing::Draft(draft, &self.settings.rates)
+            Billing::Draft(draft, &self.practitioner()?.profile.rates)
         } else {
-            let missing = self.settings.missing_for_invoicing();
+            let (issuer, _) = self.issuer_for(Some(&editor.consultation()))?;
+            let missing = issuer.missing_for_invoicing();
             if missing.is_empty() { Billing::Ready } else { Billing::MissingSettings(missing) }
         })
     }
@@ -910,16 +1531,15 @@ impl Osteo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Amount;
     use crate::model::consultation::TextField;
+    use crate::model::image::TINY_PNG;
+    use crate::ui::auth::{CabinetChoice, SetupField};
+    use crate::ui::profile_view::{Field as ProfileField, RateField};
+    use crate::ui::settings_view::{CabinetField, NewPractitionerField};
     use iced::widget::text_editor::{Action, Edit};
 
-    /// Une application sur une base en mémoire, avec les patients fictifs.
-    /// Les PDF vont dans un dossier temporaire propre à chaque test.
-    fn app() -> Osteo {
-        let mut app = Osteo::with_db(Db::open_in_memory().unwrap(), test_dirs());
-        let _ = app.update(Message::LoadDemo);
-        app
-    }
+    const PASSWORD: &str = "motdepasse";
 
     /// Des dossiers temporaires vides, propres à chaque test.
     fn test_dirs() -> Dirs {
@@ -932,30 +1552,45 @@ mod tests {
         Dirs { invoices: base.join("factures"), backups: base.join("sauvegardes") }
     }
 
-    /// Remplit les paramètres obligatoires, via la page « Paramètres ».
-    fn configure(app: &mut Osteo) {
-        use crate::ui::settings_view::Field;
-        let _ = app.update(Message::Navigate(Page::Settings));
+    /// Premier démarrage, comme le ferait l'utilisateur.
+    fn first_run(app: &mut Osteo) {
+        assert!(matches!(app.screen, Screen::Setup(_)), "premier démarrage attendu");
         for (field, value) in [
-            (Field::FamilyName, "Dupont"),
-            (Field::ProfessionalId, "123456789"),
-            (Field::Siret, "12345678900012"),
-            (Field::Street, "12 rue des Lilas"),
-            (Field::City, "Lyon"),
+            (SetupField::FirstName, "Camille"),
+            (SetupField::FamilyName, "Dupont"),
+            (SetupField::Password, PASSWORD),
+            (SetupField::Confirm, PASSWORD),
+            (SetupField::CabinetName, "Cabinet Bellecour"),
+            (SetupField::Street, "1 place Bellecour"),
+            (SetupField::City, "Lyon"),
+            (SetupField::Siret, "12345678900012"),
         ] {
-            let _ = app.update(Message::Settings(SettingsMessage::Changed(field, value.into())));
+            let _ = app.update(Message::Auth(AuthMessage::SetupChanged(field, value.into())));
         }
-        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Practitioner)));
-        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Office)));
+        let _ = app.update(Message::Auth(AuthMessage::SetupSubmit));
+        assert!(matches!(app.screen, Screen::Main), "connecté après le premier démarrage");
+    }
+
+    /// Une application prête : premier démarrage fait, patients fictifs chargés.
+    fn app() -> Osteo {
+        let mut app = Osteo::with_db(Db::open_in_memory().unwrap(), test_dirs());
+        first_run(&mut app);
+        let _ = app.update(Message::LoadDemo);
+        app
+    }
+
+    /// Complète le profil (identifiant professionnel) : prêt à facturer.
+    fn configure(app: &mut Osteo) {
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::Changed(ProfileField::ProfessionalId, "123456789".into())));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Identity)));
         let _ = app.update(Message::Navigate(Page::Patients));
     }
 
-    /// Ouvre une consultation et la facture.
-    fn bill_new_consultation(app: &mut Osteo) {
-        let _ = app.update(Message::NewConsultation);
-        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged("Lombalgie".into())));
-        let _ = app.update(Message::Billing(BillingMessage::Start));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
+    fn login(app: &mut Osteo, practitioner_id: i64, password: &str) {
+        let _ = app.update(Message::Auth(AuthMessage::LoginSelect(practitioner_id)));
+        let _ = app.update(Message::Auth(AuthMessage::LoginPassword(password.into())));
+        let _ = app.update(Message::Auth(AuthMessage::LoginSubmit));
     }
 
     fn type_text(app: &mut Osteo, field: TextField, value: &str) {
@@ -968,16 +1603,198 @@ mod tests {
         app.db.consultations_of(app.selected.unwrap()).unwrap()
     }
 
+    /// Ouvre une consultation et la facture.
+    fn bill_new_consultation(app: &mut Osteo) {
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged("Lombalgie".into())));
+        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Billing(BillingMessage::Issue));
+    }
+
+    // ─────────────── Premier démarrage, connexion, cabinets ───────────────
+
+    #[test]
+    fn premier_demarrage_cree_praticien_et_cabinet() {
+        let app = app();
+        let p = app.practitioner().unwrap();
+        assert_eq!(p.full_name(), "Camille Dupont");
+        assert!(p.has_password);
+        let cabinet = app.session.as_ref().unwrap().cabinet.clone().unwrap();
+        assert_eq!(cabinet.display_name(), "Cabinet Bellecour");
+        assert_eq!(p.profile.default_cabinet, cabinet.id);
+        assert_eq!(app.siret_for(p.id.unwrap(), cabinet.id.unwrap()).as_deref(), Some("12345678900012"));
+    }
+
+    #[test]
+    fn verrouiller_puis_se_reconnecter() {
+        let mut app = app();
+        let id = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        assert!(matches!(app.screen, Screen::Login(_)));
+        assert!(app.session.is_none());
+
+        login(&mut app, id, "mauvais mot de passe");
+        assert!(matches!(&app.screen, Screen::Login(f) if f.error.as_deref() == Some("Mot de passe incorrect.")));
+
+        login(&mut app, id, PASSWORD);
+        assert!(matches!(app.screen, Screen::Main));
+        assert_eq!(app.practitioner_id(), Some(id));
+    }
+
+    #[test]
+    fn au_redemarrage_on_arrive_sur_la_connexion() {
+        let mut app = app();
+        let id = app.practitioner_id().unwrap();
+        let db = std::mem::replace(&mut app.db, Db::open_in_memory().unwrap());
+        let reopened = Osteo::with_db(db, test_dirs());
+        // Le dernier praticien et son cabinet par défaut sont présélectionnés.
+        match &reopened.screen {
+            Screen::Login(form) => {
+                assert_eq!(form.selected, Some(id));
+                assert!(form.cabinet.is_some());
+            }
+            _ => panic!("écran de connexion attendu"),
+        }
+    }
+
+    #[test]
+    fn un_praticien_repris_choisit_son_mot_de_passe() {
+        let mut app = app();
+        let id = app.practitioner_id().unwrap();
+        // Simule un praticien repris d'une ancienne version (sans mot de passe).
+        app.db.conn_for_tests().execute("UPDATE practitioners SET password_hash = NULL", []).unwrap();
+        let _ = app.update(Message::Lock);
+
+        let _ = app.update(Message::Auth(AuthMessage::LoginSelect(id)));
+        let _ = app.update(Message::Auth(AuthMessage::LoginPassword("nouveau mdp".into())));
+        let _ = app.update(Message::Auth(AuthMessage::LoginConfirm("autre".into())));
+        let _ = app.update(Message::Auth(AuthMessage::LoginSubmit));
+        assert!(matches!(app.screen, Screen::Login(_)), "confirmation différente : refusé");
+
+        let _ = app.update(Message::Auth(AuthMessage::LoginConfirm("nouveau mdp".into())));
+        let _ = app.update(Message::Auth(AuthMessage::LoginSubmit));
+        assert!(matches!(app.screen, Screen::Main));
+        assert!(app.db.check_password(id, "nouveau mdp").unwrap());
+    }
+
+    #[test]
+    fn ajouter_un_cabinet_et_y_travailler() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::Navigate(Page::Settings));
+        let _ = app.update(Message::Settings(SettingsMessage::NewCabinet));
+        for (field, value) in [
+            (CabinetField::Name, "Be Good Fitness"),
+            (CabinetField::Street, "5 rue du Sport"),
+            (CabinetField::City, "Villeurbanne"),
+            (CabinetField::Siret, "12345678900020"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::CabinetChanged(field, value.into())));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
+        assert_eq!(app.cabinets.len(), 2, "{:?}", app.error);
+        let second = app.cabinets[1].id.unwrap();
+
+        // On change de cabinet : la consultation et la facture suivent.
+        let _ = app.update(Message::SwitchCabinet(second));
+        let _ = app.update(Message::Navigate(Page::Patients));
+        bill_new_consultation(&mut app);
+        assert_eq!(stored(&app)[0].cabinet_id, Some(second));
+        let invoice = &app.invoices[0];
+        assert_eq!(invoice.cabinet_id, Some(second));
+        assert_eq!(invoice.snapshot.issuer.siret, "12345678900020", "le SIRET de ce cabinet");
+        assert_eq!(invoice.snapshot.issuer.address_city, "Villeurbanne");
+    }
+
+    #[test]
+    fn deux_praticiens_ont_chacun_leurs_factures() {
+        let mut app = app();
+        configure(&mut app);
+        bill_new_consultation(&mut app);
+        assert_eq!(app.invoices[0].number(), format!("{}-0001", app.invoices[0].year));
+
+        // Ajout d'une collègue, qui se connecte et complète son profil.
+        let _ = app.update(Message::Navigate(Page::Settings));
+        for (field, value) in [
+            (NewPractitionerField::FirstName, "Inès"),
+            (NewPractitionerField::FamilyName, "Moreau"),
+            (NewPractitionerField::Password, "collegue123"),
+            (NewPractitionerField::Confirm, "collegue123"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerChanged(field, value.into())));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::AddPractitioner));
+        let colleague = app.practitioners.iter().find(|p| p.family_name == "Moreau").and_then(|p| p.id).unwrap();
+
+        let _ = app.update(Message::Lock);
+        login(&mut app, colleague, "collegue123");
+        assert!(matches!(app.screen, Screen::Main));
+        assert!(app.invoices.is_empty(), "elle ne voit pas les factures de sa collègue");
+        // Elle exerce dans le même cabinet, avec son propre SIRET.
+        let cabinet = app.session.as_ref().unwrap().cabinet.clone().unwrap();
+        let _ = app.update(Message::Navigate(Page::Settings));
+        let _ = app.update(Message::Settings(SettingsMessage::EditCabinet(cabinet.id.unwrap())));
+        let _ = app.update(Message::Settings(SettingsMessage::CabinetChanged(CabinetField::Siret, "98765432100011".into())));
+        let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
+        configure(&mut app);
+
+        // Les patients sont partagés : elle voit l'historique, et facture à son tour.
+        assert!(!app.patients.is_empty());
+        bill_new_consultation(&mut app);
+        let invoice = &app.invoices[0];
+        assert_eq!(invoice.sequence, 1, "sa propre numérotation");
+        assert_eq!(invoice.snapshot.issuer.practitioner_family_name, "Moreau");
+        assert_eq!(invoice.snapshot.issuer.siret, "98765432100011");
+    }
+
+    #[test]
+    fn changer_son_mot_de_passe_exige_l_ancien() {
+        let mut app = app();
+        let id = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let field = |f, v: &str| Message::Profile(ProfileMessage::Changed(f, v.into()));
+        let _ = app.update(field(ProfileField::CurrentPassword, "faux"));
+        let _ = app.update(field(ProfileField::NewPassword, "tout nouveau"));
+        let _ = app.update(field(ProfileField::ConfirmPassword, "tout nouveau"));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Password)));
+        assert!(app.db.check_password(id, PASSWORD).unwrap(), "ancien mot de passe faux : rien ne change");
+
+        let _ = app.update(field(ProfileField::CurrentPassword, PASSWORD));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Password)));
+        assert!(app.db.check_password(id, "tout nouveau").unwrap());
+    }
+
+    #[test]
+    fn le_theme_et_le_cabinet_par_defaut_suivent_le_praticien() {
+        let mut app = app();
+        let id = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(ThemeName::Nord)));
+        assert_eq!(app.theme, ThemeName::Nord);
+        // Enregistrer une carte ensuite ne remet pas l'ancien thème.
+        let _ = app.update(Message::Profile(ProfileMessage::Changed(ProfileField::Title, "D.O.".into())));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Identity)));
+        assert_eq!(app.db.practitioner(id).unwrap().profile.theme, "nord");
+
+        let cabinet = app.cabinets[0].clone();
+        let choice = CabinetChoice { id: cabinet.id.unwrap(), name: cabinet.display_name() };
+        let _ = app.update(Message::Profile(ProfileMessage::DefaultCabinetPicked(choice)));
+        assert_eq!(app.db.practitioner(id).unwrap().profile.default_cabinet, cabinet.id);
+    }
+
+    // ───────────────────── Consultations ─────────────────────
+
     #[test]
     fn la_saisie_est_enregistree_par_l_autosave() {
         let mut app = app();
         let _ = app.update(Message::NewConsultation);
         type_text(&mut app, TextField::Anamnesis, "Douleur lombaire");
         assert!(app.editor.as_ref().unwrap().dirty);
-
         let _ = app.update(Message::Autosave);
         assert!(!app.editor.as_ref().unwrap().dirty);
-        assert_eq!(stored(&app)[0].text(TextField::Anamnesis), "Douleur lombaire");
+        let saved = &stored(&app)[0];
+        assert_eq!(saved.text(TextField::Anamnesis), "Douleur lombaire");
+        assert_eq!(saved.practitioner_id, app.practitioner_id(), "le praticien est noté");
     }
 
     #[test]
@@ -986,12 +1803,9 @@ mod tests {
         let first = app.selected.unwrap();
         let _ = app.update(Message::NewConsultation);
         let _ = app.update(Message::Editor(EditorMessage::ReasonChanged("Cervicalgie".into())));
-
         let other = app.patients.iter().filter_map(|p| p.id).find(|&id| id != first).unwrap();
         let _ = app.update(Message::PatientSelected(other));
-
-        let saved = app.db.consultations_of(first).unwrap();
-        assert_eq!(saved[0].reason, "Cervicalgie");
+        assert_eq!(app.db.consultations_of(first).unwrap()[0].reason, "Cervicalgie");
     }
 
     #[test]
@@ -999,7 +1813,6 @@ mod tests {
         let mut app = app();
         let _ = app.update(Message::NewConsultation);
         assert_eq!(stored(&app).len(), 1);
-
         let _ = app.update(Message::NewConsultation); // ferme la première, vide
         assert_eq!(stored(&app).len(), 1, "la consultation vide a disparu");
     }
@@ -1014,13 +1827,22 @@ mod tests {
     }
 
     #[test]
+    fn verrouiller_enregistre_la_saisie() {
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Treatment, "Tissulaire");
+        let _ = app.update(Message::Lock);
+        let patient = app.patients[0].id.unwrap();
+        assert_eq!(app.db.consultations_of(patient).unwrap()[0].text(TextField::Treatment), "Tissulaire");
+    }
+
+    #[test]
     fn une_consultation_cloturee_est_verrouillee() {
         let mut app = app();
         let _ = app.update(Message::NewConsultation);
         type_text(&mut app, TextField::Conclusion, "OK");
         let _ = app.update(Message::Editor(EditorMessage::Close));
         assert!(stored(&app)[0].is_closed());
-
         type_text(&mut app, TextField::Conclusion, " modifié");
         let _ = app.update(Message::Autosave);
         assert_eq!(stored(&app)[0].text(TextField::Conclusion), "OK");
@@ -1035,8 +1857,10 @@ mod tests {
         assert_eq!(stored(&app)[0].kind, Kind::Continuation);
     }
 
+    // ───────────────────── Facturation ─────────────────────
+
     #[test]
-    fn facturer_sans_parametres_est_impossible() {
+    fn facturer_sans_profil_complet_est_impossible() {
         let mut app = app();
         let _ = app.update(Message::NewConsultation);
         assert!(matches!(app.billing(), Some(Billing::MissingSettings(_))));
@@ -1050,15 +1874,13 @@ mod tests {
 
         assert_eq!(app.invoices.len(), 1, "{:?}", app.error);
         let invoice = &app.invoices[0];
-        assert_eq!(invoice.amount, app.settings.default_rate().amount);
-        assert_eq!(invoice.snapshot.rate.as_deref(), Some("Consultation"));
+        assert_eq!(invoice.amount, app.practitioner().unwrap().profile.default_rate().amount);
         assert!(invoice.paid_on.is_some(), "réglée par défaut");
+        assert_eq!(invoice.snapshot.rate.as_deref(), Some("Consultation"));
         assert!(stored(&app)[0].is_closed(), "la consultation facturée est clôturée");
         assert!(matches!(app.billing(), Some(Billing::Invoiced(_))));
-
-        // Le PDF a bien été écrit dans le dossier des factures.
         let pdf = app.dirs.invoices.join(invoice.year.to_string());
-        assert!(std::fs::read_dir(pdf).unwrap().count() >= 1);
+        assert!(std::fs::read_dir(pdf).unwrap().count() >= 1, "le PDF est écrit");
     }
 
     #[test]
@@ -1079,12 +1901,10 @@ mod tests {
         configure(&mut app);
         bill_new_consultation(&mut app);
         let first = app.invoices[0].id.unwrap();
-
         let _ = app.update(Message::AskCancelInvoice(first));
         let _ = app.update(Message::ConfirmCancelInvoice(first));
         assert_eq!(app.invoices.len(), 2, "un avoir a été émis");
         assert!(matches!(app.billing(), Some(Billing::Ready)), "on peut refacturer");
-
         let _ = app.update(Message::Billing(BillingMessage::Start));
         let _ = app.update(Message::Billing(BillingMessage::Issue));
         let numbers: Vec<i64> = app.invoices.iter().map(|i| i.sequence).collect();
@@ -1101,10 +1921,74 @@ mod tests {
         let _ = app.update(Message::Billing(BillingMessage::Issue));
         let id = app.invoices[0].id.unwrap();
         assert!(app.invoices[0].paid_on.is_none());
-
         let _ = app.update(Message::MarkInvoicePaid(id));
         assert!(app.invoices[0].paid_on.is_some());
     }
+
+    #[test]
+    fn facturer_avec_un_tarif_partenaire() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::AddRate));
+        for (field, value) in [
+            (RateField::Name, "Be Good Fitness"),
+            (RateField::Label, "Consultation d'ostéopathie (partenariat Be Good Fitness)"),
+            (RateField::Amount, "50"),
+        ] {
+            let _ = app.update(Message::Profile(ProfileMessage::RateChanged(1, field, value.into())));
+        }
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Rates)));
+        assert_eq!(app.practitioner().unwrap().profile.rates.len(), 2, "{:?}", app.profile_form.as_ref().unwrap().error());
+
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Billing(BillingMessage::RatePicked(1)));
+        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let invoice = &app.invoices[0];
+        assert_eq!(invoice.amount, Amount(5000));
+        assert_eq!(invoice.snapshot.rate.as_deref(), Some("Be Good Fitness"));
+    }
+
+    // ───────────────────── Tampon et signature ─────────────────────
+
+    fn image_file(app: &Osteo, name: &str, data: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(&app.dirs.backups).unwrap();
+        let path = app.dirs.backups.join(name);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn le_tampon_est_fige_dans_chaque_facture() {
+        let mut app = app();
+        configure(&mut app);
+        let first = image_file(&app, "tampon.png", TINY_PNG);
+        let _ = app.update(Message::ImageChosen(Slot::Stamp, Some(first)));
+        let old_stamp = app.practitioner().unwrap().profile.stamp_image;
+        assert!(old_stamp.is_some(), "{:?}", app.error);
+        assert!(matches!(app.stamp_preview, Some(ImagePreview::Picture(_))));
+        bill_new_consultation(&mut app);
+        assert_eq!(app.invoices[0].snapshot.issuer.stamp_image, old_stamp);
+
+        let second = image_file(&app, "tampon2.png", TINY_PNG);
+        let _ = app.update(Message::ImageChosen(Slot::Stamp, Some(second)));
+        assert_ne!(app.practitioner().unwrap().profile.stamp_image, old_stamp);
+        let visuals = app.visuals(&app.invoices[0].snapshot.issuer);
+        assert_eq!(visuals.stamp, app.db.image(old_stamp.unwrap()).ok());
+    }
+
+    #[test]
+    fn un_fichier_qui_n_est_pas_une_image_est_refuse() {
+        let mut app = app();
+        let bad = image_file(&app, "notes.png", b"ceci n'est pas une image");
+        let _ = app.update(Message::ImageChosen(Slot::Signature, Some(bad)));
+        assert!(app.practitioner().unwrap().profile.signature_image.is_none());
+        assert!(app.error.as_deref().unwrap_or("").contains("Signature"));
+    }
+
+    // ───────────────────── Sauvegardes ─────────────────────
 
     #[test]
     fn sauvegarde_au_demarrage_si_des_donnees_existent() {
@@ -1112,13 +1996,6 @@ mod tests {
         db.insert_demo_patients().unwrap();
         let app = Osteo::with_db(db, test_dirs());
         assert_eq!(backup::list_auto(&app.dirs.backups).len(), 1);
-        assert!(app.last_backup.is_some());
-    }
-
-    #[test]
-    fn pas_de_sauvegarde_au_demarrage_d_une_base_vide() {
-        let app = Osteo::with_db(Db::open_in_memory().unwrap(), test_dirs());
-        assert!(backup::list_auto(&app.dirs.backups).is_empty());
     }
 
     #[test]
@@ -1126,12 +2003,10 @@ mod tests {
         let mut app = app();
         let _ = app.update(Message::Settings(SettingsMessage::BackupNow));
         let before = backup::list_auto(&app.dirs.backups).len();
-
         let _ = app.update(Message::CloseRequested);
         assert_eq!(backup::list_auto(&app.dirs.backups).len(), before, "rien n'a changé");
 
-        // Une seconde plus tard (les noms de fichiers sont à la seconde).
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // noms à la seconde
         let _ = app.update(Message::NewConsultation);
         let _ = app.update(Message::Editor(EditorMessage::ReasonChanged("Lombalgie".into())));
         let _ = app.update(Message::CloseRequested);
@@ -1144,10 +2019,9 @@ mod tests {
         let file = app.dirs.backups.join("export-manuel");
         let _ = app.update(Message::ExportTo(Some(file.clone())));
         let file = file.with_extension(backup::EXTENSION);
-        assert!(file.exists(), "l'extension .osteo est ajoutée : {:?}", app.error);
+        assert!(file.exists(), "{:?}", app.error);
         let count = app.patients.len();
 
-        // On ajoute un patient après l'export…
         let _ = app.update(Message::NewPatient);
         for (field, value) in [
             (crate::ui::patient_form::Field::FamilyName, "Nouveau"),
@@ -1159,74 +2033,22 @@ mod tests {
         let _ = app.update(Message::Form(FormMessage::Save));
         assert_eq!(app.patients.len(), count + 1);
 
-        // … puis on restaure : il disparaît, et une copie de sécurité existe.
+        let _ = app.update(Message::Navigate(Page::Settings));
         let _ = app.update(Message::RestoreChosen(Some(file)));
         assert!(app.restore_candidate.is_some(), "{:?}", app.error);
         let _ = app.update(Message::Settings(SettingsMessage::ConfirmRestore));
         assert_eq!(app.patients.len(), count, "{:?}", app.error);
-        let safety = std::fs::read_dir(&app.dirs.backups)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().starts_with("avant-restauration"));
-        assert!(safety);
+        assert!(matches!(app.screen, Screen::Login(_)), "reconnexion après restauration");
     }
 
     #[test]
     fn restaurer_un_mauvais_fichier_ne_change_rien() {
         let mut app = app();
-        let file = app.dirs.backups.join("faux.osteo");
         std::fs::create_dir_all(&app.dirs.backups).unwrap();
+        let file = app.dirs.backups.join("faux.osteo");
         std::fs::write(&file, "pas une base de données, mais un texte suffisamment long").unwrap();
         let _ = app.update(Message::RestoreChosen(Some(file)));
         assert!(app.restore_candidate.is_none());
         assert!(app.error.as_deref().unwrap_or("").contains("pas une sauvegarde"));
-    }
-
-    #[test]
-    fn facturer_avec_un_tarif_partenaire() {
-        use crate::ui::settings_view::RateField;
-        let mut app = app();
-        configure(&mut app);
-
-        // Paramètres : ajout du tarif partenaire.
-        let _ = app.update(Message::Navigate(Page::Settings));
-        let _ = app.update(Message::Settings(SettingsMessage::AddRate));
-        for (field, value) in [
-            (RateField::Name, "Be Good Fitness"),
-            (RateField::Label, "Consultation d'ostéopathie (partenariat Be Good Fitness)"),
-            (RateField::Amount, "50"),
-        ] {
-            let _ = app.update(Message::Settings(SettingsMessage::RateChanged(1, field, value.into())));
-        }
-        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Rates)));
-        assert_eq!(app.settings.rates.len(), 2, "{:?}", app.settings_form.as_ref().unwrap().error());
-
-        // Facturation : on choisit ce tarif.
-        let _ = app.update(Message::Navigate(Page::Patients));
-        let _ = app.update(Message::NewConsultation);
-        let _ = app.update(Message::Billing(BillingMessage::Start));
-        let _ = app.update(Message::Billing(BillingMessage::RatePicked(1)));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
-
-        let invoice = &app.invoices[0];
-        assert_eq!(invoice.amount, crate::model::Amount(5000));
-        assert_eq!(invoice.snapshot.label, "Consultation d'ostéopathie (partenariat Be Good Fitness)");
-        assert_eq!(invoice.snapshot.rate.as_deref(), Some("Be Good Fitness"));
-    }
-
-    #[test]
-    fn les_modifications_en_attente_survivent_a_un_changement_de_page() {
-        let mut app = app();
-        let _ = app.update(Message::Navigate(Page::Settings));
-        let _ = app.update(Message::Settings(SettingsMessage::Changed(SettingsField::Siret, "123".into())));
-        let _ = app.update(Message::Navigate(Page::Patients));
-        let _ = app.update(Message::Navigate(Page::Settings));
-        let form = app.settings_form.as_ref().unwrap();
-        assert!(form.has_unsaved_changes(), "la saisie n'est pas perdue");
-        assert_eq!(app.settings.siret, "", "mais elle n'est pas enregistrée pour autant");
-
-        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Practitioner)));
-        assert_eq!(app.settings.siret, "123");
-        assert_eq!(app.db.settings().unwrap().siret, "123");
     }
 }

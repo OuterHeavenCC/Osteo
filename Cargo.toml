@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+argon2 = "0.6.0"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0.0"
-iced = { version = "0.14", features = ["smol"] }
+iced = { version = "0.14", features = ["image", "smol"] }
 open = "5.4.5"
 rfd = "0.18"
 rusqlite = { version = "0.43", features = ["backup", "bundled", "chrono"] }

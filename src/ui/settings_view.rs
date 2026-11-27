@@ -1,97 +1,61 @@
-//! La page « Paramètres » : praticien, cabinet, tarifs, facturation,
-//! sauvegardes.
-//!
-//! Chaque carte s'enregistre **indépendamment**, avec son propre bouton :
-//! enregistrer les tarifs n'enregistre pas une saisie à moitié faite dans la
-//! carte « Cabinet ». Pour cela, le formulaire garde un brouillon complet, et
-//! l'enregistrement d'une carte (`Section`) ne recopie que ses champs dans
-//! les paramètres enregistrés.
+//! La page « Paramètres » : ce qui est commun à tous les praticiens.
+//! Les cabinets, la liste des praticiens et les sauvegardes. Les réglages
+//! personnels sont dans « Mon profil » (menu sous le nom du praticien).
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
-use super::style;
+use super::{avatar, style};
+use crate::auth;
 use crate::db::BackupInfo;
-use crate::model::settings::Rate;
-use crate::model::{Amount, Settings};
+use crate::model::{Cabinet, Practitioner, Settings};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
-/// Les cartes de la page, chacune enregistrée séparément.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Section {
-    Practitioner,
-    Office,
-    Rates,
-    Invoicing,
-    Backups,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Field {
-    FirstName,
-    FamilyName,
-    Title,
-    ProfessionalIdLabel,
-    ProfessionalId,
-    Siret,
-    OfficeName,
+pub enum CabinetField {
+    Name,
     Street,
     Complement,
     Zipcode,
     City,
     Phone,
     Email,
-    Footer,
-    StartNumber,
-    BackupDir,
-    BackupKeep,
-}
-
-impl Field {
-    /// La carte à laquelle appartient le champ.
-    fn section(self) -> Section {
-        match self {
-            Field::FirstName
-            | Field::FamilyName
-            | Field::Title
-            | Field::ProfessionalIdLabel
-            | Field::ProfessionalId
-            | Field::Siret => Section::Practitioner,
-            Field::OfficeName
-            | Field::Street
-            | Field::Complement
-            | Field::Zipcode
-            | Field::City
-            | Field::Phone
-            | Field::Email => Section::Office,
-            Field::Footer | Field::StartNumber => Section::Invoicing,
-            Field::BackupDir | Field::BackupKeep => Section::Backups,
-        }
-    }
+    /// Le SIRET du praticien connecté pour ce cabinet.
+    Siret,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RateField {
-    Name,
-    Label,
-    Amount,
+pub enum NewPractitionerField {
+    FirstName,
+    FamilyName,
+    Password,
+    Confirm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupField {
+    Dir,
+    Keep,
 }
 
 #[derive(Debug, Clone)]
 pub enum SettingsMessage {
-    Changed(Field, String),
-    // Édition de la liste des tarifs (`usize` : position du tarif).
-    RateChanged(usize, RateField, String),
-    AddRate,
-    RemoveRate(usize),
-    SetDefaultRate(usize),
-    /// Enregistre une carte (traité par l'application).
-    Save(Section),
-    // Actions de sauvegarde (traitées par l'application, pas par le formulaire).
+    // Cabinets.
+    EditCabinet(i64),
+    NewCabinet,
+    CabinetChanged(CabinetField, String),
+    SaveCabinet,
+    CloseCabinet,
+    // Praticiens.
+    NewPractitionerChanged(NewPractitionerField, String),
+    AddPractitioner,
+    // Réglages des sauvegardes.
+    BackupChanged(BackupField, String),
+    SaveBackupSettings,
+    // Actions de sauvegarde (traitées par l'application).
     BackupNow,
     ExportBackup,
     PickRestore,
@@ -101,349 +65,202 @@ pub enum SettingsMessage {
     OpenBackupDir,
 }
 
-/// Un tarif en cours d'édition : le montant reste du texte jusqu'à la validation.
-#[derive(Debug, Clone)]
-struct RateInput {
-    name: String,
-    label: String,
-    amount: String,
+/// Le cabinet en cours de modification (ou de création si `id` est `None`).
+pub struct CabinetEditor {
+    pub draft: Cabinet,
+    pub siret: String,
+    pub dirty: bool,
+    pub error: Option<String>,
 }
 
-/// L'état des sauvegardes, affiché dans la carte du même nom.
-pub struct BackupStatus<'a> {
-    /// Possédé (`PathBuf`) et non emprunté (`&Path`) : ce chemin est calculé
-    /// à la volée dans `view`, il n'existe nulle part ailleurs à emprunter.
-    pub dir: PathBuf,
-    pub last: Option<NaiveDateTime>,
-    pub count: usize,
-    /// Sauvegarde choisie pour être restaurée, en attente de confirmation.
-    pub pending_restore: Option<(&'a Path, &'a BackupInfo)>,
+impl CabinetEditor {
+    pub fn new(cabinet: Cabinet, siret: String) -> Self {
+        Self { draft: cabinet, siret, dirty: false, error: None }
+    }
+
+    fn field_mut(&mut self, field: CabinetField) -> &mut String {
+        let c = &mut self.draft;
+        match field {
+            CabinetField::Name => &mut c.name,
+            CabinetField::Street => &mut c.address_street,
+            CabinetField::Complement => &mut c.address_complement,
+            CabinetField::Zipcode => &mut c.address_zipcode,
+            CabinetField::City => &mut c.address_city,
+            CabinetField::Phone => &mut c.phone,
+            CabinetField::Email => &mut c.email,
+            CabinetField::Siret => &mut self.siret,
+        }
+    }
+
+    fn value(&self, field: CabinetField) -> &str {
+        let c = &self.draft;
+        match field {
+            CabinetField::Name => &c.name,
+            CabinetField::Street => &c.address_street,
+            CabinetField::Complement => &c.address_complement,
+            CabinetField::Zipcode => &c.address_zipcode,
+            CabinetField::City => &c.address_city,
+            CabinetField::Phone => &c.phone,
+            CabinetField::Email => &c.email,
+            CabinetField::Siret => &self.siret,
+        }
+    }
+
+    /// Le cabinet nettoyé, prêt à enregistrer, et le SIRET.
+    pub fn validate(&self) -> Result<(Cabinet, String), String> {
+        let trim = |s: &str| s.trim().to_string();
+        let c = &self.draft;
+        let cabinet = Cabinet {
+            id: c.id,
+            name: trim(&c.name),
+            address_street: trim(&c.address_street),
+            address_complement: trim(&c.address_complement),
+            address_zipcode: trim(&c.address_zipcode),
+            address_city: trim(&c.address_city),
+            phone: trim(&c.phone),
+            email: trim(&c.email),
+        };
+        if cabinet.name.is_empty() && cabinet.address_city.is_empty() {
+            return Err("Donnez au moins un nom ou une ville au cabinet.".into());
+        }
+        Ok((cabinet, trim(&self.siret)))
+    }
 }
 
-/// Le formulaire garde des textes ; la conversion (montant, numéro) se fait
-/// à l'enregistrement, comme pour la date de naissance du patient.
+/// Ajout d'un praticien (un collègue, un remplaçant…).
+#[derive(Debug, Clone, Default)]
+pub struct NewPractitionerForm {
+    first_name: String,
+    family_name: String,
+    password: String,
+    confirm: String,
+    pub error: Option<String>,
+    /// Nom du dernier praticien ajouté, pour le confirmer à l'écran.
+    pub added: Option<String>,
+}
+
+impl NewPractitionerForm {
+    pub fn validate(&self) -> Result<(Practitioner, String), String> {
+        if self.family_name.trim().is_empty() {
+            return Err("Le nom est obligatoire.".into());
+        }
+        auth::validate_new(&self.password, &self.confirm)?;
+        Ok((Practitioner::new(&self.first_name, &self.family_name), self.password.clone()))
+    }
+}
+
+/// L'état de la page : éditeurs et réglages des sauvegardes.
 pub struct SettingsForm {
-    /// Brouillon des champs texte simples.
-    draft: Settings,
-    rates: Vec<RateInput>,
-    default_rate: usize,
-    start_number: String,
+    pub cabinet: Option<CabinetEditor>,
+    pub new_practitioner: NewPractitionerForm,
+    backup_dir: String,
     backup_keep: String,
-    /// Cartes modifiées depuis leur dernier enregistrement.
-    dirty: HashSet<Section>,
-    /// Erreur de validation, rattachée à la carte concernée.
-    error: Option<(Section, String)>,
-    /// Dernière carte enregistrée avec succès (pour afficher « ✓ Enregistré »).
-    saved: Option<Section>,
+    backups_dirty: bool,
+    backups_error: Option<String>,
 }
 
 impl SettingsForm {
     pub fn new(settings: &Settings) -> Self {
         Self {
-            rates: settings
-                .rates
-                .iter()
-                .map(|r| RateInput { name: r.name.clone(), label: r.label.clone(), amount: r.amount.to_input() })
-                .collect(),
-            default_rate: settings.default_rate,
-            start_number: settings.invoice_start_number.to_string(),
+            cabinet: None,
+            new_practitioner: NewPractitionerForm::default(),
+            backup_dir: settings.backup_dir.clone(),
             backup_keep: settings.backup_keep.to_string(),
-            draft: settings.clone(),
-            dirty: HashSet::new(),
-            error: None,
-            saved: None,
+            backups_dirty: false,
+            backups_error: None,
         }
     }
 
     /// Des modifications attendent-elles d'être enregistrées ?
     pub fn has_unsaved_changes(&self) -> bool {
-        !self.dirty.is_empty()
-    }
-
-    /// L'erreur de validation en cours, s'il y en a une (utile aux tests ;
-    /// l'interface l'affiche directement dans la carte concernée).
-    #[cfg(test)]
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_ref().map(|(_, message)| message.as_str())
-    }
-
-    fn field_mut(&mut self, field: Field) -> &mut String {
-        let s = &mut self.draft;
-        match field {
-            Field::FirstName => &mut s.practitioner_first_name,
-            Field::FamilyName => &mut s.practitioner_family_name,
-            Field::Title => &mut s.practitioner_title,
-            Field::ProfessionalIdLabel => &mut s.professional_id_label,
-            Field::ProfessionalId => &mut s.professional_id,
-            Field::Siret => &mut s.siret,
-            Field::OfficeName => &mut s.office_name,
-            Field::Street => &mut s.address_street,
-            Field::Complement => &mut s.address_complement,
-            Field::Zipcode => &mut s.address_zipcode,
-            Field::City => &mut s.address_city,
-            Field::Phone => &mut s.phone,
-            Field::Email => &mut s.email,
-            Field::Footer => &mut s.invoice_footer,
-            Field::StartNumber => &mut self.start_number,
-            Field::BackupDir => &mut s.backup_dir,
-            Field::BackupKeep => &mut self.backup_keep,
-        }
-    }
-
-    fn value(&self, field: Field) -> &str {
-        let s = &self.draft;
-        match field {
-            Field::FirstName => &s.practitioner_first_name,
-            Field::FamilyName => &s.practitioner_family_name,
-            Field::Title => &s.practitioner_title,
-            Field::ProfessionalIdLabel => &s.professional_id_label,
-            Field::ProfessionalId => &s.professional_id,
-            Field::Siret => &s.siret,
-            Field::OfficeName => &s.office_name,
-            Field::Street => &s.address_street,
-            Field::Complement => &s.address_complement,
-            Field::Zipcode => &s.address_zipcode,
-            Field::City => &s.address_city,
-            Field::Phone => &s.phone,
-            Field::Email => &s.email,
-            Field::Footer => &s.invoice_footer,
-            Field::StartNumber => &self.start_number,
-            Field::BackupDir => &s.backup_dir,
-            Field::BackupKeep => &self.backup_keep,
-        }
+        self.backups_dirty || self.cabinet.as_ref().is_some_and(|e| e.dirty)
     }
 
     pub fn update(&mut self, message: SettingsMessage) {
-        // Chaque branche renvoie la carte touchée, pour la marquer modifiée.
-        let section = match message {
-            SettingsMessage::Changed(field, value) => {
-                *self.field_mut(field) = value;
-                field.section()
-            }
-            SettingsMessage::RateChanged(index, field, value) => {
-                // `get_mut` renvoie `None` si l'index n'existe pas : pas de panique.
-                if let Some(rate) = self.rates.get_mut(index) {
-                    match field {
-                        RateField::Name => rate.name = value,
-                        RateField::Label => rate.label = value,
-                        RateField::Amount => rate.amount = value,
-                    }
+        match message {
+            SettingsMessage::CabinetChanged(field, value) => {
+                if let Some(editor) = &mut self.cabinet {
+                    *editor.field_mut(field) = value;
+                    editor.dirty = true;
                 }
-                Section::Rates
             }
-            SettingsMessage::AddRate => {
-                self.rates.push(RateInput { name: String::new(), label: Rate::standard().label, amount: String::new() });
-                Section::Rates
+            SettingsMessage::CloseCabinet => self.cabinet = None,
+            SettingsMessage::NewPractitionerChanged(field, value) => {
+                let f = &mut self.new_practitioner;
+                let target = match field {
+                    NewPractitionerField::FirstName => &mut f.first_name,
+                    NewPractitionerField::FamilyName => &mut f.family_name,
+                    NewPractitionerField::Password => &mut f.password,
+                    NewPractitionerField::Confirm => &mut f.confirm,
+                };
+                *target = value;
+                f.added = None;
             }
-            SettingsMessage::RemoveRate(index) => {
-                // On garde toujours au moins un tarif.
-                if self.rates.len() > 1 && index < self.rates.len() {
-                    self.rates.remove(index);
-                    // Le tarif par défaut suit son déplacement dans la liste.
-                    if self.default_rate > index || self.default_rate >= self.rates.len() {
-                        self.default_rate = self.default_rate.saturating_sub(1);
-                    }
+            SettingsMessage::BackupChanged(field, value) => {
+                match field {
+                    BackupField::Dir => self.backup_dir = value,
+                    BackupField::Keep => self.backup_keep = value,
                 }
-                Section::Rates
+                self.backups_dirty = true;
             }
-            SettingsMessage::SetDefaultRate(index) => {
-                if index < self.rates.len() {
-                    self.default_rate = index;
-                }
-                Section::Rates
-            }
-            // Les autres messages sont des actions traitées par l'application.
-            _ => return,
-        };
-        self.dirty.insert(section);
-        if self.saved == Some(section) {
-            self.saved = None;
+            _ => {}
         }
     }
 
-    /// Prépare l'enregistrement d'une carte : part des paramètres enregistrés
-    /// (`current`) et n'y recopie que les champs de cette carte.
-    ///
-    /// En cas d'erreur, le message est rattaché à la carte et rien ne change.
-    pub fn save(&mut self, section: Section, current: &Settings) -> Option<Settings> {
-        match self.apply(section, current.clone()) {
-            Ok(settings) => Some(settings),
-            Err(message) => {
-                self.error = Some((section, message));
+    /// Les paramètres globaux avec les réglages de sauvegarde saisis.
+    pub fn save_backups(&mut self, current: &Settings) -> Option<Settings> {
+        let keep = self.backup_keep.trim().parse().ok().filter(|n: &i64| *n >= 1);
+        match keep {
+            Some(keep) => {
+                Some(Settings { backup_dir: self.backup_dir.trim().to_string(), backup_keep: keep, ..current.clone() })
+            }
+            None => {
+                self.backups_error = Some("Le nombre de sauvegardes à conserver doit être d'au moins 1.".into());
                 None
             }
         }
     }
 
-    /// À appeler une fois l'enregistrement réussi en base.
-    pub fn mark_saved(&mut self, section: Section) {
-        self.dirty.remove(&section);
-        self.error = None;
-        self.saved = Some(section);
+    pub fn mark_backups_saved(&mut self) {
+        self.backups_dirty = false;
+        self.backups_error = None;
     }
 
-    /// À appeler si l'écriture en base a échoué.
-    pub fn mark_failed(&mut self, section: Section, message: String) {
-        self.error = Some((section, message));
-    }
-
-    fn apply(&self, section: Section, mut s: Settings) -> Result<Settings, String> {
-        let d = &self.draft;
-        match section {
-            Section::Practitioner => {
-                s.practitioner_first_name = d.practitioner_first_name.trim().to_string();
-                s.practitioner_family_name = d.practitioner_family_name.trim().to_string();
-                s.practitioner_title = d.practitioner_title.trim().to_string();
-                s.professional_id_label = d.professional_id_label.trim().to_string();
-                s.professional_id = d.professional_id.trim().to_string();
-                s.siret = d.siret.trim().to_string();
-            }
-            Section::Office => {
-                s.office_name = d.office_name.trim().to_string();
-                s.address_street = d.address_street.trim().to_string();
-                s.address_complement = d.address_complement.trim().to_string();
-                s.address_zipcode = d.address_zipcode.trim().to_string();
-                s.address_city = d.address_city.trim().to_string();
-                s.phone = d.phone.trim().to_string();
-                s.email = d.email.trim().to_string();
-            }
-            Section::Rates => {
-                s.rates = validate_rates(&self.rates)?;
-                s.default_rate = self.default_rate.min(s.rates.len() - 1);
-            }
-            Section::Invoicing => {
-                s.invoice_footer = d.invoice_footer.trim().to_string();
-                s.invoice_start_number = parse_at_least_one(&self.start_number)
-                    .ok_or("Le numéro de reprise doit être un entier supérieur ou égal à 1.")?;
-            }
-            Section::Backups => {
-                s.backup_dir = d.backup_dir.trim().to_string();
-                s.backup_keep = parse_at_least_one(&self.backup_keep)
-                    .ok_or("Le nombre de sauvegardes à conserver doit être d'au moins 1.")?;
-            }
-        }
-        Ok(s)
+    /// Le dossier choisi dans la boîte de dialogue.
+    pub fn set_backup_dir(&mut self, dir: String) {
+        self.backup_dir = dir;
+        self.backups_dirty = true;
     }
 }
 
-fn parse_at_least_one(input: &str) -> Option<i64> {
-    input.trim().parse().ok().filter(|n: &i64| *n >= 1)
+/// L'état des sauvegardes, affiché dans la carte du même nom.
+pub struct BackupStatus<'a> {
+    pub dir: PathBuf,
+    pub last: Option<NaiveDateTime>,
+    pub count: usize,
+    pub pending_restore: Option<(&'a Path, &'a BackupInfo)>,
 }
 
-/// Vérifie les tarifs saisis : noms uniques et non vides, montants valides.
-fn validate_rates(inputs: &[RateInput]) -> Result<Vec<Rate>, String> {
-    let mut rates: Vec<Rate> = Vec::with_capacity(inputs.len());
-    for (i, input) in inputs.iter().enumerate() {
-        let position = i + 1;
-        let name = input.name.trim().to_string();
-        if name.is_empty() {
-            return Err(format!("Tarif n° {position} : le nom est obligatoire."));
-        }
-        if rates.iter().any(|r| r.name.to_lowercase() == name.to_lowercase()) {
-            return Err(format!("Deux tarifs s'appellent « {name} » : les noms doivent être différents."));
-        }
-        let label = input.label.trim().to_string();
-        if label.is_empty() {
-            return Err(format!("Tarif « {name} » : la désignation sur la facture est obligatoire."));
-        }
-        let amount = Amount::parse(&input.amount)
-            .filter(|a| a.cents() > 0)
-            .ok_or(format!("Tarif « {name} » : montant invalide (exemple : 60 ou 55,50)."))?;
-        rates.push(Rate { name, label, amount });
-    }
-    if rates.is_empty() {
-        return Err("Il faut au moins un tarif.".into());
-    }
-    Ok(rates)
+/// Les données affichées par la page.
+pub struct SettingsData<'a> {
+    pub cabinets: &'a [Cabinet],
+    pub current_cabinet: Option<i64>,
+    pub practitioners: &'a [Practitioner],
+    pub backups: BackupStatus<'a>,
 }
 
 // ───────────────────────────── Affichage ─────────────────────────────
 
-pub fn view<'a>(
-    c: &'static Colors,
-    form: &'a SettingsForm,
-    backups: BackupStatus<'a>,
-) -> Element<'a, SettingsMessage> {
-    let input = |field: Field, label: &'a str, placeholder: &'a str| -> Element<'a, SettingsMessage> {
-        column![
-            text(label).size(13).font(SEMIBOLD).color(c.text),
-            text_input(placeholder, form.value(field))
-                .on_input(move |v| SettingsMessage::Changed(field, v))
-                .padding([10, 12])
-                .style(style::input(c)),
-        ]
-        .spacing(6)
-        .width(Length::Fill)
-        .into()
-    };
-
-    let practitioner = card(
-        c,
-        form,
-        Section::Practitioner,
-        "Praticien",
-        column![
-            row![input(Field::FirstName, "Prénom *", ""), input(Field::FamilyName, "Nom *", "")].spacing(16),
-            input(Field::Title, "Titre", "Ostéopathe D.O."),
-            row![
-                input(Field::ProfessionalIdLabel, "Libellé de l'identifiant", "N° ADELI"),
-                input(Field::ProfessionalId, "Identifiant professionnel *", ""),
-            ]
-            .spacing(16),
-            input(Field::Siret, "SIRET *", "123 456 789 00012"),
-        ]
-        .spacing(16),
-    );
-
-    let office = card(
-        c,
-        form,
-        Section::Office,
-        "Cabinet",
-        column![
-            input(Field::OfficeName, "Nom du cabinet", "Facultatif"),
-            input(Field::Street, "Adresse *", "N° et rue"),
-            input(Field::Complement, "Complément d'adresse", ""),
-            row![input(Field::Zipcode, "Code postal", ""), input(Field::City, "Ville *", "")].spacing(16),
-            row![input(Field::Phone, "Téléphone", ""), input(Field::Email, "E-mail", "")].spacing(16),
-        ]
-        .spacing(16),
-    );
-
-    let invoicing = card(
-        c,
-        form,
-        Section::Invoicing,
-        "Facturation",
-        column![
-            input(Field::Footer, "Mentions en bas de facture", ""),
-            input(Field::StartNumber, "Premier numéro de facture de l'année", "1"),
-            text("Si vous arrivez d'un autre logiciel en cours d'année, indiquez ici le numéro qui suit votre dernière facture. Il ne s'applique que tant qu'aucune facture n'a été émise cette année.")
-                .size(12)
-                .color(c.muted),
-        ]
-        .spacing(16),
-    );
-
-    let backups = backup_card(
-        c,
-        form,
-        &backups,
-        input(Field::BackupDir, "Dossier des sauvegardes automatiques", "Dossier par défaut"),
-        input(Field::BackupKeep, "Nombre à conserver", "30"),
-    );
-
+pub fn view<'a>(c: &'static Colors, form: &'a SettingsForm, data: SettingsData<'a>) -> Element<'a, SettingsMessage> {
     scrollable(
         container(
             column![
                 text("Paramètres").size(22).font(BOLD).color(c.text),
-                text("Ces informations figurent sur vos factures. Les champs * sont obligatoires pour facturer.")
+                text("Réglages communs à tous les praticiens. Vos réglages personnels (tarifs, tampon, mot de passe…) sont dans « Mon profil », en cliquant sur votre nom en bas à gauche.")
                     .color(c.muted),
-                practitioner,
-                office,
-                rates_card(c, form),
-                invoicing,
-                backups,
+                cabinets_card(c, form, &data),
+                practitioners_card(c, form, data.practitioners),
+                backups_card(c, form, &data.backups),
             ]
             .spacing(20)
             .max_width(900),
@@ -454,101 +271,196 @@ pub fn view<'a>(
     .into()
 }
 
-/// Le pied d'une carte : état de la carte et bouton « Enregistrer ».
-fn save_bar<'a>(c: &'static Colors, form: &'a SettingsForm, section: Section) -> Element<'a, SettingsMessage> {
-    let dirty = form.dirty.contains(&section);
-    let status: Element<'a, SettingsMessage> = match &form.error {
-        Some((s, message)) if *s == section => text(message.as_str()).size(13).color(c.danger).into(),
-        _ if dirty => text("Modifications non enregistrées").size(13).color(c.muted).into(),
-        _ if form.saved == Some(section) => text("✓ Enregistré").size(13).color(c.accent_text).into(),
-        _ => space().into(),
-    };
-    row![
-        container(status).width(Length::Fill),
-        button(text("Enregistrer").font(SEMIBOLD))
-            .padding([8, 16])
-            .style(style::primary_button(c))
-            // Inactif tant qu'il n'y a rien à enregistrer dans cette carte.
-            .on_press_maybe(dirty.then_some(SettingsMessage::Save(section))),
+fn cabinets_card<'a>(c: &'static Colors, form: &'a SettingsForm, data: &SettingsData<'a>) -> Element<'a, SettingsMessage> {
+    let list = Column::with_children(data.cabinets.iter().filter_map(|cabinet| {
+        let id = cabinet.id?;
+        let editing = form.cabinet.as_ref().is_some_and(|e| e.draft.id == Some(id));
+        let mut label = column![text(cabinet.display_name()).font(SEMIBOLD).color(c.text)];
+        let address = format!("{} {} {}", cabinet.address_street, cabinet.address_zipcode, cabinet.address_city);
+        if !address.trim().is_empty() {
+            label = label.push(text(address.trim().to_string()).size(12).color(c.muted));
+        }
+        let mut line = row![label.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        if data.current_cabinet == Some(id) {
+            line = line.push(
+                container(text("Cabinet actuel").size(12).font(SEMIBOLD).color(c.accent_text))
+                    .padding([3, 8])
+                    .style(style::tag(c, c.accent_soft)),
+            );
+        }
+        Some(
+            button(line)
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(style::list_item(c, editing))
+                .on_press(SettingsMessage::EditCabinet(id))
+                .into(),
+        )
+    }))
+    .spacing(4);
+
+    let mut content = column![
+        text("Cliquez sur un cabinet pour le modifier. Pour travailler dans un autre cabinet, utilisez le menu sous votre nom.")
+            .size(12)
+            .color(c.muted),
+        list,
     ]
-    .spacing(12)
-    .align_y(Alignment::Center)
+    .spacing(12);
+
+    match &form.cabinet {
+        Some(editor) => content = content.push(cabinet_editor(c, editor)),
+        None => {
+            content = content.push(
+                button(text("+ Ajouter un cabinet").font(SEMIBOLD))
+                    .padding([8, 14])
+                    .style(style::secondary_button(c))
+                    .on_press(SettingsMessage::NewCabinet),
+            )
+        }
+    }
+
+    card(c, "Cabinets", content)
+}
+
+fn cabinet_editor<'a>(c: &'static Colors, editor: &'a CabinetEditor) -> Element<'a, SettingsMessage> {
+    let input = |field: CabinetField, label: &'a str, placeholder: &'a str| -> Element<'a, SettingsMessage> {
+        column![
+            text(label).size(13).font(SEMIBOLD).color(c.text),
+            text_input(placeholder, editor.value(field))
+                .on_input(move |v| SettingsMessage::CabinetChanged(field, v))
+                .padding([10, 12])
+                .style(style::input(c)),
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+    };
+    let title = if editor.draft.id.is_some() { "Modifier le cabinet" } else { "Nouveau cabinet" };
+
+    let status: Element<'a, SettingsMessage> = match (&editor.error, editor.dirty) {
+        (Some(error), _) => text(error.as_str()).size(13).color(c.danger).into(),
+        (None, true) => text("Modifications non enregistrées").size(13).color(c.muted).into(),
+        (None, false) => space().into(),
+    };
+
+    container(
+        column![
+            text(title).font(BOLD).color(c.text),
+            input(CabinetField::Name, "Nom du cabinet", "Cabinet Bellecour"),
+            input(CabinetField::Street, "Adresse *", "N° et rue"),
+            input(CabinetField::Complement, "Complément d'adresse", ""),
+            row![input(CabinetField::Zipcode, "Code postal", ""), input(CabinetField::City, "Ville *", "")].spacing(16),
+            row![input(CabinetField::Phone, "Téléphone", ""), input(CabinetField::Email, "E-mail", "")].spacing(16),
+            input(CabinetField::Siret, "Votre SIRET pour ce cabinet *", "Chaque lieu d'exercice a son SIRET"),
+            text("Les champs * sont obligatoires pour facturer depuis ce cabinet.").size(12).color(c.muted),
+            row![
+                container(status).width(Length::Fill),
+                button(text("Fermer").font(SEMIBOLD))
+                    .padding([8, 14])
+                    .style(style::secondary_button(c))
+                    .on_press(SettingsMessage::CloseCabinet),
+                button(text("Enregistrer").font(SEMIBOLD))
+                    .padding([8, 16])
+                    .style(style::primary_button(c))
+                    .on_press_maybe(editor.dirty.then_some(SettingsMessage::SaveCabinet)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(14),
+    )
+    .padding([16, 18])
+    .width(Length::Fill)
+    .style(style::filled(c.surface_alt))
     .into()
 }
 
-/// La carte « Tarifs » : une ligne par tarif.
-fn rates_card<'a>(c: &'static Colors, form: &'a SettingsForm) -> Element<'a, SettingsMessage> {
-    let header = row![
-        text("Nom").size(12).font(SEMIBOLD).color(c.muted).width(170),
-        text("Désignation sur la facture").size(12).font(SEMIBOLD).color(c.muted).width(Length::Fill),
-        text("Montant (€)").size(12).font(SEMIBOLD).color(c.muted).width(100),
-        space().width(232),
-    ]
-    .spacing(10);
-
-    let can_remove = form.rates.len() > 1;
-    let rows = Column::with_children(form.rates.iter().enumerate().map(|(index, rate)| {
-        // Petite fabrique de champ : chaque champ envoie (position, champ, texte).
-        let field = |value: &'a str, placeholder: &'a str, which: RateField| {
-            text_input(placeholder, value)
-                .on_input(move |v| SettingsMessage::RateChanged(index, which, v))
-                .padding([8, 10])
-                .style(style::input(c))
-        };
-        let is_default = index == form.default_rate;
-        row![
-            field(&rate.name, "Enfant", RateField::Name).width(170),
-            field(&rate.label, "Consultation d'ostéopathie", RateField::Label).width(Length::Fill),
-            field(&rate.amount, "50", RateField::Amount).width(100),
-            button(text(if is_default { "★ Par défaut" } else { "☆ Par défaut" }).size(13))
-                .padding([8, 10])
-                .width(122)
-                .style(style::choice(c, is_default))
-                .on_press(SettingsMessage::SetDefaultRate(index)),
-            button(text("Supprimer").size(13))
-                .padding([8, 10])
-                .width(100)
-                .style(style::secondary_button(c))
-                .on_press_maybe(can_remove.then_some(SettingsMessage::RemoveRate(index))),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
+fn practitioners_card<'a>(
+    c: &'static Colors,
+    form: &'a SettingsForm,
+    practitioners: &'a [Practitioner],
+) -> Element<'a, SettingsMessage> {
+    let list = Column::with_children(practitioners.iter().map(|p| {
+        row![avatar(c, p.initials(), 32.0), text(p.full_name()).color(c.text)]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
     }))
     .spacing(8);
 
+    let f = &form.new_practitioner;
+    let input = |field: NewPractitionerField, label: &'a str, value: &'a str, secure: bool| -> Element<'a, SettingsMessage> {
+        column![
+            text(label).size(13).font(SEMIBOLD).color(c.text),
+            text_input("", value)
+                .secure(secure)
+                .on_input(move |v| SettingsMessage::NewPractitionerChanged(field, v))
+                .padding([10, 12])
+                .style(style::input(c)),
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+    };
+
+    let status: Element<'a, SettingsMessage> = match (&f.error, &f.added) {
+        (Some(error), _) => text(error.as_str()).size(13).color(c.danger).into(),
+        (None, Some(name)) => {
+            text(format!("✓ {name} peut maintenant se connecter et compléter son profil.")).size(13).color(c.accent_text).into()
+        }
+        (None, None) => space().into(),
+    };
+
     card(
         c,
-        form,
-        Section::Rates,
-        "Tarifs",
+        "Praticiens",
         column![
-            text("Proposés à la facturation d'une consultation. Le montant et la désignation restent modifiables au cas par cas.")
+            list,
+            super::hline(c),
+            text("Ajouter un praticien").font(BOLD).color(c.text),
+            row![
+                input(NewPractitionerField::FirstName, "Prénom", &f.first_name, false),
+                input(NewPractitionerField::FamilyName, "Nom *", &f.family_name, false),
+            ]
+            .spacing(16),
+            row![
+                input(NewPractitionerField::Password, "Mot de passe provisoire *", &f.password, true),
+                input(NewPractitionerField::Confirm, "Confirmation *", &f.confirm, true),
+            ]
+            .spacing(16),
+            text("Les dossiers patients sont communs à tous les praticiens ; les factures et tarifs restent propres à chacun.")
                 .size(12)
                 .color(c.muted),
-            header,
-            rows,
-            button(text("+ Ajouter un tarif").font(SEMIBOLD))
-                .padding([8, 14])
-                .style(style::secondary_button(c))
-                .on_press(SettingsMessage::AddRate),
+            row![
+                container(status).width(Length::Fill),
+                button(text("Ajouter").font(SEMIBOLD))
+                    .padding([8, 16])
+                    .style(style::primary_button(c))
+                    .on_press(SettingsMessage::AddPractitioner),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         ]
-        .spacing(12),
+        .spacing(14),
     )
 }
 
-fn backup_card<'a>(
-    c: &'static Colors,
-    form: &'a SettingsForm,
-    status: &BackupStatus<'a>,
-    dir_input: Element<'a, SettingsMessage>,
-    keep_input: Element<'a, SettingsMessage>,
-) -> Element<'a, SettingsMessage> {
+fn backups_card<'a>(c: &'static Colors, form: &'a SettingsForm, status: &BackupStatus<'a>) -> Element<'a, SettingsMessage> {
     let button_ = |label: &'a str, message: SettingsMessage| {
         button(text(label).font(SEMIBOLD))
             .padding([8, 14])
             .style(style::secondary_button(c))
             .on_press(message)
+    };
+    let input = |field: BackupField, label: &'a str, placeholder: &'a str, value: &'a str| {
+        column![
+            text(label).size(13).font(SEMIBOLD).color(c.text),
+            text_input(placeholder, value)
+                .on_input(move |v| SettingsMessage::BackupChanged(field, v))
+                .padding([10, 12])
+                .style(style::input(c)),
+        ]
+        .spacing(6)
     };
 
     let last = match status.last {
@@ -563,7 +475,6 @@ fn backup_card<'a>(
     let mut content = column![
         text(last).color(c.text),
         text(format!("Dossier : {}", status.dir.display())).size(12).color(c.muted),
-        // Les actions immédiates d'abord…
         row![
             button_("Sauvegarder maintenant", SettingsMessage::BackupNow),
             button_("Exporter…", SettingsMessage::ExportBackup),
@@ -587,7 +498,7 @@ fn backup_card<'a>(
                         info.patients, info.consultations, info.invoices
                     ))
                     .color(c.text),
-                    text("Toutes les données actuelles seront remplacées. Une copie de sécurité de vos données actuelles est faite juste avant, dans le dossier des sauvegardes.")
+                    text("Toutes les données actuelles seront remplacées (une copie de sécurité est faite juste avant). Vous serez ensuite invité à vous reconnecter.")
                         .size(12)
                         .color(c.text),
                     row![
@@ -608,13 +519,19 @@ fn backup_card<'a>(
         );
     }
 
-    // … puis les réglages, enregistrés par le bouton de la carte.
+    let save_status: Element<'a, SettingsMessage> = match (&form.backups_error, form.backups_dirty) {
+        (Some(error), _) => text(error.as_str()).size(13).color(c.danger).into(),
+        (None, true) => text("Modifications non enregistrées").size(13).color(c.muted).into(),
+        (None, false) => space().into(),
+    };
+
     let content = content
         .push(super::hline(c))
         .push(
             row![
-                container(dir_input).width(Length::FillPortion(3)),
-                container(keep_input).width(Length::FillPortion(1)),
+                container(input(BackupField::Dir, "Dossier des sauvegardes automatiques", "Dossier par défaut", &form.backup_dir))
+                    .width(Length::FillPortion(3)),
+                container(input(BackupField::Keep, "Nombre à conserver", "30", &form.backup_keep)).width(Length::FillPortion(1)),
             ]
             .spacing(16)
             .align_y(Alignment::End),
@@ -624,121 +541,51 @@ fn backup_card<'a>(
             text("Une sauvegarde est faite à l'ouverture si la dernière a plus de 20 h, et à la fermeture si des données ont changé. Pour vous protéger d'une panne de disque, choisissez un dossier sur une clé USB ou un dossier synchronisé.")
                 .size(12)
                 .color(c.muted),
+        )
+        .push(
+            row![
+                container(save_status).width(Length::Fill),
+                button(text("Enregistrer").font(SEMIBOLD))
+                    .padding([8, 16])
+                    .style(style::primary_button(c))
+                    .on_press_maybe(form.backups_dirty.then_some(SettingsMessage::SaveBackupSettings)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         );
 
-    card(c, form, Section::Backups, "Sauvegardes", content)
+    card(c, "Sauvegardes", content)
 }
 
-/// Une carte : titre, contenu, puis sa barre d'enregistrement.
-fn card<'a>(
-    c: &'static Colors,
-    form: &'a SettingsForm,
-    section: Section,
-    title: &'a str,
-    content: impl Into<Element<'a, SettingsMessage>>,
-) -> Element<'a, SettingsMessage> {
-    container(
-        column![
-            text(title).size(16).font(BOLD).color(c.text),
-            content.into(),
-            super::hline(c),
-            save_bar(c, form, section),
-        ]
-        .spacing(16),
-    )
-    .padding([18, 22])
-    .width(Length::Fill)
-    .style(style::card(c))
-    .into()
+fn card<'a>(c: &'static Colors, title: &'a str, content: impl Into<Element<'a, SettingsMessage>>) -> Element<'a, SettingsMessage> {
+    container(column![text(title).size(16).font(BOLD).color(c.text), content.into()].spacing(16))
+        .padding([18, 22])
+        .width(Length::Fill)
+        .style(style::card(c))
+        .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Ajoute un tarif complet au formulaire.
-    fn add(f: &mut SettingsForm, name: &str, amount: &str) {
-        f.update(SettingsMessage::AddRate);
-        let i = f.rates.len() - 1;
-        f.update(SettingsMessage::RateChanged(i, RateField::Name, name.into()));
-        f.update(SettingsMessage::RateChanged(i, RateField::Amount, amount.into()));
-    }
-
-    fn save_rates(f: &SettingsForm) -> Result<Settings, String> {
-        f.apply(Section::Rates, Settings::default())
+    #[test]
+    fn cabinet_sans_nom_ni_ville_refuse() {
+        let mut e = CabinetEditor::new(Cabinet::default(), String::new());
+        assert!(e.validate().is_err());
+        *e.field_mut(CabinetField::City) = " Lyon ".into();
+        *e.field_mut(CabinetField::Siret) = " 123 ".into();
+        let (cabinet, siret) = e.validate().unwrap();
+        assert_eq!(cabinet.address_city, "Lyon");
+        assert_eq!(siret, "123");
     }
 
     #[test]
-    fn ajouter_des_tarifs_et_changer_le_defaut() {
+    fn reglages_de_sauvegarde() {
         let mut f = SettingsForm::new(&Settings::default());
-        add(&mut f, "Enfant", "50");
-        add(&mut f, "Be Good Fitness", "50");
-        f.update(SettingsMessage::SetDefaultRate(1));
-
-        let s = save_rates(&f).unwrap();
-        let names: Vec<&str> = s.rates.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["Consultation", "Enfant", "Be Good Fitness"]);
-        assert_eq!(s.default_rate().name, "Enfant");
-        assert_eq!(s.rates[2].amount, Amount(5000));
-    }
-
-    #[test]
-    fn supprimer_un_tarif_garde_le_bon_defaut() {
-        let mut f = SettingsForm::new(&Settings::default());
-        add(&mut f, "Enfant", "50");
-        add(&mut f, "Sport", "50");
-        f.update(SettingsMessage::SetDefaultRate(2)); // « Sport »
-        f.update(SettingsMessage::RemoveRate(0)); // on retire « Consultation »
-        assert_eq!(save_rates(&f).unwrap().default_rate().name, "Sport");
-
-        f.update(SettingsMessage::RemoveRate(1)); // on retire le tarif par défaut
-        f.update(SettingsMessage::RemoveRate(0)); // refusé : c'est le dernier
-        let s = save_rates(&f).unwrap();
-        assert_eq!(s.rates.len(), 1);
-        assert_eq!(s.default_rate().name, "Enfant");
-    }
-
-    #[test]
-    fn tarifs_invalides_refuses() {
-        let mut f = SettingsForm::new(&Settings::default());
-        add(&mut f, "consultation", "50"); // même nom, casse différente
-        assert!(save_rates(&f).unwrap_err().contains("différents"));
-
-        let mut f = SettingsForm::new(&Settings::default());
-        add(&mut f, "Enfant", "0");
-        assert!(save_rates(&f).is_err());
-
-        let mut f = SettingsForm::new(&Settings::default());
-        add(&mut f, "", "50");
-        assert!(save_rates(&f).is_err());
-    }
-
-    #[test]
-    fn chaque_carte_s_enregistre_independamment() {
-        let current = Settings::default();
-        let mut f = SettingsForm::new(&current);
-        f.update(SettingsMessage::Changed(Field::Siret, "123".into()));
-        f.update(SettingsMessage::Changed(Field::City, "Lyon".into()));
-        assert!(f.dirty.contains(&Section::Practitioner) && f.dirty.contains(&Section::Office));
-
-        // On n'enregistre que la carte « Praticien »…
-        let saved = f.save(Section::Practitioner, &current).unwrap();
-        f.mark_saved(Section::Practitioner);
-        assert_eq!(saved.siret, "123");
-        assert_eq!(saved.address_city, "", "la carte Cabinet n'est pas enregistrée");
-
-        // … la carte « Cabinet » reste en attente, avec sa saisie.
-        assert!(f.has_unsaved_changes());
-        assert_eq!(f.value(Field::City), "Lyon");
-    }
-
-    #[test]
-    fn l_erreur_est_rattachee_a_sa_carte() {
-        let current = Settings::default();
-        let mut f = SettingsForm::new(&current);
-        f.update(SettingsMessage::Changed(Field::StartNumber, "0".into()));
-        assert!(f.save(Section::Invoicing, &current).is_none());
-        assert!(matches!(&f.error, Some((Section::Invoicing, _))));
-        assert!(f.dirty.contains(&Section::Invoicing), "toujours à enregistrer");
+        f.update(SettingsMessage::BackupChanged(BackupField::Keep, "0".into()));
+        assert!(f.save_backups(&Settings::default()).is_none());
+        f.update(SettingsMessage::BackupChanged(BackupField::Keep, "12".into()));
+        assert_eq!(f.save_backups(&Settings::default()).unwrap().backup_keep, 12);
     }
 }

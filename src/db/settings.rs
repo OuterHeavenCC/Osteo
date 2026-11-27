@@ -17,7 +17,7 @@ impl Db {
         Ok(match json {
             // JSON illisible (base modifiée à la main) : on repart des défauts
             // plutôt que d'empêcher l'application de démarrer.
-            Some(json) => serde_json::from_str::<Settings>(&json).unwrap_or_default().normalize(),
+            Some(json) => serde_json::from_str::<Settings>(&json).unwrap_or_default(),
             None => Settings::default(),
         })
     }
@@ -37,7 +37,6 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Amount;
 
     #[test]
     fn defauts_puis_enregistrement() {
@@ -45,15 +44,7 @@ mod tests {
         assert_eq!(db.settings().unwrap(), Settings::default());
 
         // `..Default::default()` : les autres champs prennent leur valeur par défaut.
-        let s = Settings {
-            siret: "123 456 789 00012".into(),
-            default_rate: 1,
-            rates: vec![
-                crate::model::settings::Rate::standard(),
-                crate::model::settings::Rate { name: "Enfant".into(), label: "Consultation enfant".into(), amount: Amount(5000) },
-            ],
-            ..Default::default()
-        };
+        let s = Settings { backup_keep: 12, last_practitioner: Some(3), ..Default::default() };
         db.save_settings(&s).unwrap();
         db.save_settings(&s).unwrap(); // deux fois : pas de doublon
         assert_eq!(db.settings().unwrap(), s);

@@ -242,6 +242,9 @@ pub fn timeline<'a, M: Clone + 'a>(
     open: Option<i64>,
     on_new: M,
     on_select: impl Fn(i64) -> M,
+    // Nom du praticien à afficher (quand ce n'est pas le praticien connecté :
+    // les dossiers étant partagés, on voit qui a reçu le patient).
+    author: impl Fn(&Consultation) -> Option<String>,
 ) -> Element<'a, M> {
     let items = consultations.iter().filter_map(|consultation| {
         // `?` dans une closure de `filter_map` : saute les entrées sans id.
@@ -258,11 +261,15 @@ pub fn timeline<'a, M: Clone + 'a>(
             line = line.push(
                 container(text("En cours").size(11).font(SEMIBOLD).color(c.accent_text))
                     .padding([2, 6])
-                    .style(style::tag(c.accent_soft)),
+                    .style(style::tag(c, c.accent_soft)),
             );
         }
+        let mut details = column![line, text(reason).size(13).color(c.muted)].spacing(2);
+        if let Some(name) = author(consultation) {
+            details = details.push(text(format!("par {name}")).size(12).color(c.muted));
+        }
         Some(
-            button(column![line, text(reason).size(13).color(c.muted)].spacing(2))
+            button(details)
                 .width(Length::Fill)
                 .padding([10, 12])
                 .style(style::list_item(c, open == Some(id)))

@@ -16,7 +16,8 @@ use crate::model::consultation::{Consultation, Kind, Status, TextField};
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Colonnes communes, avant les textes libres.
-const BASE_COLUMNS: [&str; 5] = ["patient_id", "date", "kind", "status", "reason"];
+const BASE_COLUMNS: [&str; 7] =
+    ["patient_id", "practitioner_id", "cabinet_id", "date", "kind", "status", "reason"];
 
 /// Nom de la colonne SQL d'un champ texte.
 fn column(field: TextField) -> &'static str {
@@ -45,8 +46,12 @@ fn columns() -> Vec<&'static str> {
 /// `Value` est le type « valeur SQL quelconque » de rusqlite : un `Vec<Value>`
 /// peut mélanger entiers et textes.
 fn values(c: &Consultation) -> Vec<Value> {
+    // `Option<i64>` → entier SQL, ou NULL.
+    let optional = |id: Option<i64>| id.map_or(Value::Null, Value::Integer);
     let mut values = vec![
         Value::Integer(c.patient_id),
+        optional(c.practitioner_id),
+        optional(c.cabinet_id),
         Value::Text(c.date.format(DATE_FORMAT).to_string()),
         Value::Text(c.kind.code().to_string()),
         Value::Text(c.status.code().to_string()),
@@ -62,6 +67,8 @@ fn from_row(row: &Row) -> rusqlite::Result<Consultation> {
 
     let mut c = Consultation::new(row.get("patient_id")?);
     c.id = Some(row.get("id")?);
+    c.practitioner_id = row.get("practitioner_id")?;
+    c.cabinet_id = row.get("cabinet_id")?;
     c.date = row.get("date")?;
     // Les contraintes CHECK de la table garantissent des codes valides ;
     // `unwrap_or` reste une sécurité si la base a été modifiée à la main.

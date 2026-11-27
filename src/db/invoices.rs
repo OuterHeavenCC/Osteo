@@ -10,6 +10,8 @@ use crate::model::invoice::{Invoice, InvoiceKind, PaymentMethod, Snapshot};
 /// Ce qu'il faut fournir pour émettre une facture ; le numéro et la date
 /// sont attribués par la base au moment de l'émission.
 pub struct NewInvoice {
+    pub practitioner_id: i64,
+    pub cabinet_id: Option<i64>,
     pub patient_id: i64,
     pub consultation_id: Option<i64>,
     pub amount: Amount,
@@ -30,6 +32,8 @@ fn from_row(row: &Row) -> rusqlite::Result<Invoice> {
     let snapshot: String = row.get("snapshot")?;
     Ok(Invoice {
         id: Some(row.get("id")?),
+        practitioner_id: row.get("practitioner_id")?,
+        cabinet_id: row.get("cabinet_id")?,
         kind: InvoiceKind::from_code(&kind).unwrap_or(InvoiceKind::Invoice),
         year: row.get("year")?,
         sequence: row.get("sequence")?,
@@ -48,11 +52,14 @@ fn from_row(row: &Row) -> rusqlite::Result<Invoice> {
     })
 }
 
-/// Prochain numéro de l'année : max + 1, ou le numéro de reprise choisi dans
-/// les paramètres si aucune facture n'a encore été émise cette année.
-fn next_sequence(conn: &Connection, year: i32, start: i64) -> Result<i64> {
-    let max: Option<i64> =
-        conn.query_row("SELECT MAX(sequence) FROM invoices WHERE year = ?1", [year], |r| r.get(0))?;
+/// Prochain numéro de l'année **pour ce praticien** : max + 1, ou le numéro
+/// de reprise de son profil s'il n'a encore émis aucune facture cette année.
+fn next_sequence(conn: &Connection, practitioner_id: i64, year: i32, start: i64) -> Result<i64> {
+    let max: Option<i64> = conn.query_row(
+        "SELECT MAX(sequence) FROM invoices WHERE practitioner_id = ?1 AND year = ?2",
+        params![practitioner_id, year],
+        |r| r.get(0),
+    )?;
     Ok(match max {
         Some(max) => max + 1,
         None => start.max(1),
@@ -67,14 +74,16 @@ fn insert(
     cancels: Option<i64>,
     start: i64,
 ) -> Result<i64> {
-    let sequence = next_sequence(conn, date.year(), start)?;
+    let sequence = next_sequence(conn, new.practitioner_id, date.year(), start)?;
     let snapshot = serde_json::to_string(&new.snapshot).expect("Snapshot se sérialise toujours");
     conn.execute(
-        "INSERT INTO invoices (kind, year, sequence, date, patient_id, consultation_id,
-            amount_cents, payment_method, paid_on, cancels, snapshot)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO invoices (kind, practitioner_id, cabinet_id, year, sequence, date, patient_id,
+            consultation_id, amount_cents, payment_method, paid_on, cancels, snapshot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             kind.code(),
+            new.practitioner_id,
+            new.cabinet_id,
             date.year(),
             sequence,
             date,
@@ -101,7 +110,7 @@ impl Db {
         self.conn.query_row(&format!("{SELECT} WHERE i.id = ?1"), [id], from_row)
     }
 
-    /// Émet une facture. `start` : numéro de reprise (voir `Settings`).
+    /// Émet une facture. `start` : numéro de reprise (voir `Profile`).
     pub fn issue_invoice(&mut self, new: &NewInvoice, date: NaiveDateTime, start: i64) -> Result<Invoice> {
         // Transaction « IMMEDIATE » : on verrouille la base en écriture dès le
         // début, pour que deux émissions simultanées ne prennent jamais le même
@@ -119,6 +128,8 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let credit = NewInvoice {
+            practitioner_id: original.practitioner_id,
+            cabinet_id: original.cabinet_id,
             patient_id: original.patient_id,
             consultation_id: original.consultation_id,
             amount: Amount(-original.amount.cents()),
@@ -150,8 +161,9 @@ fn truncate(date: NaiveDateTime) -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::invoice::PatientSnapshot;
-    use crate::model::{Patient, Settings};
+    use crate::model::Patient;
+    use crate::model::Practitioner;
+    use crate::model::invoice::{Issuer, PatientSnapshot};
 
     fn at(y: i32, m: u32, d: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(10, 0, 0).unwrap()
@@ -161,14 +173,17 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let p = Patient::new("Martin", "Léa", NaiveDate::from_ymd_opt(1992, 3, 12).unwrap());
         let patient_id = db.insert_patient(&p).unwrap();
+        let practitioner_id = db.insert_practitioner(&Practitioner::new("Camille", "Dupont"), "motdepasse").unwrap();
         let new = NewInvoice {
+            practitioner_id,
+            cabinet_id: None,
             patient_id,
             consultation_id: None,
             amount: Amount(6000),
             payment_method: PaymentMethod::Card,
             paid_on: None,
             snapshot: Snapshot {
-                issuer: Settings::default(),
+                issuer: Issuer::default(),
                 patient: PatientSnapshot::from(&p),
                 label: "Consultation d'ostéopathie".into(),
                 service_date: NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),

@@ -9,10 +9,13 @@
 //! `consultations.rs`, `factures.rs`…), chacune ajoutant des méthodes à `Db`.
 
 mod backup;
+mod cabinets;
 mod consultations;
+mod images;
 mod invoices;
 mod migrations;
 mod patients;
+mod practitioners;
 mod settings;
 
 use std::path::PathBuf;
@@ -45,6 +48,13 @@ impl Db {
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    /// Accès direct à la connexion, réservé aux tests (pour simuler des
+    /// situations particulières).
+    #[cfg(test)]
+    pub fn conn_for_tests(&self) -> &Connection {
+        &self.conn
     }
 
     fn from_connection(conn: Connection) -> Result<Self> {
