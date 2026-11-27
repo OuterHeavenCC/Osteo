@@ -117,6 +117,10 @@ pub struct Snapshot {
     pub label: String,
     /// Date de la séance facturée.
     pub service_date: NaiveDate,
+    /// Nom du tarif utilisé (« Enfant »…), pour les statistiques.
+    /// Absent des factures émises avant l'arrivée des tarifs : `None`.
+    #[serde(default)]
+    pub rate: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

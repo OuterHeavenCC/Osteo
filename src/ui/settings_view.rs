@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use super::style;
 use crate::db::BackupInfo;
+use crate::model::settings::Rate;
 use crate::model::{Amount, Settings};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
@@ -26,8 +27,6 @@ pub enum Field {
     City,
     Phone,
     Email,
-    DefaultAmount,
-    DefaultLabel,
     Footer,
     StartNumber,
     BackupDir,
@@ -37,6 +36,11 @@ pub enum Field {
 #[derive(Debug, Clone)]
 pub enum SettingsMessage {
     Changed(Field, String),
+    // Édition de la liste des tarifs (`usize` : position du tarif).
+    RateChanged(usize, RateField, String),
+    AddRate,
+    RemoveRate(usize),
+    SetDefaultRate(usize),
     Save,
     // Actions de sauvegarde (traitées par l'application, pas par le formulaire).
     BackupNow,
@@ -46,6 +50,21 @@ pub enum SettingsMessage {
     AbortRestore,
     PickBackupDir,
     OpenBackupDir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateField {
+    Name,
+    Label,
+    Amount,
+}
+
+/// Un tarif en cours d'édition : le montant reste du texte jusqu'à la validation.
+#[derive(Debug, Clone)]
+struct RateInput {
+    name: String,
+    label: String,
+    amount: String,
 }
 
 /// L'état des sauvegardes, affiché dans la carte du même nom.
@@ -63,7 +82,8 @@ pub struct BackupStatus<'a> {
 /// à l'enregistrement, comme pour la date de naissance du patient.
 pub struct SettingsForm {
     settings: Settings,
-    default_amount: String,
+    rates: Vec<RateInput>,
+    default_rate: usize,
     start_number: String,
     backup_keep: String,
     pub error: Option<String>,
@@ -73,7 +93,12 @@ pub struct SettingsForm {
 impl SettingsForm {
     pub fn new(settings: &Settings) -> Self {
         Self {
-            default_amount: settings.default_amount.to_input(),
+            rates: settings
+                .rates
+                .iter()
+                .map(|r| RateInput { name: r.name.clone(), label: r.label.clone(), amount: r.amount.to_input() })
+                .collect(),
+            default_rate: settings.default_rate,
             start_number: settings.invoice_start_number.to_string(),
             backup_keep: settings.backup_keep.to_string(),
             settings: settings.clone(),
@@ -98,8 +123,6 @@ impl SettingsForm {
             Field::City => &mut s.address_city,
             Field::Phone => &mut s.phone,
             Field::Email => &mut s.email,
-            Field::DefaultAmount => &mut self.default_amount,
-            Field::DefaultLabel => &mut s.default_label,
             Field::Footer => &mut s.invoice_footer,
             Field::StartNumber => &mut self.start_number,
             Field::BackupDir => &mut s.backup_dir,
@@ -108,17 +131,48 @@ impl SettingsForm {
     }
 
     pub fn update(&mut self, message: SettingsMessage) {
-        if let SettingsMessage::Changed(field, value) = message {
-            *self.field_mut(field) = value;
-            self.saved = false;
+        match message {
+            SettingsMessage::Changed(field, value) => *self.field_mut(field) = value,
+            SettingsMessage::RateChanged(index, field, value) => {
+                // `get_mut` renvoie `None` si l'index n'existe pas : pas de panique.
+                if let Some(rate) = self.rates.get_mut(index) {
+                    match field {
+                        RateField::Name => rate.name = value,
+                        RateField::Label => rate.label = value,
+                        RateField::Amount => rate.amount = value,
+                    }
+                }
+            }
+            SettingsMessage::AddRate => self.rates.push(RateInput {
+                name: String::new(),
+                label: Rate::standard().label,
+                amount: String::new(),
+            }),
+            SettingsMessage::RemoveRate(index) => {
+                // On garde toujours au moins un tarif.
+                if self.rates.len() > 1 && index < self.rates.len() {
+                    self.rates.remove(index);
+                    // Le tarif par défaut suit son déplacement dans la liste.
+                    if self.default_rate > index || self.default_rate >= self.rates.len() {
+                        self.default_rate = self.default_rate.saturating_sub(1);
+                    }
+                }
+            }
+            SettingsMessage::SetDefaultRate(index) => {
+                if index < self.rates.len() {
+                    self.default_rate = index;
+                }
+            }
+            // Les autres messages sont des actions traitées par l'application.
+            _ => return,
         }
+        self.saved = false;
     }
 
     pub fn validate(&self) -> Result<Settings, String> {
         let mut s = self.settings.clone();
-        s.default_amount = Amount::parse(&self.default_amount)
-            .filter(|a| a.cents() > 0)
-            .ok_or("Tarif par défaut invalide (exemple : 60 ou 55,50).")?;
+        s.rates = validate_rates(&self.rates)?;
+        s.default_rate = self.default_rate.min(s.rates.len() - 1);
         s.invoice_start_number = self
             .start_number
             .trim()
@@ -138,6 +192,33 @@ impl SettingsForm {
     }
 }
 
+/// Vérifie les tarifs saisis : noms uniques et non vides, montants valides.
+fn validate_rates(inputs: &[RateInput]) -> Result<Vec<Rate>, String> {
+    let mut rates: Vec<Rate> = Vec::with_capacity(inputs.len());
+    for (i, input) in inputs.iter().enumerate() {
+        let position = i + 1;
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(format!("Tarif n° {position} : le nom est obligatoire."));
+        }
+        if rates.iter().any(|r| r.name.to_lowercase() == name.to_lowercase()) {
+            return Err(format!("Deux tarifs s'appellent « {name} » : les noms doivent être différents."));
+        }
+        let label = input.label.trim().to_string();
+        if label.is_empty() {
+            return Err(format!("Tarif « {name} » : la désignation sur la facture est obligatoire."));
+        }
+        let amount = Amount::parse(&input.amount)
+            .filter(|a| a.cents() > 0)
+            .ok_or(format!("Tarif « {name} » : montant invalide (exemple : 60 ou 55,50)."))?;
+        rates.push(Rate { name, label, amount });
+    }
+    if rates.is_empty() {
+        return Err("Il faut au moins un tarif.".into());
+    }
+    Ok(rates)
+}
+
 pub fn view<'a>(
     c: &'static Colors,
     form: &'a SettingsForm,
@@ -145,7 +226,6 @@ pub fn view<'a>(
 ) -> Element<'a, SettingsMessage> {
     let input = |field: Field, label: &'a str, placeholder: &'a str| -> Element<'a, SettingsMessage> {
         let value = match field {
-            Field::DefaultAmount => form.default_amount.as_str(),
             Field::StartNumber => form.start_number.as_str(),
             Field::BackupKeep => form.backup_keep.as_str(),
             // `field_mut` demande `&mut self` : ici on lit via une copie
@@ -197,11 +277,6 @@ pub fn view<'a>(
         c,
         "Facturation",
         column![
-            row![
-                input(Field::DefaultAmount, "Tarif par défaut (€)", "60"),
-                input(Field::DefaultLabel, "Désignation de l'acte", "Consultation d'ostéopathie"),
-            ]
-            .spacing(16),
             input(Field::Footer, "Mentions en bas de facture", ""),
             input(Field::StartNumber, "Premier numéro de facture de l'année", "1"),
             text("Si vous arrivez d'un autre logiciel en cours d'année, indiquez ici le numéro qui suit votre dernière facture. Il ne s'applique que tant qu'aucune facture n'a été émise cette année.")
@@ -210,6 +285,8 @@ pub fn view<'a>(
         ]
         .spacing(16),
     );
+
+    let rates_card = rates_card(c, form);
 
     let backup_card = backup_card(c, &backups, input(Field::BackupDir, "Dossier des sauvegardes automatiques", "Dossier par défaut"), input(Field::BackupKeep, "Nombre à conserver", "30"));
 
@@ -244,6 +321,7 @@ pub fn view<'a>(
                         .color(c.muted),
                     practitioner,
                     office,
+                    rates_card,
                     invoicing,
                     backup_card,
                 ]
@@ -274,12 +352,70 @@ fn value_of(s: &Settings, field: Field) -> &str {
         Field::City => &s.address_city,
         Field::Phone => &s.phone,
         Field::Email => &s.email,
-        Field::DefaultLabel => &s.default_label,
         Field::Footer => &s.invoice_footer,
         Field::BackupDir => &s.backup_dir,
         // Gérés à part (ce sont des textes du formulaire, pas des Settings).
-        Field::DefaultAmount | Field::StartNumber | Field::BackupKeep => "",
+        Field::StartNumber | Field::BackupKeep => "",
     }
+}
+
+/// La carte « Tarifs » : une ligne par tarif.
+fn rates_card<'a>(c: &'static Colors, form: &'a SettingsForm) -> Element<'a, SettingsMessage> {
+    let header = row![
+        text("Nom").size(12).font(SEMIBOLD).color(c.muted).width(170),
+        text("Désignation sur la facture").size(12).font(SEMIBOLD).color(c.muted).width(Length::Fill),
+        text("Montant (€)").size(12).font(SEMIBOLD).color(c.muted).width(100),
+        space().width(232),
+    ]
+    .spacing(10);
+
+    let can_remove = form.rates.len() > 1;
+    let rows = Column::with_children(form.rates.iter().enumerate().map(|(index, rate)| {
+        // Petite fabrique de champ : chaque champ envoie (position, champ, texte).
+        let field = |value: &'a str, placeholder: &'a str, which: RateField| {
+            text_input(placeholder, value)
+                .on_input(move |v| SettingsMessage::RateChanged(index, which, v))
+                .padding([8, 10])
+                .style(style::input(c))
+        };
+        let is_default = index == form.default_rate;
+        row![
+            field(&rate.name, "Enfant", RateField::Name).width(170),
+            field(&rate.label, "Consultation d'ostéopathie", RateField::Label).width(Length::Fill),
+            field(&rate.amount, "50", RateField::Amount).width(100),
+            button(text(if is_default { "★ Par défaut" } else { "☆ Par défaut" }).size(13))
+                .padding([8, 10])
+                .width(122)
+                .style(style::choice(c, is_default))
+                .on_press(SettingsMessage::SetDefaultRate(index)),
+            button(text("Supprimer").size(13))
+                .padding([8, 10])
+                .width(100)
+                .style(style::secondary_button(c))
+                .on_press_maybe(can_remove.then_some(SettingsMessage::RemoveRate(index))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }))
+    .spacing(8);
+
+    card(
+        c,
+        "Tarifs",
+        column![
+            text("Proposés à la facturation d'une consultation. Le montant et la désignation restent modifiables au cas par cas.")
+                .size(12)
+                .color(c.muted),
+            header,
+            rows,
+            button(text("+ Ajouter un tarif").font(SEMIBOLD))
+                .padding([8, 14])
+                .style(style::secondary_button(c))
+                .on_press(SettingsMessage::AddRate),
+        ]
+        .spacing(12),
+    )
 }
 
 fn backup_card<'a>(
@@ -380,21 +516,63 @@ fn card<'a>(
 mod tests {
     use super::*;
 
+    /// Ajoute un tarif complet au formulaire.
+    fn add(f: &mut SettingsForm, name: &str, amount: &str) {
+        f.update(SettingsMessage::AddRate);
+        let i = f.rates.len() - 1;
+        f.update(SettingsMessage::RateChanged(i, RateField::Name, name.into()));
+        f.update(SettingsMessage::RateChanged(i, RateField::Amount, amount.into()));
+    }
+
     #[test]
-    fn montant_et_numero_valides() {
+    fn ajouter_des_tarifs_et_changer_le_defaut() {
         let mut f = SettingsForm::new(&Settings::default());
-        f.update(SettingsMessage::Changed(Field::DefaultAmount, "55,5".into()));
+        add(&mut f, "Enfant", "50");
+        add(&mut f, "Be Good Fitness", "50");
+        f.update(SettingsMessage::SetDefaultRate(1));
         f.update(SettingsMessage::Changed(Field::StartNumber, "143".into()));
+
         let s = f.validate().unwrap();
-        assert_eq!(s.default_amount, Amount(5550));
+        let names: Vec<&str> = s.rates.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Consultation", "Enfant", "Be Good Fitness"]);
+        assert_eq!(s.default_rate().name, "Enfant");
+        assert_eq!(s.rates[2].amount, Amount(5000));
         assert_eq!(s.invoice_start_number, 143);
     }
 
     #[test]
-    fn valeurs_invalides_refusees() {
+    fn supprimer_un_tarif_garde_le_bon_defaut() {
         let mut f = SettingsForm::new(&Settings::default());
-        f.update(SettingsMessage::Changed(Field::DefaultAmount, "0".into()));
+        add(&mut f, "Enfant", "50");
+        add(&mut f, "Sport", "50");
+        f.update(SettingsMessage::SetDefaultRate(2)); // « Sport »
+        f.update(SettingsMessage::RemoveRate(0)); // on retire « Consultation »
+        assert_eq!(f.validate().unwrap().default_rate().name, "Sport");
+
+        f.update(SettingsMessage::RemoveRate(1)); // on retire le tarif par défaut
+        f.update(SettingsMessage::RemoveRate(0)); // refusé : c'est le dernier
+        let s = f.validate().unwrap();
+        assert_eq!(s.rates.len(), 1);
+        assert_eq!(s.default_rate().name, "Enfant");
+    }
+
+    #[test]
+    fn tarifs_invalides_refuses() {
+        let mut f = SettingsForm::new(&Settings::default());
+        add(&mut f, "consultation", "50"); // même nom, casse différente
+        assert!(f.validate().unwrap_err().contains("différents"));
+
+        let mut f = SettingsForm::new(&Settings::default());
+        add(&mut f, "Enfant", "0");
         assert!(f.validate().is_err());
+
+        let mut f = SettingsForm::new(&Settings::default());
+        add(&mut f, "", "50");
+        assert!(f.validate().is_err());
+    }
+
+    #[test]
+    fn valeurs_invalides_refusees() {
         let mut f = SettingsForm::new(&Settings::default());
         f.update(SettingsMessage::Changed(Field::StartNumber, "0".into()));
         assert!(f.validate().is_err());

@@ -307,7 +307,7 @@ impl Osteo {
                 BillingMessage::GoToSettings => return self.update(Message::Navigate(Page::Settings)),
                 other => {
                     if let Some(draft) = &mut self.invoice_draft {
-                        draft.update(other);
+                        draft.update(other, &self.settings.rates);
                     }
                 }
             },
@@ -614,14 +614,16 @@ impl Osteo {
             return; // l'interface ne propose pas de facturer dans ce cas
         }
         let Some(draft) = &mut self.invoice_draft else { return };
-        let amount = match draft.amount() {
-            Ok(amount) => amount,
+        // `and_then` enchaîne les deux vérifications : la première erreur gagne.
+        let checked = draft.label().and_then(|label| Ok((label, draft.amount()?)));
+        let (label, amount) = match checked {
+            Ok(values) => values,
             Err(message) => {
                 draft.error = Some(message);
                 return;
             }
         };
-        let (method, paid) = (draft.method, draft.paid);
+        let (method, paid, rate) = (draft.method, draft.paid, draft.rate.clone());
         // `.cloned()` : on copie le patient pour ne plus emprunter `self`.
         let Some(patient) = self.selected_patient().cloned() else { return };
         let Some(patient_id) = patient.id else { return };
@@ -649,8 +651,9 @@ impl Osteo {
             snapshot: Snapshot {
                 issuer: self.settings.clone(),
                 patient: PatientSnapshot::from(&patient),
-                label: self.settings.default_label.clone(),
+                label,
                 service_date: consultation.date.date(),
+                rate,
             },
         };
 
@@ -878,7 +881,7 @@ impl Osteo {
         Some(if let Some(invoice) = self.active_invoice(consultation_id) {
             Billing::Invoiced(invoice)
         } else if let Some(draft) = &self.invoice_draft {
-            Billing::Draft(draft)
+            Billing::Draft(draft, &self.settings.rates)
         } else {
             let missing = self.settings.missing_for_invoicing();
             if missing.is_empty() { Billing::Ready } else { Billing::MissingSettings(missing) }
@@ -1034,7 +1037,8 @@ mod tests {
 
         assert_eq!(app.invoices.len(), 1, "{:?}", app.error);
         let invoice = &app.invoices[0];
-        assert_eq!(invoice.amount, app.settings.default_amount);
+        assert_eq!(invoice.amount, app.settings.default_rate().amount);
+        assert_eq!(invoice.snapshot.rate.as_deref(), Some("Consultation"));
         assert!(invoice.paid_on.is_some(), "réglée par défaut");
         assert!(stored(&app)[0].is_closed(), "la consultation facturée est clôturée");
         assert!(matches!(app.billing(), Some(Billing::Invoiced(_))));
@@ -1163,5 +1167,37 @@ mod tests {
         let _ = app.update(Message::RestoreChosen(Some(file)));
         assert!(app.restore_candidate.is_none());
         assert!(app.error.as_deref().unwrap_or("").contains("pas une sauvegarde"));
+    }
+
+    #[test]
+    fn facturer_avec_un_tarif_partenaire() {
+        use crate::ui::settings_view::RateField;
+        let mut app = app();
+        configure(&mut app);
+
+        // Paramètres : ajout du tarif partenaire.
+        let _ = app.update(Message::Navigate(Page::Settings));
+        let _ = app.update(Message::Settings(SettingsMessage::AddRate));
+        for (field, value) in [
+            (RateField::Name, "Be Good Fitness"),
+            (RateField::Label, "Consultation d'ostéopathie (partenariat Be Good Fitness)"),
+            (RateField::Amount, "50"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::RateChanged(1, field, value.into())));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::Save));
+        assert_eq!(app.settings.rates.len(), 2, "{:?}", app.settings_form.as_ref().unwrap().error);
+
+        // Facturation : on choisit ce tarif.
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Billing(BillingMessage::RatePicked(1)));
+        let _ = app.update(Message::Billing(BillingMessage::Issue));
+
+        let invoice = &app.invoices[0];
+        assert_eq!(invoice.amount, crate::model::Amount(5000));
+        assert_eq!(invoice.snapshot.label, "Consultation d'ostéopathie (partenariat Be Good Fitness)");
+        assert_eq!(invoice.snapshot.rate.as_deref(), Some("Be Good Fitness"));
     }
 }

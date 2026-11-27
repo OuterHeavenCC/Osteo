@@ -217,6 +217,7 @@ mod tests {
                 },
                 label: "Consultation d'ostéopathie".into(),
                 service_date: NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),
+                rate: None,
             },
         }
     }

@@ -6,6 +6,7 @@ use iced::{Alignment, Element, Length};
 use super::style;
 use crate::model::Invoice;
 use crate::model::invoice::PaymentMethod;
+use crate::model::settings::Rate;
 use crate::model::{Amount, Settings};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
@@ -13,6 +14,9 @@ use crate::theme::{BOLD, Colors, SEMIBOLD};
 pub enum BillingMessage {
     /// Ouvre le brouillon de facture.
     Start,
+    /// Applique un tarif prédéfini (position dans la liste des tarifs).
+    RatePicked(usize),
+    LabelChanged(String),
     AmountChanged(String),
     MethodPicked(PaymentMethod),
     PaidToggled(bool),
@@ -24,6 +28,10 @@ pub enum BillingMessage {
 
 /// La facture en préparation (pas encore émise).
 pub struct InvoiceDraft {
+    /// Le tarif choisi : son nom est gardé dans la facture (statistiques).
+    pub rate: Option<String>,
+    /// Désignation imprimée, pré-remplie par le tarif mais modifiable.
+    pub label: String,
     pub amount: String,
     pub method: PaymentMethod,
     /// Réglée tout de suite (cas le plus courant au cabinet).
@@ -33,20 +41,46 @@ pub struct InvoiceDraft {
 
 impl InvoiceDraft {
     pub fn new(settings: &Settings) -> Self {
-        Self {
-            amount: settings.default_amount.to_input(),
+        let mut draft = Self {
+            rate: None,
+            label: String::new(),
+            amount: String::new(),
             method: PaymentMethod::Card,
             paid: true,
             error: None,
-        }
+        };
+        draft.apply(&settings.default_rate());
+        draft
     }
 
-    pub fn update(&mut self, message: BillingMessage) {
+    /// Remplit le brouillon avec un tarif prédéfini.
+    fn apply(&mut self, rate: &Rate) {
+        self.rate = Some(rate.name.clone());
+        self.label = rate.label.clone();
+        self.amount = rate.amount.to_input();
+    }
+
+    pub fn update(&mut self, message: BillingMessage, rates: &[Rate]) {
         match message {
+            BillingMessage::RatePicked(index) => {
+                if let Some(rate) = rates.get(index) {
+                    self.apply(rate);
+                }
+            }
+            BillingMessage::LabelChanged(label) => self.label = label,
             BillingMessage::AmountChanged(amount) => self.amount = amount,
             BillingMessage::MethodPicked(method) => self.method = method,
             BillingMessage::PaidToggled(paid) => self.paid = paid,
             _ => {}
+        }
+    }
+
+    pub fn label(&self) -> Result<String, String> {
+        let label = self.label.trim();
+        if label.is_empty() {
+            Err("La désignation de l'acte est obligatoire.".into())
+        } else {
+            Ok(label.to_string())
         }
     }
 
@@ -61,8 +95,8 @@ impl InvoiceDraft {
 pub enum Billing<'a> {
     /// La consultation a déjà une facture en vigueur.
     Invoiced(&'a Invoice),
-    /// Une facture est en préparation.
-    Draft(&'a InvoiceDraft),
+    /// Une facture est en préparation (avec les tarifs proposés).
+    Draft(&'a InvoiceDraft, &'a [Rate]),
     /// Il manque des paramètres obligatoires pour facturer.
     MissingSettings(Vec<&'static str>),
     /// Rien encore : on propose de facturer.
@@ -117,7 +151,7 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
         .align_y(Alignment::Center)
         .into(),
 
-        Billing::Draft(draft) => draft_view(c, draft),
+        Billing::Draft(draft, rates) => draft_view(c, draft, rates),
     };
 
     container(column![text("Facturation").size(16).font(BOLD).color(c.text), content].spacing(14))
@@ -127,7 +161,19 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
         .into()
 }
 
-fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft) -> Element<'a, BillingMessage> {
+fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft, rates: &'a [Rate]) -> Element<'a, BillingMessage> {
+    // Un bouton par tarif ; `.wrap()` passe à la ligne s'il y en a beaucoup.
+    let presets = Row::with_children(rates.iter().enumerate().map(|(index, rate)| {
+        button(text(format!("{} · {}", rate.name, rate.amount)).size(13))
+            .padding([8, 12])
+            .style(style::choice(c, draft.rate.as_deref() == Some(rate.name.as_str())))
+            .on_press(BillingMessage::RatePicked(index))
+            .into()
+    }))
+    .spacing(6)
+    .wrap()
+    .vertical_spacing(6);
+
     let methods = Row::with_children(PaymentMethod::ALL.into_iter().map(|method| {
         button(text(method.label()).size(13))
             .padding([8, 12])
@@ -138,7 +184,17 @@ fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft) -> Element<'a, Bi
     .spacing(6);
 
     let mut col = column![
+        column![text("Tarif").size(13).font(SEMIBOLD).color(c.text), presets].spacing(6),
         row![
+            column![
+                text("Désignation sur la facture").size(13).font(SEMIBOLD).color(c.text),
+                text_input("Consultation d'ostéopathie", &draft.label)
+                    .on_input(BillingMessage::LabelChanged)
+                    .padding([10, 12])
+                    .style(style::input(c)),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
             column![
                 text("Montant (€)").size(13).font(SEMIBOLD).color(c.text),
                 text_input("60", &draft.amount)
@@ -148,9 +204,9 @@ fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft) -> Element<'a, Bi
                     .style(style::input(c)),
             ]
             .spacing(6),
-            column![text("Moyen de paiement").size(13).font(SEMIBOLD).color(c.text), methods].spacing(6),
         ]
-        .spacing(24),
+        .spacing(16),
+        column![text("Moyen de paiement").size(13).font(SEMIBOLD).color(c.text), methods].spacing(6),
         checkbox(draft.paid)
             .label("Réglée aujourd'hui")
             .on_toggle(BillingMessage::PaidToggled),
@@ -180,4 +236,48 @@ fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft) -> Element<'a, Bi
         .align_y(Alignment::Center),
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            rates: vec![
+                Rate::standard(),
+                Rate { name: "Enfant".into(), label: "Consultation enfant".into(), amount: Amount(5000) },
+            ],
+            default_rate: 0,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn le_tarif_par_defaut_est_pre_rempli() {
+        let draft = InvoiceDraft::new(&settings());
+        assert_eq!(draft.rate.as_deref(), Some("Consultation"));
+        assert_eq!(draft.amount().unwrap(), Amount(6000));
+    }
+
+    #[test]
+    fn choisir_un_tarif_remplit_montant_et_designation() {
+        let s = settings();
+        let mut draft = InvoiceDraft::new(&s);
+        draft.update(BillingMessage::RatePicked(1), &s.rates);
+        assert_eq!(draft.amount().unwrap(), Amount(5000));
+        assert_eq!(draft.label().unwrap(), "Consultation enfant");
+
+        // Un ajustement à la main reste possible.
+        draft.update(BillingMessage::AmountChanged("45".into()), &s.rates);
+        assert_eq!(draft.amount().unwrap(), Amount(4500));
+    }
+
+    #[test]
+    fn designation_obligatoire() {
+        let s = settings();
+        let mut draft = InvoiceDraft::new(&s);
+        draft.update(BillingMessage::LabelChanged("  ".into()), &s.rates);
+        assert!(draft.label().is_err());
+    }
 }
