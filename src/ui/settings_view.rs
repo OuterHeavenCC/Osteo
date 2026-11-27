@@ -63,6 +63,8 @@ pub enum SettingsMessage {
     AbortRestore,
     PickBackupDir,
     OpenBackupDir,
+    // Import d'une base d'un autre logiciel (traité par l'application).
+    StartImport,
 }
 
 /// Le cabinet en cours de modification (ou de création si `id` est `None`).
@@ -281,6 +283,7 @@ pub fn view<'a>(
                 cabinets_card(c, form, &data),
                 practitioners_card(c, form, data.practitioners),
                 backups_card(c, form, &data.backups),
+                import_card(c),
             ]
             .spacing(20)
             .max_width(900),
@@ -639,6 +642,28 @@ fn backups_card<'a>(
         );
 
     card(c, "Sauvegardes", content)
+}
+
+fn import_card<'a>(c: &'static Colors) -> Element<'a, SettingsMessage> {
+    let content = column![
+        text("Vous changez de logiciel ? Reprenez vos patients, consultations, factures et documents. Pour l'instant : LibreOsteo.")
+            .color(c.text),
+        text("Possible uniquement tant qu'Osteo ne contient ni patient ni facture.")
+            .size(12)
+            .color(c.muted),
+        row![
+            button(text("Importer une base de données…").font(SEMIBOLD))
+                .padding([8, 14])
+                .style(style::secondary_button(c))
+                .on_press(SettingsMessage::StartImport),
+        ],
+    ]
+    .spacing(10);
+    card(
+        c,
+        "Importer une base de données depuis un autre logiciel",
+        content,
+    )
 }
 
 fn card<'a>(

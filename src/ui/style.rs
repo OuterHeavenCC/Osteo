@@ -186,6 +186,28 @@ pub fn list_item(
     }
 }
 
+/// Bouton d'alerte (texte rouge sur fond rouge pâle) : survolé ou actif,
+/// il prend une bordure rouge ; le fond ne change pas, pour rester lisible.
+pub fn alert_button(
+    c: &'static Colors,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: Some(c.danger_soft.into()),
+        text_color: c.danger,
+        border: outline(
+            c,
+            if active || is_hovered(status) {
+                c.danger
+            } else {
+                c.danger_soft
+            },
+        ),
+        shadow: button_shadow(c, status),
+        ..Default::default()
+    }
+}
+
 /// Bouton principal (fond couleur accent).
 pub fn primary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {

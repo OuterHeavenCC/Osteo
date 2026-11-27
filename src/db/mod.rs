@@ -13,6 +13,7 @@ mod cabinets;
 mod consultations;
 mod documents;
 mod images;
+mod import;
 mod invoices;
 mod migrations;
 mod patients;
@@ -27,7 +28,7 @@ pub use rusqlite::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub use backup::{BackupInfo, inspect_backup};
-pub use invoices::NewInvoice;
+pub use invoices::{NewInvoice, Numbering};
 
 pub struct Db {
     conn: Connection,

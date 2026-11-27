@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use rusqlite::types::Value;
-use rusqlite::{Row, params, params_from_iter};
+use rusqlite::{Connection, Row, params, params_from_iter};
 
 use super::{Db, Result};
 use crate::model::consultation::{Consultation, Kind, Status, TextField, Visit};
@@ -91,6 +91,20 @@ fn from_row(row: &Row) -> rusqlite::Result<Consultation> {
     Ok(c)
 }
 
+/// Insère une consultation (aussi utilisable dans une transaction).
+pub(super) fn insert(conn: &Connection, c: &Consultation) -> Result<i64> {
+    let columns = columns();
+    // « ?1, ?2, … ?16 »
+    let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
+    let sql = format!(
+        "INSERT INTO consultations ({}) VALUES ({})",
+        columns.join(", "),
+        placeholders.join(", ")
+    );
+    conn.execute(&sql, params_from_iter(values(c)))?;
+    Ok(conn.last_insert_rowid())
+}
+
 impl Db {
     /// Les consultations d'un patient, de la plus récente à la plus ancienne.
     pub fn consultations_of(&self, patient_id: i64) -> Result<Vec<Consultation>> {
@@ -104,16 +118,7 @@ impl Db {
     }
 
     pub fn insert_consultation(&self, c: &Consultation) -> Result<i64> {
-        let columns = columns();
-        // « ?1, ?2, … ?16 »
-        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-        let sql = format!(
-            "INSERT INTO consultations ({}) VALUES ({})",
-            columns.join(", "),
-            placeholders.join(", ")
-        );
-        self.conn.execute(&sql, params_from_iter(values(c)))?;
-        Ok(self.conn.last_insert_rowid())
+        insert(&self.conn, c)
     }
 
     pub fn update_consultation(&self, c: &Consultation) -> Result<()> {

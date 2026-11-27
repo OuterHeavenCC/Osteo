@@ -4,24 +4,77 @@ use std::collections::HashMap;
 
 use chrono::NaiveDate;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 
 use super::{avatar, style};
 use crate::app::Message;
 use crate::model::Patient;
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
-/// `editing` : pendant l'édition d'un formulaire, la liste est figée pour ne
-/// pas perdre la saisie en cours par un clic malheureux.
-pub fn view<'a>(
-    c: &'static Colors,
-    patients: &[&'a Patient],
-    selected: Option<i64>,
-    search: &str,
-    last_visits: &HashMap<i64, NaiveDate>,
-    editing: bool,
-    database_empty: bool,
-) -> Element<'a, Message> {
+/// Identifiant de la zone de défilement, pour la ramener en haut.
+pub const LIST_ID: &str = "liste-patients";
+
+/// Hauteur d'une ligne (bouton de 56 px + 2 px d'écart). Toutes les lignes
+/// ont la même hauteur : c'est ce qui permet de savoir lesquelles sont
+/// visibles sans les construire.
+const STRIDE: f32 = 58.0;
+/// Lignes construites en plus, au-dessus et au-dessous de la partie visible.
+const MARGIN: usize = 8;
+
+/// Position de la liste : défilement et hauteur visible, en pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scroll {
+    pub offset: f32,
+    pub height: f32,
+}
+
+impl Default for Scroll {
+    fn default() -> Self {
+        // Avant le premier défilement, on ne connaît pas la hauteur : on
+        // prévoit large (une liste plus haute qu'un écran 4K).
+        Self {
+            offset: 0.0,
+            height: 2200.0,
+        }
+    }
+}
+
+/// Les lignes à construire, `first..last`, parmi `count`.
+fn window(count: usize, scroll: Scroll) -> (usize, usize) {
+    let visible = (scroll.height / STRIDE).ceil() as usize + 1;
+    let wanted = visible + 2 * MARGIN;
+    let first = ((scroll.offset.max(0.0) / STRIDE) as usize)
+        .saturating_sub(MARGIN)
+        // Liste raccourcie (recherche) : on montre la fin plutôt que du vide.
+        .min(count.saturating_sub(wanted));
+    (first, (first + wanted).min(count))
+}
+
+/// Tout ce qu'il faut pour afficher la liste.
+pub struct PatientList<'a, 'b> {
+    /// Les patients qui correspondent à la recherche.
+    pub patients: &'b [&'a Patient],
+    pub selected: Option<i64>,
+    pub search: &'b str,
+    pub last_visits: &'b HashMap<i64, NaiveDate>,
+    /// Pendant l'édition d'un formulaire, la liste est figée pour ne pas
+    /// perdre la saisie en cours par un clic malheureux.
+    pub editing: bool,
+    pub database_empty: bool,
+    pub scroll: Scroll,
+}
+
+pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Message> {
+    // On « déballe » la structure dans des variables locales.
+    let PatientList {
+        patients,
+        selected,
+        search,
+        last_visits,
+        editing,
+        database_empty,
+        scroll,
+    } = list;
     let header = row![
         text("Patients").size(16).font(BOLD).color(c.text),
         space::horizontal(),
@@ -45,18 +98,38 @@ pub fn view<'a>(
             .padding([8, 8])
             .into()
     } else {
-        Column::with_children(patients.iter().map(|p| {
+        // Avec des milliers de patients, construire toutes les lignes à chaque
+        // affichage fige l'application : on ne construit que celles qui sont
+        // visibles, et des espaces vides de la bonne hauteur tiennent la place
+        // des autres (la barre de défilement reste juste).
+        let (first, last) = window(patients.len(), scroll);
+        let rows = patients[first..last].iter().map(|p| {
             // `and_then` : seulement si le patient a un id ET une visite.
             let last_visit = p.id.and_then(|id| last_visits.get(&id).copied());
-            item(c, p, last_visit, selected == p.id, editing)
-        }))
-        .spacing(2)
-        .into()
+            container(item(c, p, last_visit, selected == p.id, editing))
+                .height(STRIDE)
+                .padding(Padding {
+                    bottom: 2.0,
+                    ..Padding::ZERO
+                })
+                .into()
+        });
+        Column::new()
+            .push(space().height(first as f32 * STRIDE))
+            .extend(rows)
+            .push(space().height((patients.len() - last) as f32 * STRIDE))
+            .into()
     };
 
     container(column![
         column![header, search].spacing(12).padding([20, 16]),
-        scrollable(container(list).padding([0, 8])).height(Length::Fill),
+        scrollable(container(list).padding([0, 8]))
+            .id(LIST_ID)
+            .on_scroll(|v| Message::PatientListScrolled(Scroll {
+                offset: v.absolute_offset().y,
+                height: v.bounds().height,
+            }))
+            .height(Length::Fill),
     ])
     .width(300)
     .height(Length::Fill)
@@ -90,6 +163,7 @@ fn item<'a>(
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
+    .height(Length::Fill)
     .padding([10, 10])
     .style(style::list_item(c, selected))
     .on_press_maybe(match (editing, p.id) {
@@ -117,4 +191,41 @@ fn empty_database<'a>(c: &'static Colors) -> Element<'a, Message> {
     .spacing(10)
     .padding([8, 8])
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seules_les_lignes_visibles_sont_construites() {
+        let screen = Scroll {
+            offset: 0.0,
+            height: 580.0,
+        };
+        // 580 px : 10 lignes visibles (+1 partielle), plus la marge du dessous.
+        assert_eq!(window(6000, screen), (0, 27));
+        // Au milieu : la marge au-dessus aussi.
+        let (first, last) = window(
+            6000,
+            Scroll {
+                offset: 58.0 * 1000.0,
+                ..screen
+            },
+        );
+        assert_eq!((first, last), (992, 1019));
+        // Liste courte : tout.
+        assert_eq!(window(5, screen), (0, 5));
+        // Défilement resté loin alors que la recherche a raccourci la liste.
+        assert_eq!(
+            window(
+                30,
+                Scroll {
+                    offset: 58.0 * 1000.0,
+                    ..screen
+                }
+            ),
+            (3, 30)
+        );
+    }
 }

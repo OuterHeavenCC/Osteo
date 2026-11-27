@@ -329,6 +329,7 @@ impl LegacySettings {
             signature_image: self.signature_image,
             theme: self.theme.clone().unwrap_or(defaults.theme),
             default_cabinet: None,
+            invoice_resume: None,
         }
         .normalize()
     }
@@ -423,6 +424,7 @@ fn multi_practitioners(conn: &Connection) -> Result<()> {
         backup_dir: legacy.backup_dir.clone(),
         backup_keep: legacy.backup_keep.unwrap_or(30),
         last_practitioner: practitioner_id,
+        imported_at: None,
     };
     if json.is_some() {
         conn.execute(

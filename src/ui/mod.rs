@@ -10,6 +10,7 @@ pub mod consultation_editor;
 pub mod dashboard;
 pub mod document_form;
 pub mod history_form;
+pub mod import_view;
 pub mod invoices_view;
 pub mod patient_form;
 pub mod patient_list;

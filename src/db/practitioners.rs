@@ -1,7 +1,7 @@
 //! Requêtes sur les praticiens et leurs mots de passe.
 
 use chrono::Local;
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Db, Result};
 use crate::auth;
@@ -25,6 +25,32 @@ fn from_row(row: &Row) -> rusqlite::Result<Practitioner> {
 
 fn profile_json(p: &Practitioner) -> String {
     serde_json::to_string(&p.profile).expect("Profile se sérialise toujours")
+}
+
+/// Crée un praticien **sans mot de passe** (repris d'un autre logiciel) :
+/// il le choisira à sa première connexion.
+pub(super) fn insert_without_password(conn: &Connection, p: &Practitioner) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO practitioners (first_name, family_name, password_hash, profile, created_at)
+         VALUES (?1, ?2, NULL, ?3, ?4)",
+        params![
+            p.first_name,
+            p.family_name,
+            profile_json(p),
+            Local::now().naive_local()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Met à jour le nom et le profil (aussi utilisable dans une transaction).
+pub(super) fn update(conn: &Connection, p: &Practitioner) -> Result<()> {
+    let id = p.id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    conn.execute(
+        "UPDATE practitioners SET first_name = ?1, family_name = ?2, profile = ?3 WHERE id = ?4",
+        params![p.first_name, p.family_name, profile_json(p), id],
+    )?;
+    Ok(())
 }
 
 impl Db {
@@ -63,12 +89,7 @@ impl Db {
 
     /// Met à jour le nom et le profil (jamais le mot de passe).
     pub fn update_practitioner(&self, p: &Practitioner) -> Result<()> {
-        let id = p.id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        self.conn.execute(
-            "UPDATE practitioners SET first_name = ?1, family_name = ?2, profile = ?3 WHERE id = ?4",
-            params![p.first_name, p.family_name, profile_json(p), id],
-        )?;
-        Ok(())
+        update(&self.conn, p)
     }
 
     pub fn set_password(&self, id: i64, password: &str) -> Result<()> {

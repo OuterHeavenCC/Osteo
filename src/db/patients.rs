@@ -130,7 +130,7 @@ impl Db {
 /// Insère un patient. Prend une `&Connection` plutôt que `&Db` pour
 /// fonctionner aussi dans une transaction (une `Transaction` se comporte
 /// comme une `Connection` grâce au trait `Deref`).
-fn insert(conn: &Connection, p: &Patient) -> Result<i64> {
+pub(super) fn insert(conn: &Connection, p: &Patient) -> Result<i64> {
     conn.execute(
         "INSERT INTO patients (family_name, birth_name, first_name, birth_date, sex,
             laterality, mobile_phone, phone, email, address_street, address_complement,

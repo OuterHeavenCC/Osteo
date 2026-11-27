@@ -8,6 +8,7 @@ mod app;
 mod auth;
 mod backup;
 mod db;
+mod import;
 mod model;
 mod pdf;
 mod stats;

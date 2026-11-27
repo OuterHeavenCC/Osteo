@@ -38,6 +38,8 @@ struct InvoiceDoc {
     date: String,
     /// Pour un avoir : numéro de la facture annulée.
     cancels: Option<String>,
+    /// Facture importée : « remplace la facture … » d'origine.
+    replaces: Option<String>,
     issuer: IssuerDoc,
     patient: PatientDoc,
     label: String,
@@ -61,6 +63,7 @@ struct IssuerDoc {
     email: String,
     professional_id_label: String,
     professional_id: String,
+    siret_label: String,
     siret: String,
 }
 
@@ -88,18 +91,32 @@ impl From<&Issuer> for IssuerDoc {
         Self {
             name: s.practitioner_name(),
             title: s.practitioner_title.clone(),
-            office_name: s.office_name.clone(),
+            // L'en-tête d'une facture importée remplace le nom du cabinet.
+            office_name: if s.header.trim().is_empty() {
+                s.office_name.clone()
+            } else {
+                s.header.clone()
+            },
             address_lines: address_lines(
                 &s.address_street,
                 &s.address_complement,
                 &s.address_zipcode,
                 &s.address_city,
             ),
-            city: s.address_city.clone(),
+            city: if s.location.trim().is_empty() {
+                s.address_city.clone()
+            } else {
+                s.location.clone()
+            },
             phone: s.phone.clone(),
             email: s.email.clone(),
             professional_id_label: s.professional_id_label.clone(),
             professional_id: s.professional_id.clone(),
+            siret_label: if s.siret_label.trim().is_empty() {
+                "SIRET".into()
+            } else {
+                s.siret_label.clone()
+            },
             siret: s.siret.clone(),
         }
     }
@@ -145,6 +162,7 @@ fn document(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> In
         number: invoice.number(),
         date: invoice.date.format("%d/%m/%Y").to_string(),
         cancels,
+        replaces: s.replaces.clone(),
         issuer: IssuerDoc::from(&s.issuer),
         patient: PatientDoc::from(&s.patient),
         label: s.label.clone(),
@@ -228,6 +246,7 @@ fn sample(issuer: Issuer, rate: Rate) -> Invoice {
         paid_on: Some(now.date()),
         cancels: None,
         cancelled_by: None,
+        cancelled_by_kind: None,
         snapshot: Snapshot {
             issuer,
             patient: PatientSnapshot {
@@ -243,6 +262,8 @@ fn sample(issuer: Issuer, rate: Rate) -> Invoice {
             label: rate.label,
             service_date: now.date(),
             rate: Some(rate.name),
+            original_number: None,
+            replaces: None,
         },
     }
 }
@@ -429,5 +450,35 @@ mod tests {
             sanitize("Facture 2026/0001 A:B.pdf"),
             "Facture 2026_0001 A_B.pdf"
         );
+    }
+
+    #[test]
+    fn facture_importee() {
+        let mut invoice = sample_invoice();
+        invoice.sequence = -12;
+        let s = &mut invoice.snapshot;
+        s.original_number = Some("F10234".into());
+        s.replaces = Some("F10230".into());
+        s.issuer.header = "Cabinet d'ostéopathie Bellecour".into();
+        s.issuer.siret_label = "Siret".into();
+        s.issuer.location = "Villeurbanne".into();
+        let doc = serde_json::to_value(document(&invoice, None, &Visuals::default())).unwrap();
+        assert_eq!(doc["number"], "F10234");
+        assert_eq!(doc["replaces"], "F10230");
+        assert_eq!(
+            doc["issuer"]["office_name"],
+            "Cabinet d'ostéopathie Bellecour"
+        );
+        assert_eq!(doc["issuer"]["siret_label"], "Siret");
+        assert_eq!(doc["issuer"]["city"], "Villeurbanne");
+        let pdf = render(&invoice, None, &Visuals::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+
+        // Une facture Osteo garde ses valeurs habituelles.
+        let doc =
+            serde_json::to_value(document(&sample_invoice(), None, &Visuals::default())).unwrap();
+        assert_eq!(doc["issuer"]["siret_label"], "SIRET");
+        assert_eq!(doc["issuer"]["city"], "Lyon");
+        assert!(doc["replaces"].is_null());
     }
 }

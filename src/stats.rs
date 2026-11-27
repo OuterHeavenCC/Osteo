@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{Datelike, Days, Months, NaiveDate, Timelike};
+use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 
 use crate::model::consultation::{Kind, Visit};
 use crate::model::invoice::PaymentMethod;
@@ -214,9 +214,20 @@ pub struct ToDo {
     pub in_progress: usize,
     /// Consultations clôturées sans facture en vigueur.
     pub unbilled: usize,
+    /// Le détail des deux listes ci-dessus, de la plus récente à la plus
+    /// ancienne, pour pouvoir les ouvrir depuis le tableau de bord.
+    pub in_progress_list: Vec<Pending>,
+    pub unbilled_list: Vec<Pending>,
     /// Factures pas encore réglées : nombre et total.
     pub unpaid: usize,
     pub unpaid_total: Amount,
+}
+
+/// Une séance qui attend une action, avec le nom du patient.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub visit: Visit,
+    pub patient: String,
 }
 
 /// Tous les chiffres d'une période.
@@ -302,6 +313,9 @@ pub fn compute(
     visits: &[Visit],
     invoices: &[Invoice],
     patients: &[Patient],
+    // Les séances antérieures (import d'un autre logiciel) ne sont pas
+    // comptées « à facturer ».
+    unbilled_since: Option<NaiveDateTime>,
 ) -> Stats {
     let range = period.range(anchor);
     let previous = period.range(period.shift(anchor, -1));
@@ -324,7 +338,7 @@ pub fn compute(
             .collect::<HashSet<_>>()
             .len(),
         chart: chart(period, range, today, visits, &in_period),
-        todo: todo(visits, invoices),
+        todo: todo(visits, invoices, patients, unbilled_since),
         ..Stats::default()
     };
     for v in &in_period {
@@ -460,7 +474,8 @@ fn money(
     let revenue_in = |r| {
         invoices
             .iter()
-            .filter(|i| within(r, i.date.date()))
+            // Une facture remplacée (sans avoir) ne compte plus.
+            .filter(|i| !i.is_replaced() && within(r, i.date.date()))
             .map(|i| i.amount)
             .sum()
     };
@@ -525,7 +540,12 @@ fn money(
     stats.by_rate = sorted(rates.into_values().collect());
 }
 
-fn todo(visits: &[Visit], invoices: &[Invoice]) -> ToDo {
+fn todo(
+    visits: &[Visit],
+    invoices: &[Invoice],
+    patients: &[Patient],
+    unbilled_since: Option<NaiveDateTime>,
+) -> ToDo {
     let billed: HashSet<i64> = invoices
         .iter()
         .filter(|i| is_current(i))
@@ -535,12 +555,32 @@ fn todo(visits: &[Visit], invoices: &[Invoice]) -> ToDo {
         .iter()
         .filter(|i| is_current(i) && i.paid_on.is_none())
         .collect();
-    ToDo {
-        in_progress: visits.iter().filter(|v| !v.closed).count(),
-        unbilled: visits
+    let names: HashMap<i64, String> = patients
+        .iter()
+        .filter_map(|p| Some((p.id?, p.full_name())))
+        .collect();
+    let list = |keep: &dyn Fn(&Visit) -> bool| -> Vec<Pending> {
+        let mut list: Vec<Pending> = visits
             .iter()
-            .filter(|v| v.closed && !billed.contains(&v.id))
-            .count(),
+            .filter(|v| keep(v))
+            .map(|v| Pending {
+                visit: v.clone(),
+                patient: names.get(&v.patient_id).cloned().unwrap_or_default(),
+            })
+            .collect();
+        // `Reverse` : la plus récente d'abord.
+        list.sort_by_key(|p| std::cmp::Reverse(p.visit.date));
+        list
+    };
+    let in_progress_list = list(&|v| !v.closed);
+    let unbilled_list = list(&|v| {
+        v.closed && !billed.contains(&v.id) && unbilled_since.is_none_or(|since| v.date >= since)
+    });
+    ToDo {
+        in_progress: in_progress_list.len(),
+        unbilled: unbilled_list.len(),
+        in_progress_list,
+        unbilled_list,
         unpaid: unpaid.len(),
         unpaid_total: unpaid.iter().map(|i| i.amount).sum(),
     }
@@ -648,12 +688,15 @@ mod tests {
             paid_on: paid.then_some(date),
             cancels: None,
             cancelled_by: None,
+            cancelled_by_kind: None,
             snapshot: Snapshot {
                 issuer: Issuer::default(),
                 patient: PatientSnapshot::from(&Patient::new("Martin", "Léa", d(1990, 1, 1))),
                 label: "Consultation".into(),
                 service_date: date,
                 rate: Some("Consultation".into()),
+                original_number: None,
+                replaces: None,
             },
         }
     }
@@ -711,7 +754,7 @@ mod tests {
             visit(3, 3, today, "Cervicalgie"),
             visit(4, 3, today, ""),
         ];
-        let s = compute(Period::Day, today, today, &visits, &[], &[]);
+        let s = compute(Period::Day, today, today, &visits, &[], &[], None);
         assert_eq!(s.reasons[0].label, "Lombalgie aiguë");
         assert_eq!(
             s.reasons[0].count, 3,
@@ -736,7 +779,7 @@ mod tests {
             visit(4, 3, d(2026, 11, 5), "Cervicalgie"),
             visit(5, 3, d(2026, 11, 5), "Cervicalgie"),
         ];
-        let s = compute(Period::Month, today, today, &visits, &[], &patients);
+        let s = compute(Period::Month, today, today, &visits, &[], &patients, None);
         assert_eq!(s.consultations, 4);
         assert_eq!(s.previous_consultations, Some(1));
         assert_eq!(s.days_worked, 3);
@@ -777,7 +820,7 @@ mod tests {
             invoice(4, 3, d(2026, 10, 1), 4000, false),
         ];
 
-        let s = compute(Period::Month, today, today, &visits, &invoices, &[]);
+        let s = compute(Period::Month, today, today, &visits, &invoices, &[], None);
         assert_eq!(
             s.revenue,
             Amount(5000),
@@ -799,9 +842,46 @@ mod tests {
     fn depuis_le_debut_une_barre_par_annee() {
         let today = d(2026, 11, 27);
         let visits = [visit(1, 1, d(2024, 5, 1), ""), visit(2, 1, today, "")];
-        let s = compute(Period::AllTime, today, today, &visits, &[], &[]);
+        let s = compute(Period::AllTime, today, today, &visits, &[], &[], None);
         assert_eq!(s.previous_consultations, None);
         let labels: Vec<_> = s.chart.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(labels, ["2024", "2025", "2026"]);
+    }
+
+    #[test]
+    fn facture_remplacee_sans_avoir() {
+        // Ancien mode LibreOsteo : une facture annulée par une autre facture.
+        let today = d(2026, 11, 27);
+        let remplacee = Invoice {
+            cancelled_by: Some(2),
+            cancelled_by_kind: Some(InvoiceKind::Invoice),
+            ..invoice(1, 1, today, 6000, true)
+        };
+        let remplacante = Invoice {
+            cancels: Some(1),
+            ..invoice(2, 1, today, 5500, true)
+        };
+        let invoices = [remplacee, remplacante];
+        let s = compute(Period::Month, today, today, &[], &invoices, &[], None);
+        assert_eq!(
+            s.revenue,
+            Amount(5500),
+            "la facture remplacée ne compte pas deux fois"
+        );
+        assert_eq!(s.invoices, 1);
+    }
+
+    #[test]
+    fn l_historique_importe_n_est_pas_a_facturer() {
+        let today = d(2026, 11, 27);
+        let visits = [visit(1, 1, d(2020, 1, 1), "A"), visit(2, 1, today, "B")];
+        let since = d(2026, 11, 1).and_hms_opt(0, 0, 0);
+        let s = compute(Period::Month, today, today, &visits, &[], &[], since);
+        assert_eq!(
+            s.todo.unbilled, 1,
+            "seule la séance faite après l'import compte"
+        );
+        let s = compute(Period::Month, today, today, &visits, &[], &[], None);
+        assert_eq!(s.todo.unbilled, 2);
     }
 }

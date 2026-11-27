@@ -1,6 +1,6 @@
 //! Requêtes sur les cabinets et sur « qui exerce où » (avec le SIRET).
 
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 
 use super::{Db, Result};
 use crate::model::Cabinet;
@@ -17,6 +17,27 @@ fn json(cabinet: &Cabinet) -> String {
     serde_json::to_string(cabinet).expect("Cabinet se sérialise toujours")
 }
 
+/// Insère un cabinet (aussi utilisable dans une transaction).
+pub(super) fn insert(conn: &Connection, cabinet: &Cabinet) -> Result<i64> {
+    conn.execute("INSERT INTO cabinets (data) VALUES (?1)", [json(cabinet)])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Rattache un praticien à un cabinet, sauf s'il l'est déjà (son SIRET
+/// existant n'est alors pas remplacé).
+pub(super) fn add_membership(
+    conn: &Connection,
+    practitioner_id: i64,
+    cabinet_id: i64,
+    siret: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO memberships (practitioner_id, cabinet_id, siret) VALUES (?1, ?2, ?3)",
+        params![practitioner_id, cabinet_id, siret.trim()],
+    )?;
+    Ok(())
+}
+
 impl Db {
     pub fn cabinets(&self) -> Result<Vec<Cabinet>> {
         let mut stmt = self
@@ -26,9 +47,7 @@ impl Db {
     }
 
     pub fn insert_cabinet(&self, cabinet: &Cabinet) -> Result<i64> {
-        self.conn
-            .execute("INSERT INTO cabinets (data) VALUES (?1)", [json(cabinet)])?;
-        Ok(self.conn.last_insert_rowid())
+        insert(&self.conn, cabinet)
     }
 
     pub fn update_cabinet(&self, cabinet: &Cabinet) -> Result<()> {

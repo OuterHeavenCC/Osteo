@@ -16,7 +16,7 @@ use iced::{Alignment, Element, Length};
 use super::style;
 use crate::model::Amount;
 use crate::model::consultation::Kind;
-use crate::stats::{Bar, Period, Share, Stats};
+use crate::stats::{Bar, Pending, Period, Share, Stats};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
 /// L'état de la page : la période regardée, et ses chiffres déjà calculés
@@ -26,7 +26,19 @@ pub struct Dashboard {
     /// Un jour quelconque de la période affichée.
     pub anchor: NaiveDate,
     pub stats: Stats,
+    /// La liste « à faire » dépliée, s'il y en a une.
+    pub open: Option<PendingList>,
 }
+
+/// Les listes « à faire » qu'on peut déplier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingList {
+    InProgress,
+    Unbilled,
+}
+
+/// Lignes affichées au plus dans une liste dépliée.
+const SHOWN_PENDING: usize = 50;
 
 impl Dashboard {
     pub fn new(today: NaiveDate) -> Self {
@@ -34,6 +46,7 @@ impl Dashboard {
             period: Period::default(),
             anchor: today,
             stats: Stats::default(),
+            open: None,
         }
     }
 }
@@ -46,6 +59,13 @@ pub enum DashboardMessage {
     Today,
     /// Ouvre la page Factures, filtrée sur les impayées.
     ShowUnpaid,
+    /// Déplie ou replie une liste « à faire ».
+    Toggle(PendingList),
+    /// Ouvre une consultation dans le dossier de son patient.
+    OpenConsultation {
+        patient: i64,
+        consultation: i64,
+    },
 }
 
 /// Nombre de motifs détaillés ; les suivants sont regroupés.
@@ -71,7 +91,7 @@ pub fn view<'a>(
 
     let page = column![
         header(c, d, today, two_columns),
-        todo(c, s),
+        todo(c, s, d.open),
         grid(tiles(c, d), tiles_per_row),
         card(
             c,
@@ -164,20 +184,36 @@ fn nav_button<'a>(
 
 // ───────────────────────────── À faire ─────────────────────────────
 
-fn todo<'a>(c: &'static Colors, s: &Stats) -> Element<'a, DashboardMessage> {
+fn todo<'a>(
+    c: &'static Colors,
+    s: &'a Stats,
+    open: Option<PendingList>,
+) -> Element<'a, DashboardMessage> {
     let t = &s.todo;
+    // Un bouton qui déplie (▾) ou replie (▴) sa liste.
+    // La liste des séances non facturées est une alerte : bouton rouge.
+    let toggle = |label: String, list: PendingList, alert: bool| {
+        let active = open == Some(list);
+        let arrow = if active { "▴" } else { "▾" };
+        button(text(format!("{label} {arrow}")).size(13).font(SEMIBOLD))
+            .padding([6, 12])
+            .style(move |theme: &iced::Theme, status| {
+                if alert {
+                    style::alert_button(c, active)(theme, status)
+                } else {
+                    style::choice(c, active)(theme, status)
+                }
+            })
+            .on_press(DashboardMessage::Toggle(list))
+    };
     let mut items = Row::new().spacing(8).align_y(Alignment::Center);
     if t.in_progress > 0 {
-        items = items.push(pill(
-            c,
-            plural(
-                t.in_progress,
-                "consultation en cours",
-                "consultations en cours",
-            ),
-            c.chip,
-            c.text,
-        ));
+        let label = plural(
+            t.in_progress,
+            "consultation en cours",
+            "consultations en cours",
+        );
+        items = items.push(toggle(label, PendingList::InProgress, false));
     }
     if t.unbilled > 0 {
         let label = plural(
@@ -185,7 +221,7 @@ fn todo<'a>(c: &'static Colors, s: &Stats) -> Element<'a, DashboardMessage> {
             "séance clôturée sans facture",
             "séances clôturées sans facture",
         );
-        items = items.push(pill(c, label, c.danger_soft, c.danger));
+        items = items.push(toggle(label, PendingList::Unbilled, true));
     }
     if t.unpaid > 0 {
         let label = format!(
@@ -208,13 +244,78 @@ fn todo<'a>(c: &'static Colors, s: &Stats) -> Element<'a, DashboardMessage> {
             c.accent_text,
         ));
     }
-    row![
+    let line = row![
         text("À faire").size(13).font(SEMIBOLD).color(c.muted),
         items.wrap().vertical_spacing(8)
     ]
     .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+
+    let shown = match open {
+        Some(PendingList::InProgress) => Some((&t.in_progress_list, "Consultations en cours")),
+        Some(PendingList::Unbilled) => Some((&t.unbilled_list, "Séances clôturées sans facture")),
+        None => None,
+    };
+    match shown {
+        Some((list, title)) if !list.is_empty() => column![line, pending_card(c, title, list)]
+            .spacing(12)
+            .into(),
+        _ => line.into(),
+    }
+}
+
+/// La liste dépliée : un clic ouvre la consultation dans le dossier patient.
+fn pending_card<'a>(
+    c: &'static Colors,
+    title: &'a str,
+    list: &'a [Pending],
+) -> Element<'a, DashboardMessage> {
+    let mut rows = Column::new().spacing(2);
+    for p in list.iter().take(SHOWN_PENDING) {
+        let reason = if p.visit.reason.trim().is_empty() {
+            "Sans motif"
+        } else {
+            p.visit.reason.as_str()
+        };
+        rows = rows.push(
+            button(
+                row![
+                    text(p.visit.date.format("%d/%m/%Y").to_string())
+                        .color(c.muted)
+                        .width(100),
+                    text(p.patient.as_str())
+                        .font(SEMIBOLD)
+                        .color(c.text)
+                        .width(Length::FillPortion(2)),
+                    text(reason).color(c.muted).width(Length::FillPortion(3)),
+                ]
+                .spacing(12),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(style::list_item(c, false))
+            .on_press(DashboardMessage::OpenConsultation {
+                patient: p.visit.patient_id,
+                consultation: p.visit.id,
+            }),
+        );
+    }
+    if list.len() > SHOWN_PENDING {
+        rows = rows.push(
+            text(format!(
+                "… et {} plus ancienne(s).",
+                list.len() - SHOWN_PENDING
+            ))
+            .size(13)
+            .color(c.muted),
+        );
+    }
+    card(
+        c,
+        title,
+        Some("Cliquez pour ouvrir la consultation".into()),
+        rows.into(),
+    )
 }
 
 fn pill<'a, M: 'a>(

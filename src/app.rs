@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate, NaiveDateTime};
@@ -21,6 +22,7 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
+use crate::import::{self, ImportOptions, ImportPlan};
 use crate::model::consultation::{Kind, Visit};
 use crate::model::document::{self, Document, DocumentFile};
 use crate::model::image::{ImageFormat, StoredImage};
@@ -37,6 +39,7 @@ use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::dashboard::{Dashboard, DashboardMessage};
 use crate::ui::document_form::{DocumentForm, DocumentMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
+use crate::ui::import_view::{ImportMessage, ImportScreen};
 use crate::ui::invoices_view::Filter;
 use crate::ui::patient_form::{FormMessage, PatientForm};
 use crate::ui::patient_view::{Dossier, Tab};
@@ -98,6 +101,8 @@ pub enum Message {
     /// Page « Tableau de bord ».
     Dashboard(DashboardMessage),
     SearchChanged(String),
+    /// La liste des patients a défilé.
+    PatientListScrolled(ui::patient_list::Scroll),
     PatientSelected(i64),
     TabSelected(Tab),
     NewPatient,
@@ -140,6 +145,11 @@ pub enum Message {
     RestoreChosen(Option<PathBuf>),
     BackupDirChosen(Option<PathBuf>),
     ImageChosen(Slot, Option<PathBuf>),
+    // Import d'une base d'un autre logiciel.
+    Import(ImportMessage),
+    ImportFolderChosen(Option<PathBuf>),
+    ImportAnalyzed(Result<Arc<ImportPlan>, String>),
+    ImportReportSaveTo(Option<PathBuf>),
     LoadDemo,
     DismissError,
     /// L'utilisateur ferme la fenêtre.
@@ -195,6 +205,7 @@ pub struct Osteo {
     /// Date de dernière consultation par patient (affichée dans la liste).
     last_visits: HashMap<i64, NaiveDate>,
     search: String,
+    patient_scroll: ui::patient_list::Scroll,
     /// Identifiant du patient ouvert, s'il y en a un.
     selected: Option<i64>,
     tab: Tab,
@@ -231,6 +242,8 @@ pub struct Osteo {
     /// Aperçus du tampon et de la signature du praticien connecté.
     stamp_preview: Option<ImagePreview>,
     signature_preview: Option<ImagePreview>,
+    /// Import d'une base d'un autre logiciel, s'il est en cours.
+    import: Option<ImportScreen>,
     /// Erreur à afficher dans un bandeau (ex. : écriture en base impossible).
     error: Option<String>,
     /// Information à afficher dans un bandeau (ex. : facture émise).
@@ -275,6 +288,7 @@ impl Osteo {
             patients: Vec::new(),
             last_visits: HashMap::new(),
             search: String::new(),
+            patient_scroll: ui::patient_list::Scroll::default(),
             selected: None,
             tab: Tab::default(),
             consultations: Vec::new(),
@@ -296,6 +310,7 @@ impl Osteo {
             restore_candidate: None,
             stamp_preview: None,
             signature_preview: None,
+            import: None,
             error: None,
             notice: None,
         };
@@ -366,7 +381,16 @@ impl Osteo {
                 self.page = page;
             }
             Message::Dashboard(message) => return self.update_dashboard(message),
-            Message::SearchChanged(query) => self.search = query,
+            Message::SearchChanged(query) => {
+                self.search = query;
+                // Nouvelle recherche : on repart du haut de la liste.
+                self.patient_scroll.offset = 0.0;
+                return iced::widget::operation::snap_to(
+                    ui::patient_list::LIST_ID,
+                    iced::widget::operation::RelativeOffset::START,
+                );
+            }
+            Message::PatientListScrolled(scroll) => self.patient_scroll = scroll,
             Message::PatientSelected(id) => {
                 if self.selected != Some(id) {
                     self.open_patient(id);
@@ -521,6 +545,38 @@ impl Osteo {
                 Ok(id) => self.set_image(slot, Some(id)),
                 Err(e) => self.error = Some(format!("{} : {e}", slot.label())),
             },
+
+            Message::Import(message) => return self.update_import(message),
+            Message::ImportFolderChosen(None) => {}
+            Message::ImportFolderChosen(Some(dir)) => {
+                self.import = Some(ImportScreen::Analyzing(import::Source::LibreOsteo));
+                // L'analyse (lecture de la base, des documents) se fait dans
+                // un fil à part : l'interface reste disponible.
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(import::libreosteo::analyze(&dir).map(Arc::new));
+                });
+                return Task::perform(
+                    async move {
+                        rx.await
+                            .unwrap_or_else(|_| Err("Analyse interrompue.".into()))
+                    },
+                    Message::ImportAnalyzed,
+                );
+            }
+            Message::ImportAnalyzed(result) => self.import_analyzed(result),
+            Message::ImportReportSaveTo(None) => {}
+            Message::ImportReportSaveTo(Some(path)) => {
+                if let Some(ImportScreen::Done(report)) = &self.import {
+                    match std::fs::write(&path, report.to_text()) {
+                        Ok(()) => {
+                            self.notice =
+                                Some(format!("Compte rendu enregistré : {}", path.display()))
+                        }
+                        Err(e) => self.error = Some(format!("Enregistrement impossible : {e}")),
+                    }
+                }
+            }
 
             Message::InvoiceFilter(filter) => self.invoice_filter = filter,
             Message::OpenInvoicePdf(id) => self.open_invoice_pdf(id),
@@ -812,6 +868,7 @@ impl Osteo {
         self.profile_form = None;
         self.settings_form = None;
         self.invoice_draft = None;
+        self.import = None;
         self.session = None;
         self.invoices.clear();
         self.user_menu_open = false;
@@ -1171,6 +1228,23 @@ impl Osteo {
                 self.invoice_filter = Filter::Unpaid;
                 return self.update(Message::Navigate(Page::Invoices));
             }
+            DashboardMessage::Toggle(list) => {
+                d.open = if d.open == Some(list) {
+                    None
+                } else {
+                    Some(list)
+                };
+                return Task::none();
+            }
+            DashboardMessage::OpenConsultation {
+                patient,
+                consultation,
+            } => {
+                let _ = self.update(Message::Navigate(Page::Patients));
+                let _ = self.update(Message::PatientSelected(patient));
+                let _ = self.update(Message::TabSelected(Tab::Consultations));
+                return self.update(Message::ConsultationSelected(consultation));
+            }
         }
         self.recompute_dashboard();
         Task::none()
@@ -1198,6 +1272,7 @@ impl Osteo {
             &self.visits,
             &self.invoices,
             &self.patients,
+            self.settings.imported_at,
         );
     }
 
@@ -1296,13 +1371,15 @@ impl Osteo {
                 label,
                 service_date: consultation.date.date(),
                 rate,
+                original_number: None,
+                replaces: None,
             },
         };
 
         match self.db.issue_invoice(
             &new,
             now.naive_local(),
-            practitioner.profile.invoice_start_number,
+            db::Numbering::from(&practitioner.profile),
         ) {
             Ok(invoice) => {
                 self.invoice_draft = None;
@@ -1589,6 +1666,15 @@ impl Osteo {
                     Message::BackupDirChosen(folder.map(|f| f.path().to_path_buf()))
                 });
             }
+            SettingsMessage::StartImport => match self.db.is_empty_for_import() {
+                Ok(true) => self.import = Some(ImportScreen::ChooseSource),
+                Ok(false) => {
+                    self.error = Some(
+                        "L'import n'est possible que dans un Osteo sans patient ni facture.".into(),
+                    )
+                }
+                Err(e) => self.error = Some(format!("Lecture de la base impossible : {e}")),
+            },
             SettingsMessage::OpenBackupDir => {
                 let dir = self.backup_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -1763,6 +1849,116 @@ impl Osteo {
         }
     }
 
+    // ───────────────────────── Import ─────────────────────────
+
+    fn update_import(&mut self, message: ImportMessage) -> Task<Message> {
+        match message {
+            ImportMessage::SourceChosen(source) => {
+                let dialog = rfd::AsyncFileDialog::new().set_title(source.hint());
+                return Task::perform(dialog.pick_folder(), |folder| {
+                    Message::ImportFolderChosen(folder.map(|f| f.path().to_path_buf()))
+                });
+            }
+            ImportMessage::LinkCurrent(choice) => {
+                if let Some(ImportScreen::Summary { options, .. }) = &mut self.import {
+                    options.link_current_to = choice;
+                }
+            }
+            ImportMessage::Confirm => self.confirm_import(),
+            ImportMessage::SaveReport => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Enregistrer le compte rendu d'import")
+                    .set_file_name("compte-rendu-import.txt");
+                return Task::perform(dialog.save_file(), |file| {
+                    Message::ImportReportSaveTo(file.map(|f| f.path().to_path_buf()))
+                });
+            }
+            ImportMessage::Close => self.import = None,
+        }
+        Task::none()
+    }
+
+    fn import_analyzed(&mut self, result: Result<Arc<ImportPlan>, String>) {
+        // L'import a pu être fermé pendant l'analyse : on ignore le résultat.
+        if !matches!(self.import, Some(ImportScreen::Analyzing(_))) {
+            return;
+        }
+        self.import = Some(match result {
+            Ok(plan) => {
+                // Présélection : le praticien LibreOsteo du même nom que vous.
+                let me = self.practitioner().map(|p| p.full_name().to_lowercase());
+                let link_current_to = plan
+                    .practitioners
+                    .iter()
+                    .find(|p| Some(p.practitioner.full_name().to_lowercase()) == me)
+                    .map(|p| p.source_id);
+                ImportScreen::Summary {
+                    analysis: plan.analysis(),
+                    plan,
+                    options: ImportOptions { link_current_to },
+                }
+            }
+            Err(message) => ImportScreen::Failed(message),
+        });
+    }
+
+    fn confirm_import(&mut self) {
+        let Some(ImportScreen::Summary { plan, options, .. }) = &self.import else {
+            return;
+        };
+        let (plan, options) = (plan.clone(), *options);
+        match self.db.is_empty_for_import() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.import = Some(ImportScreen::Failed(
+                    "L'import n'est possible que dans un Osteo sans patient ni facture.".into(),
+                ));
+                return;
+            }
+            Err(e) => {
+                self.import = Some(ImportScreen::Failed(format!(
+                    "Lecture de la base impossible : {e}"
+                )));
+                return;
+            }
+        }
+        // Copie de sécurité d'abord : en cas de surprise, on peut revenir en arrière.
+        let dir = self.backup_dir();
+        let safety = dir.join(backup::pre_import_file_name(Local::now().naive_local()));
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.db.backup_to(&safety).map_err(|e| e.to_string()))
+        {
+            self.import = Some(ImportScreen::Failed(format!(
+                "Import annulé : la sauvegarde de sécurité a échoué ({e})"
+            )));
+            return;
+        }
+        let current = self.practitioner_id();
+        match self.db.apply_import(&plan, &options, current) {
+            Ok(mut report) => {
+                report.backup = Some(safety);
+                // L'historique importé ne doit pas apparaître « à facturer ».
+                self.settings.imported_at = Some(Local::now().naive_local());
+                if let Err(e) = self.db.save_settings(&self.settings) {
+                    self.error = Some(format!("Enregistrement des paramètres impossible : {e}"));
+                }
+                self.reload_people();
+                // Le profil du praticien connecté a pu changer (reprise de
+                // la numérotation) : on le relit.
+                if let (Some(id), Some(session)) = (current, &mut self.session)
+                    && let Ok(fresh) = self.db.practitioner(id)
+                {
+                    session.practitioner = fresh;
+                }
+                self.reload_patients();
+                self.reload_invoices();
+                self.import = Some(ImportScreen::Done(report));
+            }
+            Err(e) => self.import = Some(ImportScreen::Failed(e)),
+        }
+    }
+
     // ───────────────────────── Affichage ─────────────────────────
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -1827,6 +2023,10 @@ impl Osteo {
                 self.invoice_filter,
                 self.confirm_cancel,
             ),
+            Page::Settings if self.import.is_some() => match &self.import {
+                Some(screen) => ui::import_view::view(colors, screen).map(Message::Import),
+                None => space().into(),
+            },
             Page::Settings => match &self.settings_form {
                 Some(form) => {
                     let data = SettingsData {
@@ -1933,12 +2133,15 @@ impl Osteo {
         row![
             ui::patient_list::view(
                 colors,
-                &visible,
-                self.selected,
-                &self.search,
-                &self.last_visits,
-                self.form.is_some(),
-                self.patients.is_empty(),
+                ui::patient_list::PatientList {
+                    patients: &visible,
+                    selected: self.selected,
+                    search: &self.search,
+                    last_visits: &self.last_visits,
+                    editing: self.form.is_some(),
+                    database_empty: self.patients.is_empty(),
+                    scroll: self.patient_scroll,
+                },
             ),
             ui::vline(colors),
             container(main)
@@ -2929,5 +3132,255 @@ mod tests {
         assert_eq!(app.confirm_delete_document, None);
         assert_eq!(app.documents.len(), 1);
         assert!(app.documents.iter().all(|d| d.id != id));
+    }
+
+    // ─────────────────────── Import LibreOsteo ───────────────────────
+
+    use crate::import::test_base::{InvoiceRow, TestBase};
+    use crate::ui::dashboard::PendingList;
+    use chrono::Datelike;
+
+    /// Premier démarrage fait (Camille Dupont, Cabinet Bellecour), sans patient.
+    fn empty_app() -> Osteo {
+        let mut app = Osteo::with_db(Db::open_in_memory().unwrap(), test_dirs());
+        first_run(&mut app);
+        app
+    }
+
+    /// Une base LibreOsteo : Camille Dupont et Alex Moreau, 2 patients,
+    /// 2 consultations, et des factures datées de `year`.
+    fn libreosteo_base(name: &str, year: i32) -> TestBase {
+        let base = TestBase::new(name);
+        let camille = base.user("Camille", "Dupont");
+        let alex = base.user("Alex", "Moreau");
+        let office = base.office("Cabinet Bellecour", "Lyon", "12345678900012");
+        let lea = base.patient("Martin", "Léa", "1985-04-12");
+        let tom = base.patient("Bernard", "Tom", "1990-06-01");
+        let date = format!("{year}-02-01 10:00:00");
+        let e1 = base.examination(lea, camille, office, &date, "Lombalgie");
+        let e2 = base.examination(tom, alex, office, &date, "Cervicalgie");
+        let f1 = base.invoice(&InvoiceRow {
+            number: "F10233",
+            date: &date,
+            ..Default::default()
+        });
+        base.link_invoice(e1, f1);
+        let f2 = base.invoice(&InvoiceRow {
+            number: "F10234",
+            date: &date,
+            therapeut_id: alex,
+            patient_family_name: "Bernard",
+            patient_first_name: "Tom",
+            ..Default::default()
+        });
+        base.link_invoice(e2, f2);
+        base
+    }
+
+    /// Parcours complet jusqu'au résumé, l'analyse étant faite ici même.
+    fn import_until_summary(app: &mut Osteo, base: &TestBase) {
+        let _ = app.update(Message::Settings(SettingsMessage::StartImport));
+        assert!(matches!(app.import, Some(ImportScreen::ChooseSource)));
+        let _ = app.update(Message::ImportFolderChosen(Some(base.path().to_path_buf())));
+        assert!(matches!(app.import, Some(ImportScreen::Analyzing(_))));
+        let plan = import::libreosteo::analyze(base.path()).map(Arc::new);
+        let _ = app.update(Message::ImportAnalyzed(plan));
+        assert!(matches!(app.import, Some(ImportScreen::Summary { .. })));
+    }
+
+    #[test]
+    fn import_refuse_si_osteo_contient_des_patients() {
+        let mut app = app();
+        let _ = app.update(Message::Settings(SettingsMessage::StartImport));
+        assert!(app.import.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("sans patient ni facture"))
+        );
+    }
+
+    #[test]
+    fn import_parcours_complet() {
+        let mut app = empty_app();
+        let base = libreosteo_base("parcours", 2026);
+        let _ = app.update(Message::Settings(SettingsMessage::StartImport));
+        let _ = app.update(Message::ImportFolderChosen(None));
+        assert!(
+            matches!(app.import, Some(ImportScreen::ChooseSource)),
+            "dialogue fermé : on reste au choix"
+        );
+
+        import_until_summary(&mut app, &base);
+        assert!(
+            app.db.is_empty_for_import().unwrap(),
+            "rien n'est écrit avant la confirmation"
+        );
+        // Le praticien connecté (Camille Dupont) est reconnu.
+        match &app.import {
+            Some(ImportScreen::Summary { options, plan, .. }) => {
+                let camille = plan
+                    .practitioners
+                    .iter()
+                    .find(|p| p.practitioner.family_name == "Dupont")
+                    .unwrap();
+                assert_eq!(options.link_current_to, Some(camille.source_id));
+            }
+            _ => unreachable!(),
+        }
+
+        let _ = app.update(Message::Import(ImportMessage::Confirm));
+        assert!(matches!(app.import, Some(ImportScreen::Done(_))));
+        assert_eq!(app.patients.len(), 2);
+        let backups: Vec<String> = std::fs::read_dir(&app.dirs.backups)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        assert!(
+            backups.iter().any(|n| n.starts_with("avant-import-")),
+            "{backups:?}"
+        );
+        // Le praticien connecté voit ses factures LibreOsteo.
+        let numbers: Vec<String> = app.invoices.iter().map(|i| i.number()).collect();
+        assert_eq!(numbers, ["F10233"]);
+
+        let _ = app.update(Message::Import(ImportMessage::Close));
+        assert!(app.import.is_none());
+    }
+
+    #[test]
+    fn import_annule_ou_en_erreur() {
+        let mut app = empty_app();
+        let base = libreosteo_base("annule", 2026);
+        import_until_summary(&mut app, &base);
+        let _ = app.update(Message::Import(ImportMessage::Close));
+        assert!(app.import.is_none());
+        assert!(app.db.is_empty_for_import().unwrap());
+
+        let _ = app.update(Message::Settings(SettingsMessage::StartImport));
+        let _ = app.update(Message::ImportFolderChosen(Some(base.path().to_path_buf())));
+        let _ = app.update(Message::ImportAnalyzed(Err(
+            "Ce dossier ne contient pas de base LibreOsteo (db.sqlite3).".into(),
+        )));
+        assert!(matches!(&app.import, Some(ImportScreen::Failed(m)) if m.contains("db.sqlite3")));
+    }
+
+    /// Émet une facture pour le premier patient, et renvoie son numéro.
+    fn bill_first_patient(app: &mut Osteo) -> String {
+        configure(app);
+        let id = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(id));
+        bill_new_consultation(app);
+        app.invoices
+            .iter()
+            .find(|i| i.snapshot.original_number.is_none())
+            .expect("facture émise")
+            .number()
+    }
+
+    #[test]
+    fn import_numerotation_reprise() {
+        let year = Local::now().year();
+        let mut app = empty_app();
+        let base = libreosteo_base("reprise", year);
+        import_until_summary(&mut app, &base);
+        let _ = app.update(Message::Import(ImportMessage::Confirm));
+        assert_eq!(bill_first_patient(&mut app), format!("{year}-10235"));
+        let numbers: Vec<String> = app
+            .db
+            .invoices()
+            .unwrap()
+            .iter()
+            .map(|i| i.number())
+            .collect();
+        let mut unique = numbers.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), numbers.len(), "aucun doublon : {numbers:?}");
+    }
+
+    #[test]
+    fn import_d_une_base_de_l_an_dernier() {
+        let year = Local::now().year();
+        let mut app = empty_app();
+        let base = libreosteo_base("an-dernier", year - 1);
+        import_until_summary(&mut app, &base);
+        let _ = app.update(Message::Import(ImportMessage::Confirm));
+        assert_eq!(bill_first_patient(&mut app), format!("{year}-0001"));
+    }
+
+    #[test]
+    fn import_les_autres_praticiens_se_connectent() {
+        let mut app = empty_app();
+        let base = libreosteo_base("connexion", 2026);
+        import_until_summary(&mut app, &base);
+        let _ = app.update(Message::Import(ImportMessage::Confirm));
+        let _ = app.update(Message::Lock);
+        assert_eq!(app.practitioners.len(), 2, "Camille (associée) et Alex");
+        let alex = app
+            .practitioners
+            .iter()
+            .find(|p| p.family_name == "Moreau")
+            .unwrap();
+        assert!(!alex.has_password);
+        let alex = alex.id.unwrap();
+
+        let _ = app.update(Message::Auth(AuthMessage::LoginSelect(alex)));
+        let _ = app.update(Message::Auth(AuthMessage::LoginPassword(
+            "secret123".into(),
+        )));
+        let _ = app.update(Message::Auth(AuthMessage::LoginConfirm("secret123".into())));
+        let _ = app.update(Message::Auth(AuthMessage::LoginSubmit));
+        if let Screen::Login(form) = &app.screen {
+            panic!("connexion refusée : {:?}", form.error);
+        }
+        assert!(app.db.check_password(alex, "secret123").unwrap());
+        let numbers: Vec<String> = app.invoices.iter().map(|i| i.number()).collect();
+        assert_eq!(numbers, ["F10234"], "il ne voit que ses factures");
+    }
+
+    #[test]
+    fn ouvrir_une_consultation_en_cours_depuis_le_tableau_de_bord() {
+        let mut app = app();
+        let patient = app.selected.unwrap();
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
+            "Lombalgie".into(),
+        )));
+        let consultation = app.editor.as_ref().unwrap().id().unwrap();
+        let _ = app.update(Message::Navigate(Page::Dashboard));
+
+        let pending = &app.dashboard.stats.todo.in_progress_list;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].visit.id, consultation);
+        assert!(!pending[0].patient.is_empty(), "nom du patient affiché");
+
+        let _ = app.update(Message::Dashboard(DashboardMessage::Toggle(
+            PendingList::InProgress,
+        )));
+        assert_eq!(app.dashboard.open, Some(PendingList::InProgress));
+        let _ = app.update(Message::Dashboard(DashboardMessage::Toggle(
+            PendingList::InProgress,
+        )));
+        assert_eq!(app.dashboard.open, None, "second clic : replié");
+
+        // Ailleurs dans l'application, puis clic sur la séance.
+        let other = app
+            .patients
+            .iter()
+            .filter_map(|p| p.id)
+            .find(|&id| id != patient)
+            .unwrap();
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::PatientSelected(other));
+        let _ = app.update(Message::Navigate(Page::Dashboard));
+        let _ = app.update(Message::Dashboard(DashboardMessage::OpenConsultation {
+            patient,
+            consultation,
+        }));
+        assert_eq!(app.page, Page::Patients);
+        assert_eq!(app.selected, Some(patient));
+        assert_eq!(app.tab, Tab::Consultations);
+        assert_eq!(app.editor.as_ref().and_then(|e| e.id()), Some(consultation));
     }
 }

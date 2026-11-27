@@ -1,7 +1,7 @@
 //! La page « Factures » : toutes les factures et avoirs, avec les actions
 //! de suivi (règlement, annulation, PDF).
 
-use chrono::{Datelike, Local};
+use chrono::{Datelike, Local, NaiveDate};
 use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 
@@ -22,6 +22,17 @@ fn is_unpaid(i: &Invoice) -> bool {
     !i.is_credit_note() && !i.is_cancelled() && i.paid_on.is_none()
 }
 
+/// Chiffre d'affaires du mois de `today` : factures moins avoirs. Une facture
+/// remplacée par une autre (ancien mode LibreOsteo, sans avoir) ne compte pas.
+fn month_total(invoices: &[Invoice], today: NaiveDate) -> Amount {
+    invoices
+        .iter()
+        .filter(|i| !i.is_replaced())
+        .filter(|i| i.date.year() == today.year() && i.date.month() == today.month())
+        .map(|i| i.amount)
+        .sum()
+}
+
 pub fn view<'a>(
     c: &'static Colors,
     invoices: &'a [Invoice],
@@ -30,11 +41,7 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let today = Local::now().date_naive();
     // Chiffre d'affaires du mois : factures moins avoirs, datés de ce mois-ci.
-    let month_total: Amount = invoices
-        .iter()
-        .filter(|i| i.date.year() == today.year() && i.date.month() == today.month())
-        .map(|i| i.amount)
-        .sum();
+    let month_total = month_total(invoices, today);
     let unpaid: Vec<&Invoice> = invoices.iter().filter(|i| is_unpaid(i)).collect();
     let unpaid_total: Amount = unpaid.iter().map(|i| i.amount).sum();
 
@@ -208,4 +215,67 @@ fn small_button<'a>(c: &'static Colors, label: &'a str, message: Message) -> Ele
         .style(style::secondary_button(c))
         .on_press(message)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Patient;
+    use crate::model::invoice::{InvoiceKind, Issuer, PatientSnapshot, PaymentMethod, Snapshot};
+
+    fn invoice(id: i64, cents: i64, date: NaiveDate) -> Invoice {
+        Invoice {
+            id: Some(id),
+            practitioner_id: 1,
+            cabinet_id: None,
+            kind: InvoiceKind::Invoice,
+            year: date.year(),
+            sequence: id,
+            date: date.and_hms_opt(10, 0, 0).unwrap(),
+            patient_id: 1,
+            consultation_id: None,
+            amount: Amount(cents),
+            payment_method: PaymentMethod::Card,
+            paid_on: None,
+            cancels: None,
+            cancelled_by: None,
+            cancelled_by_kind: None,
+            snapshot: Snapshot {
+                issuer: Issuer::default(),
+                patient: PatientSnapshot::from(&Patient::new("Martin", "Léa", date)),
+                label: "Consultation".into(),
+                service_date: date,
+                rate: None,
+                original_number: None,
+                replaces: None,
+            },
+        }
+    }
+
+    #[test]
+    fn total_du_mois() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let annulee = Invoice {
+            cancelled_by: Some(2),
+            cancelled_by_kind: Some(InvoiceKind::CreditNote),
+            ..invoice(1, 6000, today)
+        };
+        let avoir = Invoice {
+            kind: InvoiceKind::CreditNote,
+            cancels: Some(1),
+            ..invoice(2, -6000, today)
+        };
+        let remplacee = Invoice {
+            cancelled_by: Some(4),
+            cancelled_by_kind: Some(InvoiceKind::Invoice),
+            ..invoice(3, 5000, today)
+        };
+        let remplacante = Invoice {
+            cancels: Some(3),
+            ..invoice(4, 5500, today)
+        };
+        let ancienne = invoice(5, 4000, NaiveDate::from_ymd_opt(2026, 10, 1).unwrap());
+        let total = month_total(&[annulee, avoir, remplacee, remplacante, ancienne], today);
+        assert_eq!(total, Amount(5500));
+    }
 }

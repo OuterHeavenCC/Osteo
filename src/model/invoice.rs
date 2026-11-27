@@ -135,6 +135,12 @@ pub struct Issuer {
     pub invoice_footer: String,
     pub stamp_image: Option<i64>,
     pub signature_image: Option<i64>,
+    /// En-tête du cabinet repris d'un autre logiciel ; vide : `office_name`.
+    pub header: String,
+    /// Libellé de l'identifiant du cabinet ; vide : « SIRET ».
+    pub siret_label: String,
+    /// Ville du « Fait à » ; vide : `address_city`.
+    pub location: String,
 }
 
 impl Issuer {
@@ -164,6 +170,9 @@ impl Issuer {
             invoice_footer: p.invoice_footer.clone(),
             stamp_image: p.stamp_image,
             signature_image: p.signature_image,
+            header: String::new(),
+            siret_label: String::new(),
+            location: String::new(),
         }
     }
 
@@ -215,6 +224,13 @@ pub struct Snapshot {
     /// Absent des factures émises avant l'arrivée des tarifs : `None`.
     #[serde(default)]
     pub rate: Option<String>,
+    /// Numéro d'une facture importée d'un autre logiciel (« F10234 »),
+    /// imprimé tel quel. `None` pour une facture émise par Osteo.
+    #[serde(default)]
+    pub original_number: Option<String>,
+    /// Mention « remplace la facture … » d'une facture importée.
+    #[serde(default)]
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,13 +255,27 @@ pub struct Invoice {
     pub cancels: Option<i64>,
     /// Pour une facture : l'avoir qui l'a annulée.
     pub cancelled_by: Option<i64>,
+    /// Le type de la pièce qui l'a annulée : un avoir, ou (factures importées
+    /// de l'ancien mode LibreOsteo) une facture de remplacement.
+    pub cancelled_by_kind: Option<InvoiceKind>,
     pub snapshot: Snapshot,
 }
 
 impl Invoice {
-    /// Le numéro affiché : « 2026-0012 ».
+    /// Le numéro affiché : « 2026-0012 », ou le numéro d'origine d'une
+    /// facture importée (« F10234 »).
     pub fn number(&self) -> String {
-        format_number(self.year, self.sequence)
+        match &self.snapshot.original_number {
+            Some(number) => number.clone(),
+            None => format_number(self.year, self.sequence),
+        }
+    }
+
+    /// Annulée par une facture de remplacement (et non par un avoir) : elle
+    /// ne compte plus dans le chiffre d'affaires, puisqu'aucun avoir ne la
+    /// compense.
+    pub fn is_replaced(&self) -> bool {
+        self.cancelled_by_kind == Some(InvoiceKind::Invoice)
     }
 
     pub fn patient_name(&self) -> String {

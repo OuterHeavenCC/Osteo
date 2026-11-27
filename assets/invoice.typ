@@ -31,7 +31,7 @@
     #if d.issuer.email != "" [#d.issuer.email \ ]
     #v(0.3em)
     #text(size: 9pt, fill: muted)[
-      #d.issuer.professional_id_label #d.issuer.professional_id · SIRET #d.issuer.siret
+      #d.issuer.professional_id_label #d.issuer.professional_id · #d.issuer.siret_label #d.issuer.siret
     ]
   ],
   align(right)[
@@ -54,6 +54,12 @@
 
 #if d.cancels != none [
   Le présent avoir annule la facture n° #d.cancels.
+  #v(0.4em)
+]
+
+// Facture importée d'un autre logiciel, qui en remplaçait une autre.
+#if d.replaces != none [
+  La présente facture remplace la facture n° #d.replaces.
   #v(0.4em)
 ]
 

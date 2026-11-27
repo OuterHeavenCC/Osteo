@@ -16,6 +16,10 @@ pub struct Settings {
     pub backup_keep: i64,
     /// Dernier praticien connecté, présélectionné à l'écran de connexion.
     pub last_practitioner: Option<i64>,
+    /// Date de l'import d'une base d'un autre logiciel : les séances
+    /// antérieures relèvent de l'ancien logiciel et ne sont pas signalées
+    /// « à facturer ».
+    pub imported_at: Option<chrono::NaiveDateTime>,
 }
 
 impl Default for Settings {
@@ -24,6 +28,7 @@ impl Default for Settings {
             backup_dir: String::new(),
             backup_keep: 30,
             last_practitioner: None,
+            imported_at: None,
         }
     }
 }

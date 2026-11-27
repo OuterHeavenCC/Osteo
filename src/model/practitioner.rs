@@ -59,6 +59,19 @@ pub struct Profile {
     pub theme: String,
     /// Cabinet ouvert par défaut à la connexion.
     pub default_cabinet: Option<i64>,
+
+    /// Reprise de la numérotation après un import (voir `InvoiceResume`).
+    pub invoice_resume: Option<InvoiceResume>,
+}
+
+/// Après l'import d'une base d'un autre logiciel : pendant l'année `year`,
+/// la prochaine facture ne peut pas porter un numéro inférieur à `next`
+/// (« 2026-10235 » pour une dernière facture LibreOsteo « F10234 »). Au
+/// 1er janvier suivant, la numérotation repart normalement à 0001.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvoiceResume {
+    pub year: i32,
+    pub next: i64,
 }
 
 impl Default for Profile {
@@ -76,6 +89,7 @@ impl Default for Profile {
             signature_image: None,
             theme: "clair".into(),
             default_cabinet: None,
+            invoice_resume: None,
         }
     }
 }
