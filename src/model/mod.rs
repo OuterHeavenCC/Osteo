@@ -3,6 +3,7 @@
 
 pub mod cabinet;
 pub mod consultation;
+pub mod document;
 pub mod image;
 pub mod invoice;
 pub mod money;

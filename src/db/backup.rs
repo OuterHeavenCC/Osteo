@@ -207,6 +207,34 @@ mod tests {
     }
 
     #[test]
+    fn les_documents_suivent_la_sauvegarde() {
+        use crate::model::document::{DocumentFields, DocumentFile, ImageFormat};
+        use crate::model::image::TINY_PNG;
+
+        let dir = tmp_dir("documents");
+        let file = dir.join("copie.osteo");
+        let mut db = db_with(&["Martin"]);
+        let patient = db.patients().unwrap()[0].id.unwrap();
+        let photo = DocumentFile {
+            format: ImageFormat::Png,
+            data: TINY_PNG.to_vec(),
+        };
+        let fields = DocumentFields {
+            name: "Photo".into(),
+            date: NaiveDate::from_ymd_opt(2026, 3, 12).unwrap(),
+            description: String::new(),
+        };
+        let id = db.insert_document(patient, &fields, &photo, None).unwrap();
+        db.backup_to(&file).unwrap();
+
+        // Supprimé par erreur… puis retrouvé grâce à la sauvegarde.
+        db.delete_document(id).unwrap();
+        db.restore_from(&file).unwrap();
+        assert_eq!(db.documents(patient).unwrap().len(), 1);
+        assert_eq!(db.document_data(id).unwrap(), photo, "contenu identique");
+    }
+
+    #[test]
     fn un_fichier_quelconque_est_refuse() {
         let dir = tmp_dir("faux");
         let file = dir.join("notes.osteo");

@@ -7,9 +7,11 @@ use iced::{Alignment, Color, Element, Font, Length};
 
 use super::billing::{self, Billing};
 use super::consultation_editor::{self, ConsultationEditor};
+use super::document_form::{self, DocumentForm};
 use super::history_form::{self, HistoryForm};
 use super::{avatar, hline, style};
 use crate::app::Message;
+use crate::model::document::{Document, human_size, kind_label};
 use crate::model::patient::HistoryField;
 use crate::model::{Consultation, Patient};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
@@ -24,6 +26,11 @@ pub struct Dossier<'a> {
     pub consultations: &'a [Consultation],
     pub editor: Option<&'a ConsultationEditor>,
     pub history_form: Option<&'a HistoryForm>,
+    /// Documents du patient, formulaire d'ajout ou de modification, et
+    /// document dont on demande confirmation de la suppression.
+    pub documents: &'a [Document],
+    pub document_form: Option<&'a DocumentForm>,
+    pub confirm_delete_document: Option<i64>,
     /// Le panneau de facturation de la consultation ouverte.
     pub billing: Option<Billing<'a>>,
     /// Noms courts des praticiens, et praticien connecté : pour indiquer
@@ -87,6 +94,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
             };
             consultations(c, d.consultations, d.editor, d.billing, author)
         }
+        Tab::Documents => documents(c, d.documents, d.document_form, d.confirm_delete_document),
         other => text(format!("L'onglet « {} » arrivera bientôt.", other.label()))
             .color(c.muted)
             .into(),
@@ -296,6 +304,104 @@ fn history<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> {
     .spacing(12)
     .max_width(1100)
     .into()
+}
+
+/// L'onglet « Documents » : le formulaire s'il est ouvert, sinon la liste.
+fn documents<'a>(
+    c: &'static Colors,
+    list: &'a [Document],
+    form: Option<&'a DocumentForm>,
+    confirm_delete: Option<i64>,
+) -> Element<'a, Message> {
+    if let Some(form) = form {
+        return document_form::view(c, form).map(Message::Document);
+    }
+
+    let header = row![
+        text("Documents").size(16).font(BOLD).color(c.text),
+        space::horizontal(),
+        button(text("Ajouter un document").font(SEMIBOLD))
+            .padding([8, 14])
+            .style(style::primary_button(c))
+            .on_press(Message::AddDocument),
+    ]
+    .align_y(Alignment::Center);
+
+    let body: Element<'a, Message> = if list.is_empty() {
+        text("Aucun document joint à ce dossier.")
+            .color(c.muted)
+            .into()
+    } else {
+        // Une ligne par document, séparées par un filet.
+        let mut rows = Column::new().spacing(10);
+        for (i, d) in list.iter().enumerate() {
+            if i > 0 {
+                rows = rows.push(hline(c));
+            }
+            rows = rows.push(document_row(c, d, confirm_delete == Some(d.id)));
+        }
+        rows.into()
+    };
+
+    container(column![header, body].spacing(16))
+        .padding([18, 22])
+        .width(Length::Fill)
+        .max_width(1100)
+        .style(style::card(c))
+        .into()
+}
+
+fn document_row<'a>(c: &'static Colors, d: &'a Document, confirming: bool) -> Element<'a, Message> {
+    let details = format!(
+        "{} · {} · {}",
+        d.date.format("%d/%m/%Y"),
+        kind_label(d.format),
+        human_size(d.size)
+    );
+    let mut info = column![
+        text(d.name.as_str()).font(SEMIBOLD).color(c.text),
+        text(details).size(13).color(c.muted),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+    // Seulement la première ligne de la description, pour garder la liste compacte.
+    if let Some(first) = d
+        .description
+        .lines()
+        .next()
+        .filter(|l| !l.trim().is_empty())
+    {
+        info = info.push(text(first).size(13).color(c.muted));
+    }
+
+    let actions = if confirming {
+        row![
+            text(format!("Supprimer définitivement « {} » ?", d.name))
+                .size(13)
+                .color(c.danger),
+            small_button(c, "Annuler", Message::AbortDeleteDocument),
+            small_button(c, "Supprimer", Message::ConfirmDeleteDocument(d.id)),
+        ]
+    } else {
+        row![
+            small_button(c, "Ouvrir", Message::OpenDocument(d.id)),
+            small_button(c, "Modifier", Message::EditDocument(d.id)),
+            small_button(c, "Supprimer", Message::AskDeleteDocument(d.id)),
+        ]
+    };
+
+    row![info, actions.spacing(8).align_y(Alignment::Center)]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn small_button<'a>(c: &'static Colors, label: &'a str, message: Message) -> Element<'a, Message> {
+    button(text(label).size(13))
+        .padding([5, 10])
+        .style(style::secondary_button(c))
+        .on_press(message)
+        .into()
 }
 
 /// Une carte « libellé : valeur », avec « — » pour les champs vides.

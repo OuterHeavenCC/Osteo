@@ -22,6 +22,7 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
 use crate::model::consultation::{Kind, Visit};
+use crate::model::document::{self, Document, DocumentFile};
 use crate::model::image::{ImageFormat, StoredImage};
 use crate::model::invoice::{Issuer, PatientSnapshot, Snapshot};
 use crate::model::practitioner::Profile;
@@ -34,6 +35,7 @@ use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
 use crate::ui::billing::{Billing, BillingMessage, InvoiceDraft};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::dashboard::{Dashboard, DashboardMessage};
+use crate::ui::document_form::{DocumentForm, DocumentMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
 use crate::ui::invoices_view::Filter;
 use crate::ui::patient_form::{FormMessage, PatientForm};
@@ -104,6 +106,17 @@ pub enum Message {
     Form(FormMessage),
     EditHistory,
     History(HistoryMessage),
+    // Onglet « Documents » du dossier patient.
+    AddDocument,
+    /// Fichier choisi dans le dialogue : son nom et son contenu.
+    DocumentPicked(Option<(String, Vec<u8>)>),
+    /// Messages internes au formulaire d'un document.
+    Document(DocumentMessage),
+    EditDocument(i64),
+    OpenDocument(i64),
+    AskDeleteDocument(i64),
+    AbortDeleteDocument,
+    ConfirmDeleteDocument(i64),
     NewConsultation,
     ConsultationSelected(i64),
     Editor(EditorMessage),
@@ -139,6 +152,9 @@ pub struct Dirs {
     pub invoices: PathBuf,
     /// Sauvegardes automatiques (si aucun dossier n'est choisi dans les paramètres).
     pub backups: PathBuf,
+    /// Copies des documents patients, écrites pour être ouvertes par les
+    /// applications du système (lecteur PDF, visionneuse d'images).
+    pub documents: PathBuf,
 }
 
 /// L'écran affiché.
@@ -190,6 +206,12 @@ pub struct Osteo {
     form: Option<PatientForm>,
     /// Antécédents en cours de modification.
     history_form: Option<HistoryForm>,
+    /// Documents du patient ouvert (sans leur contenu), du plus récent au plus ancien.
+    documents: Vec<Document>,
+    /// Document en cours d'ajout ou de modification.
+    document_form: Option<DocumentForm>,
+    /// Document dont on demande confirmation de la suppression.
+    confirm_delete_document: Option<i64>,
     profile_form: Option<ProfileForm>,
     settings_form: Option<SettingsForm>,
     /// Factures et avoirs **du praticien connecté**, du plus récent au plus ancien.
@@ -227,6 +249,7 @@ impl Osteo {
             Dirs {
                 invoices: pdf::default_dir(),
                 backups: backup::default_dir(),
+                documents: std::env::temp_dir().join("osteo-documents"),
             },
         )
     }
@@ -258,6 +281,9 @@ impl Osteo {
             editor: None,
             form: None,
             history_form: None,
+            documents: Vec::new(),
+            document_form: None,
+            confirm_delete_document: None,
             profile_form: None,
             settings_form: None,
             invoices: Vec::new(),
@@ -348,6 +374,9 @@ impl Osteo {
             }
             Message::TabSelected(tab) => {
                 self.save_editor();
+                // Un ajout de document en cours est abandonné.
+                self.document_form = None;
+                self.confirm_delete_document = None;
                 self.tab = tab;
             }
 
@@ -376,6 +405,66 @@ impl Osteo {
                 if let Some(form) = &mut self.history_form {
                     form.update(other);
                 }
+            }
+
+            Message::AddDocument => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Ajouter un document (PDF, JPEG ou PNG)")
+                    .add_filter("PDF ou image", &["pdf", "jpg", "jpeg", "png"]);
+                // Le dialogue et la lecture du fichier se font en tâche de
+                // fond : l'interface ne se fige pas, même pour 20 Mo.
+                return Task::perform(
+                    async move {
+                        let file = dialog.pick_file().await?;
+                        Some((
+                            file.file_name(),
+                            read_at_most(file.path(), document::MAX_SIZE + 1),
+                        ))
+                    },
+                    Message::DocumentPicked,
+                );
+            }
+            Message::DocumentPicked(None) => {}
+            Message::DocumentPicked(Some((name, data))) => {
+                if self.selected.is_some() {
+                    match DocumentFile::from_file_bytes(data) {
+                        Ok(file) => {
+                            self.confirm_delete_document = None;
+                            self.document_form = Some(DocumentForm::new(
+                                document::default_name(&name),
+                                file,
+                                Local::now().date_naive(),
+                            ));
+                        }
+                        Err(e) => self.error = Some(format!("« {name} » refusé : {e}.")),
+                    }
+                }
+            }
+            Message::Document(DocumentMessage::Cancel) => self.document_form = None,
+            Message::Document(DocumentMessage::Save) => self.save_document(),
+            Message::Document(other) => {
+                if let Some(form) = &mut self.document_form {
+                    form.update(other);
+                }
+            }
+            Message::EditDocument(id) => {
+                if let Some(doc) = self.documents.iter().find(|d| d.id == id) {
+                    self.confirm_delete_document = None;
+                    self.document_form = Some(DocumentForm::edit(doc));
+                }
+            }
+            Message::OpenDocument(id) => self.open_document(id),
+            Message::AskDeleteDocument(id) => self.confirm_delete_document = Some(id),
+            Message::AbortDeleteDocument => self.confirm_delete_document = None,
+            Message::ConfirmDeleteDocument(id) => {
+                self.confirm_delete_document = None;
+                if self.document_form.as_ref().and_then(|f| f.document_id()) == Some(id) {
+                    self.document_form = None;
+                }
+                if let Err(e) = self.db.delete_document(id) {
+                    self.error = Some(format!("Suppression impossible : {e}"));
+                }
+                self.reload_documents();
             }
 
             Message::NewConsultation => self.new_consultation(),
@@ -718,6 +807,8 @@ impl Osteo {
         self.close_editor();
         self.form = None;
         self.history_form = None;
+        self.document_form = None;
+        self.confirm_delete_document = None;
         self.profile_form = None;
         self.settings_form = None;
         self.invoice_draft = None;
@@ -785,7 +876,10 @@ impl Osteo {
     fn open_patient(&mut self, id: i64) {
         self.close_editor();
         self.history_form = None;
+        self.document_form = None;
+        self.confirm_delete_document = None;
         self.selected = Some(id);
+        self.reload_documents();
         self.consultations = self.db.consultations_of(id).unwrap_or_else(|e| {
             self.error = Some(format!("Lecture des consultations impossible : {e}"));
             Vec::new()
@@ -839,6 +933,82 @@ impl Osteo {
             }
             Err(e) => self.error = Some(format!("Enregistrement des antécédents impossible : {e}")),
         }
+    }
+
+    // ───────────────────────── Documents ─────────────────────────
+
+    fn reload_documents(&mut self) {
+        let Some(patient_id) = self.selected else {
+            self.documents.clear();
+            return;
+        };
+        self.documents = self.db.documents(patient_id).unwrap_or_else(|e| {
+            self.error = Some(format!("Lecture des documents impossible : {e}"));
+            Vec::new()
+        });
+    }
+
+    /// Valide le formulaire, puis ajoute ou modifie le document.
+    fn save_document(&mut self) {
+        let Some(patient_id) = self.selected else {
+            return;
+        };
+        let added_by = self.practitioner_id();
+        let Some(form) = &mut self.document_form else {
+            return;
+        };
+        let fields = match form.validate() {
+            Ok(fields) => fields,
+            Err(message) => {
+                form.error = Some(message);
+                return;
+            }
+        };
+        // `self.db` et `self.document_form` sont deux champs distincts :
+        // Rust accepte qu'on emprunte l'un pendant qu'on modifie l'autre.
+        let result = match (form.document_id(), form.file()) {
+            (Some(id), _) => self.db.update_document(id, &fields),
+            (None, Some(file)) => self
+                .db
+                .insert_document(patient_id, &fields, file, added_by)
+                .map(|_| ()),
+            (None, None) => return,
+        };
+        match result {
+            Ok(()) => {
+                self.document_form = None;
+                self.reload_documents();
+            }
+            Err(e) => form.error = Some(format!("Enregistrement impossible : {e}")),
+        }
+    }
+
+    /// Écrit une copie du document sur le disque et l'ouvre avec
+    /// l'application habituelle du système.
+    fn open_document(&mut self, id: i64) {
+        match self.write_document_copy(id) {
+            Ok(path) => {
+                if let Err(e) = open::that_detached(&path) {
+                    self.error = Some(format!("Impossible d'ouvrir {} : {e}", path.display()));
+                }
+            }
+            Err(e) => self.error = Some(format!("Impossible d'ouvrir le document : {e}")),
+        }
+    }
+
+    /// La copie à ouvrir, dans `Dirs::documents` (séparée de l'ouverture
+    /// pour que les tests ne lancent aucune application).
+    fn write_document_copy(&self, id: i64) -> Result<PathBuf, String> {
+        let doc = self
+            .documents
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or("document introuvable")?;
+        let file = self.db.document_data(id).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&self.dirs.documents).map_err(|e| e.to_string())?;
+        let path = self.dirs.documents.join(document::file_name(doc));
+        std::fs::write(&path, &file.data).map_err(|e| e.to_string())?;
+        Ok(path)
     }
 
     fn reload_patients(&mut self) {
@@ -1750,6 +1920,9 @@ impl Osteo {
                     consultations: &self.consultations,
                     editor: self.editor.as_ref(),
                     history_form: self.history_form.as_ref(),
+                    documents: &self.documents,
+                    document_form: self.document_form.as_ref(),
+                    confirm_delete_document: self.confirm_delete_document,
                     billing: self.billing(),
                     practitioner_names: &self.practitioner_names,
                     current_practitioner: self.practitioner_id(),
@@ -1801,6 +1974,19 @@ impl Osteo {
     }
 }
 
+/// Lit au plus `limit` octets d'un fichier : inutile de charger en mémoire un
+/// fichier énorme qui sera de toute façon refusé. Un fichier illisible donne
+/// un contenu vide, refusé lui aussi.
+fn read_at_most(path: &std::path::Path, limit: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    // `take` limite la lecture ; `as u64` : `take` compte en octets sur 64 bits.
+    match std::fs::File::open(path).and_then(|f| f.take(limit as u64).read_to_end(&mut data)) {
+        Ok(_) => data,
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Tests de comportement : on pilote l'application en lui envoyant des
 /// messages, exactement comme le ferait l'interface, puis on vérifie la base.
 #[cfg(test)]
@@ -1827,6 +2013,7 @@ mod tests {
         Dirs {
             invoices: base.join("factures"),
             backups: base.join("sauvegardes"),
+            documents: base.join("documents"),
         }
     }
 
@@ -2520,5 +2707,227 @@ mod tests {
                 .unwrap_or("")
                 .contains("pas une sauvegarde")
         );
+    }
+
+    // ─────────────────────── Documents du patient ───────────────────────
+
+    const PDF: &[u8] = b"%PDF-1.7 compte rendu";
+
+    /// Un patient ouvert sur l'onglet « Documents ».
+    fn documents_tab() -> Osteo {
+        let mut app = app();
+        let _ = app.update(Message::TabSelected(Tab::Documents));
+        app
+    }
+
+    /// Choisit un fichier (comme le dialogue) puis enregistre le formulaire.
+    fn add_document(app: &mut Osteo, file_name: &str, data: &[u8]) {
+        let _ = app.update(Message::DocumentPicked(Some((
+            file_name.into(),
+            data.to_vec(),
+        ))));
+        let _ = app.update(Message::Document(DocumentMessage::Save));
+    }
+
+    #[test]
+    fn ajouter_un_document() {
+        let mut app = documents_tab();
+        assert!(app.documents.is_empty());
+
+        let _ = app.update(Message::DocumentPicked(Some((
+            "radio lombaire.pdf".into(),
+            PDF.to_vec(),
+        ))));
+        assert!(app.document_form.is_some(), "le formulaire s'ouvre");
+        let _ = app.update(Message::Document(DocumentMessage::Date(
+            "12/03/2026".into(),
+        )));
+        let _ = app.update(Message::Document(DocumentMessage::Save));
+        assert!(app.document_form.is_none(), "fermé après l'enregistrement");
+
+        let d = &app.documents[0];
+        assert_eq!(d.name, "radio lombaire", "nom proposé : celui du fichier");
+        assert_eq!(d.date, NaiveDate::from_ymd_opt(2026, 3, 12).unwrap());
+        assert_eq!(d.added_by, app.practitioner_id());
+        assert_eq!(app.db.documents(app.selected.unwrap()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn date_du_jour_par_defaut() {
+        let mut app = documents_tab();
+        add_document(&mut app, "scan.png", TINY_PNG);
+        assert_eq!(app.documents[0].date, Local::now().date_naive());
+    }
+
+    #[test]
+    fn fichiers_refuses_sans_formulaire() {
+        let mut app = documents_tab();
+        let _ = app.update(Message::DocumentPicked(Some((
+            "lettre.docx".into(),
+            b"PK\x03\x04".to_vec(),
+        ))));
+        assert!(app.document_form.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("format non reconnu"))
+        );
+
+        let mut huge = PDF.to_vec();
+        huge.resize(document::MAX_SIZE + 1, 0);
+        let _ = app.update(Message::DocumentPicked(Some(("gros.pdf".into(), huge))));
+        assert!(app.document_form.is_none());
+        assert!(app.error.as_deref().is_some_and(|e| e.contains("20 Mo")));
+
+        // Dialogue fermé sans choisir : rien ne se passe.
+        app.error = None;
+        let _ = app.update(Message::DocumentPicked(None));
+        assert!(app.document_form.is_none() && app.error.is_none());
+        assert!(app.documents.is_empty());
+    }
+
+    #[test]
+    fn nom_vide_refuse() {
+        let mut app = documents_tab();
+        let _ = app.update(Message::DocumentPicked(Some((
+            "radio.pdf".into(),
+            PDF.to_vec(),
+        ))));
+        let _ = app.update(Message::Document(DocumentMessage::Name(" ".into())));
+        let _ = app.update(Message::Document(DocumentMessage::Save));
+        let form = app
+            .document_form
+            .as_ref()
+            .expect("le formulaire reste ouvert");
+        assert_eq!(form.error.as_deref(), Some("Le nom est obligatoire."));
+        assert!(app.documents.is_empty());
+    }
+
+    #[test]
+    fn ajout_abandonne() {
+        let mut app = documents_tab();
+        let _ = app.update(Message::DocumentPicked(Some((
+            "radio.pdf".into(),
+            PDF.to_vec(),
+        ))));
+        let _ = app.update(Message::Document(DocumentMessage::Cancel));
+        assert!(app.document_form.is_none());
+        assert!(app.documents.is_empty());
+
+        // Changer de patient pendant un ajout n'enregistre rien.
+        let first = app.selected.unwrap();
+        let _ = app.update(Message::DocumentPicked(Some((
+            "radio.pdf".into(),
+            PDF.to_vec(),
+        ))));
+        let other = app
+            .patients
+            .iter()
+            .filter_map(|p| p.id)
+            .find(|&id| id != first)
+            .unwrap();
+        let _ = app.update(Message::PatientSelected(other));
+        assert!(app.document_form.is_none());
+        assert!(app.db.documents(first).unwrap().is_empty());
+
+        // Changer d'onglet non plus.
+        let _ = app.update(Message::DocumentPicked(Some((
+            "radio.pdf".into(),
+            PDF.to_vec(),
+        ))));
+        let _ = app.update(Message::TabSelected(Tab::Informations));
+        assert!(app.document_form.is_none());
+        assert!(app.db.documents(other).unwrap().is_empty());
+    }
+
+    #[test]
+    fn liste_du_patient_ouvert() {
+        let mut app = documents_tab();
+        add_document(&mut app, "ancien.pdf", PDF);
+        let _ = app.update(Message::EditDocument(app.documents[0].id));
+        let _ = app.update(Message::Document(DocumentMessage::Date(
+            "01/02/2026".into(),
+        )));
+        let _ = app.update(Message::Document(DocumentMessage::Save));
+        add_document(&mut app, "recent.pdf", PDF);
+        let names: Vec<&str> = app.documents.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["recent", "ancien"], "le plus récent en tête");
+
+        // Un autre patient a sa propre liste, vide.
+        let first = app.selected.unwrap();
+        let other = app
+            .patients
+            .iter()
+            .filter_map(|p| p.id)
+            .find(|&id| id != first)
+            .unwrap();
+        let _ = app.update(Message::PatientSelected(other));
+        assert!(app.documents.is_empty());
+        let _ = app.update(Message::PatientSelected(first));
+        assert_eq!(app.documents.len(), 2);
+    }
+
+    #[test]
+    fn copie_ouverte_identique() {
+        let mut app = documents_tab();
+        add_document(&mut app, "photo.png", TINY_PNG);
+        let id = app.documents[0].id;
+        let path = app.write_document_copy(id).unwrap();
+        assert!(
+            path.starts_with(&app.dirs.documents),
+            "jamais dans les dossiers de l'utilisateur"
+        );
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&path).unwrap(), TINY_PNG);
+        // Une seconde ouverture écrase la copie sans erreur.
+        assert_eq!(app.write_document_copy(id).unwrap(), path);
+    }
+
+    #[test]
+    fn modifier_un_document() {
+        let mut app = documents_tab();
+        add_document(&mut app, "radio.pdf", PDF);
+        let id = app.documents[0].id;
+        let _ = app.update(Message::EditDocument(id));
+        let _ = app.update(Message::Document(DocumentMessage::Name(
+            "Radio lombaire".into(),
+        )));
+        let _ = app.update(Message::Document(DocumentMessage::Date(
+            "05/01/2026".into(),
+        )));
+        let _ = app.update(Message::Document(DocumentMessage::Save));
+
+        let d = &app.documents[0];
+        assert_eq!((d.id, d.name.as_str()), (id, "Radio lombaire"));
+        assert_eq!(d.date, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        assert_eq!(
+            app.db.document_data(id).unwrap().data,
+            PDF,
+            "le fichier n'a pas changé"
+        );
+    }
+
+    #[test]
+    fn supprimer_apres_confirmation() {
+        let mut app = documents_tab();
+        add_document(&mut app, "a.pdf", PDF);
+        add_document(&mut app, "b.pdf", PDF);
+        let id = app.documents[0].id;
+
+        let _ = app.update(Message::AskDeleteDocument(id));
+        let _ = app.update(Message::AbortDeleteDocument);
+        assert_eq!(app.documents.len(), 2, "« Annuler » garde le document");
+
+        // Changer d'onglet efface la demande de confirmation.
+        let _ = app.update(Message::AskDeleteDocument(id));
+        let _ = app.update(Message::TabSelected(Tab::Informations));
+        assert_eq!(app.confirm_delete_document, None);
+
+        let _ = app.update(Message::TabSelected(Tab::Documents));
+        let _ = app.update(Message::AskDeleteDocument(id));
+        let _ = app.update(Message::ConfirmDeleteDocument(id));
+        assert_eq!(app.confirm_delete_document, None);
+        assert_eq!(app.documents.len(), 1);
+        assert!(app.documents.iter().all(|d| d.id != id));
     }
 }

@@ -167,6 +167,24 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     "),
     // 5 — Plusieurs praticiens et plusieurs cabinets.
     Code(multi_practitioners),
+    // 6 — Documents du dossier patient (comptes rendus, ordonnances…).
+    // Contrairement aux images du tampon, un document peut être renommé ou
+    // supprimé : aucune facture n'y fait référence.
+    Sql("
+    CREATE TABLE documents (
+        id            INTEGER PRIMARY KEY,
+        patient_id    INTEGER NOT NULL REFERENCES patients(id),
+        name          TEXT NOT NULL CHECK (trim(name) <> ''),
+        document_date TEXT NOT NULL,             -- AAAA-MM-JJ
+        description   TEXT NOT NULL DEFAULT '',
+        format        TEXT NOT NULL CHECK (format IN ('pdf', 'jpg', 'png')),
+        data          BLOB NOT NULL CHECK (length(data) > 0),
+        added_by      INTEGER REFERENCES practitioners(id),
+        added_at      TEXT NOT NULL
+    );
+
+    CREATE INDEX documents_by_patient ON documents (patient_id, document_date);
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -603,5 +621,34 @@ mod tests {
             insert(1).is_err(),
             "mais pas deux fois le même numéro pour un praticien"
         );
+    }
+
+    #[test]
+    fn documents_apres_la_version_5() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_until(&mut conn, 5).unwrap();
+        conn.execute(
+            "INSERT INTO patients (id, family_name, birth_date, created_at) VALUES (1, 'P', '2000-01-01', '')",
+            [],
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+
+        // Un document valide, puis trois que les contraintes refusent.
+        let insert = |name: &str, format: &str, data: &[u8]| {
+            conn.execute(
+                "INSERT INTO documents (patient_id, name, document_date, format, data, added_at)
+                 VALUES (1, ?1, '2026-03-12', ?2, ?3, '')",
+                rusqlite::params![name, format, data],
+            )
+        };
+        assert!(insert("Radio", "pdf", b"%PDF").is_ok());
+        assert!(insert("   ", "pdf", b"%PDF").is_err(), "nom vide");
+        assert!(insert("Radio", "gif", b"GIF89a").is_err(), "format inconnu");
+        assert!(insert("Radio", "pdf", b"").is_err(), "fichier vide");
     }
 }

@@ -11,6 +11,7 @@
 mod backup;
 mod cabinets;
 mod consultations;
+mod documents;
 mod images;
 mod invoices;
 mod migrations;
