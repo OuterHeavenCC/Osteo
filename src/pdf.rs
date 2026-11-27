@@ -11,10 +11,10 @@ use serde::Serialize;
 use typst::foundations::{Bytes, Dict, IntoValue};
 use typst_as_lib::TypstEngine;
 
+use crate::model::Invoice;
 use crate::model::image::StoredImage;
 use crate::model::invoice::{InvoiceKind, Issuer, PatientSnapshot, PaymentMethod, Snapshot};
 use crate::model::practitioner::Rate;
-use crate::model::Invoice;
 
 static TEMPLATE: &str = include_str!("../assets/invoice.typ");
 static FONTS: [&[u8]; 3] = [
@@ -72,11 +72,15 @@ struct PatientDoc {
 
 /// Les lignes d'adresse non vides : rue, complément, « CP Ville ».
 fn address_lines(street: &str, complement: &str, zipcode: &str, city: &str) -> Vec<String> {
-    [street.to_string(), complement.to_string(), format!("{zipcode} {city}")]
-        .into_iter()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect()
+    [
+        street.to_string(),
+        complement.to_string(),
+        format!("{zipcode} {city}"),
+    ]
+    .into_iter()
+    .map(|line| line.trim().to_string())
+    .filter(|line| !line.is_empty())
+    .collect()
 }
 
 impl From<&Issuer> for IssuerDoc {
@@ -85,7 +89,12 @@ impl From<&Issuer> for IssuerDoc {
             name: s.practitioner_name(),
             title: s.practitioner_title.clone(),
             office_name: s.office_name.clone(),
-            address_lines: address_lines(&s.address_street, &s.address_complement, &s.address_zipcode, &s.address_city),
+            address_lines: address_lines(
+                &s.address_street,
+                &s.address_complement,
+                &s.address_zipcode,
+                &s.address_city,
+            ),
             city: s.address_city.clone(),
             phone: s.phone.clone(),
             email: s.email.clone(),
@@ -104,7 +113,12 @@ impl From<&PatientSnapshot> for PatientDoc {
         }
         Self {
             name,
-            address_lines: address_lines(&p.address_street, &p.address_complement, &p.address_zipcode, &p.address_city),
+            address_lines: address_lines(
+                &p.address_street,
+                &p.address_complement,
+                &p.address_zipcode,
+                &p.address_city,
+            ),
         }
     }
 }
@@ -118,7 +132,10 @@ fn document(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> In
             invoice.payment_method.label().to_lowercase(),
             date.format("%d/%m/%Y")
         ),
-        (_, None) => format!("À régler ({}).", invoice.payment_method.label().to_lowercase()),
+        (_, None) => format!(
+            "À régler ({}).",
+            invoice.payment_method.label().to_lowercase()
+        ),
     };
     InvoiceDoc {
         title: match invoice.kind {
@@ -144,8 +161,13 @@ fn document(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> In
 ///
 /// `cancels` : pour un avoir, le numéro de la facture qu'il annule.
 /// `visuals` : tampon et signature **de la facture** (ceux de sa copie figée).
-pub fn render(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> Result<Vec<u8>, String> {
-    let json = serde_json::to_string(&document(invoice, cancels, visuals)).map_err(|e| e.to_string())?;
+pub fn render(
+    invoice: &Invoice,
+    cancels: Option<String>,
+    visuals: &Visuals,
+) -> Result<Vec<u8>, String> {
+    let json =
+        serde_json::to_string(&document(invoice, cancels, visuals)).map_err(|e| e.to_string())?;
     let mut inputs = Dict::new();
     inputs.insert("data".into(), json.into_value());
     // Les images passent en octets bruts, à côté du JSON.
@@ -153,14 +175,20 @@ pub fn render(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> 
         inputs.insert("stamp".into(), Bytes::new(stamp.data.clone()).into_value());
     }
     if let Some(signature) = &visuals.signature {
-        inputs.insert("signature".into(), Bytes::new(signature.data.clone()).into_value());
+        inputs.insert(
+            "signature".into(),
+            Bytes::new(signature.data.clone()).into_value(),
+        );
     }
     compile(TEMPLATE, inputs)
 }
 
 /// Compile un modèle Typst et l'exporte en PDF.
 fn compile(template: &str, inputs: Dict) -> Result<Vec<u8>, String> {
-    let engine = TypstEngine::builder().main_file(template).fonts(FONTS).build();
+    let engine = TypstEngine::builder()
+        .main_file(template)
+        .fonts(FONTS)
+        .build();
     let doc = engine
         .compile_with_input(inputs)
         .output
@@ -174,9 +202,12 @@ pub fn check_image(image: &StoredImage) -> Result<(), String> {
     let mut inputs = Dict::new();
     inputs.insert("img".into(), Bytes::new(image.data.clone()).into_value());
     inputs.insert("format".into(), image.format.code().into_value());
-    compile("#image(sys.inputs.img, format: sys.inputs.format, width: 3cm)", inputs)
-        .map(|_| ())
-        .map_err(|_| "le fichier ne peut pas être lu comme image (abîmé ou protégé ?)".to_string())
+    compile(
+        "#image(sys.inputs.img, format: sys.inputs.format, width: 3cm)",
+        inputs,
+    )
+    .map(|_| ())
+    .map_err(|_| "le fichier ne peut pas être lu comme image (abîmé ou protégé ?)".to_string())
 }
 
 /// Une facture d'exemple avec l'émetteur et le tarif donnés, pour l'aperçu.
@@ -225,7 +256,6 @@ pub fn preview(issuer: &Issuer, rate: &Rate, visuals: &Visuals) -> Result<PathBu
     Ok(path)
 }
 
-
 /// Dossier où sont rangées les factures : ~/Documents/Osteo/Factures.
 pub fn default_dir() -> PathBuf {
     dirs::document_dir()
@@ -246,8 +276,16 @@ pub fn export(
     let dir = base.join(invoice.year.to_string());
     std::fs::create_dir_all(&dir).map_err(|e| format!("création du dossier {dir:?} : {e}"))?;
 
-    let prefix = if invoice.is_credit_note() { "Avoir" } else { "Facture" };
-    let file_name = sanitize(&format!("{prefix} {} {}.pdf", invoice.number(), invoice.patient_name()));
+    let prefix = if invoice.is_credit_note() {
+        "Avoir"
+    } else {
+        "Facture"
+    };
+    let file_name = sanitize(&format!(
+        "{prefix} {} {}.pdf",
+        invoice.number(),
+        invoice.patient_name()
+    ));
     let path = dir.join(file_name);
     std::fs::write(&path, bytes).map_err(|e| format!("écriture de {path:?} : {e}"))?;
     Ok(path)
@@ -256,7 +294,13 @@ pub fn export(
 /// Retire les caractères interdits dans un nom de fichier.
 fn sanitize(name: &str) -> String {
     name.chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -285,7 +329,10 @@ mod tests {
     }
 
     fn png() -> StoredImage {
-        StoredImage { format: ImageFormat::Png, data: TINY_PNG.to_vec() }
+        StoredImage {
+            format: ImageFormat::Png,
+            data: TINY_PNG.to_vec(),
+        }
     }
 
     #[test]
@@ -299,7 +346,11 @@ mod tests {
         let mut avoir = sample_invoice();
         avoir.kind = InvoiceKind::CreditNote;
         avoir.amount = Amount(-6000);
-        assert!(render(&avoir, Some("2026-0041".into()), &Visuals::default()).unwrap().starts_with(b"%PDF"));
+        assert!(
+            render(&avoir, Some("2026-0041".into()), &Visuals::default())
+                .unwrap()
+                .starts_with(b"%PDF")
+        );
     }
 
     /// Écrit une facture d'exemple pour vérifier la mise en page après une
@@ -313,7 +364,10 @@ mod tests {
             let path = std::env::var(var).ok()?;
             Some(StoredImage::from_file_bytes(std::fs::read(path).unwrap()).unwrap())
         };
-        let visuals = Visuals { stamp: load("OSTEO_STAMP"), signature: load("OSTEO_SIGNATURE") };
+        let visuals = Visuals {
+            stamp: load("OSTEO_STAMP"),
+            signature: load("OSTEO_SIGNATURE"),
+        };
         let path = std::env::var("OSTEO_PDF").unwrap_or_else(|_| "facture-exemple.pdf".into());
         std::fs::write(&path, render(&sample_invoice(), None, &visuals).unwrap()).unwrap();
         println!("Aperçu écrit dans {path}");
@@ -321,10 +375,20 @@ mod tests {
 
     #[test]
     fn tampon_et_signature_png() {
-        let visuals = Visuals { stamp: Some(png()), signature: Some(png()) };
-        assert!(render(&sample_invoice(), None, &visuals).unwrap().starts_with(b"%PDF"));
+        let visuals = Visuals {
+            stamp: Some(png()),
+            signature: Some(png()),
+        };
+        assert!(
+            render(&sample_invoice(), None, &visuals)
+                .unwrap()
+                .starts_with(b"%PDF")
+        );
         // Un seul des deux suffit aussi.
-        let only_stamp = Visuals { stamp: Some(png()), signature: None };
+        let only_stamp = Visuals {
+            stamp: Some(png()),
+            signature: None,
+        };
         assert!(render(&sample_invoice(), None, &only_stamp).is_ok());
     }
 
@@ -332,9 +396,15 @@ mod tests {
     fn tampon_au_format_pdf() {
         // Un vrai PDF (une facture, justement) utilisé comme image de tampon.
         let pdf = render(&sample_invoice(), None, &Visuals::default()).unwrap();
-        let stamp = StoredImage { format: ImageFormat::Pdf, data: pdf };
+        let stamp = StoredImage {
+            format: ImageFormat::Pdf,
+            data: pdf,
+        };
         check_image(&stamp).unwrap();
-        let visuals = Visuals { stamp: Some(stamp), signature: None };
+        let visuals = Visuals {
+            stamp: Some(stamp),
+            signature: None,
+        };
         assert!(render(&sample_invoice(), None, &visuals).is_ok());
     }
 
@@ -343,12 +413,21 @@ mod tests {
         // Bonne signature PNG, mais contenu illisible.
         let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
         data.extend_from_slice(b"pas vraiment une image");
-        assert!(check_image(&StoredImage { format: ImageFormat::Png, data }).is_err());
+        assert!(
+            check_image(&StoredImage {
+                format: ImageFormat::Png,
+                data
+            })
+            .is_err()
+        );
         assert!(check_image(&png()).is_ok());
     }
 
     #[test]
     fn nom_de_fichier_sans_caracteres_interdits() {
-        assert_eq!(sanitize("Facture 2026/0001 A:B.pdf"), "Facture 2026_0001 A_B.pdf");
+        assert_eq!(
+            sanitize("Facture 2026/0001 A:B.pdf"),
+            "Facture 2026_0001 A_B.pdf"
+        );
     }
 }

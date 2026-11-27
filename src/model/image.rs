@@ -89,7 +89,10 @@ mod tests {
     #[test]
     fn detection_du_format() {
         assert_eq!(ImageFormat::detect(TINY_PNG), Some(ImageFormat::Png));
-        assert_eq!(ImageFormat::detect(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(ImageFormat::Jpg));
+        assert_eq!(
+            ImageFormat::detect(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(ImageFormat::Jpg)
+        );
         assert_eq!(ImageFormat::detect(b"%PDF-1.7\n"), Some(ImageFormat::Pdf));
         assert_eq!(ImageFormat::detect(b"GIF89a"), None);
     }
@@ -99,6 +102,10 @@ mod tests {
         assert!(StoredImage::from_file_bytes(b"bonjour".to_vec()).is_err());
         let mut huge = TINY_PNG.to_vec();
         huge.resize(MAX_SIZE + 1, 0);
-        assert!(StoredImage::from_file_bytes(huge).unwrap_err().contains("trop lourd"));
+        assert!(
+            StoredImage::from_file_bytes(huge)
+                .unwrap_err()
+                .contains("trop lourd")
+        );
     }
 }

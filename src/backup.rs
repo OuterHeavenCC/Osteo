@@ -45,13 +45,17 @@ pub fn export_file_name(now: NaiveDateTime) -> String {
 /// Les sauvegardes automatiques d'un dossier, de la plus récente à la plus
 /// ancienne. La date est lue dans le nom du fichier.
 pub fn list_auto(dir: &Path) -> Vec<(PathBuf, NaiveDateTime)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut backups: Vec<(PathBuf, NaiveDateTime)> = entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_str()?;
-            let stamp = name.strip_prefix(AUTO_PREFIX)?.strip_suffix(&format!(".{EXTENSION}"))?;
+            let stamp = name
+                .strip_prefix(AUTO_PREFIX)?
+                .strip_suffix(&format!(".{EXTENSION}"))?;
             let date = NaiveDateTime::parse_from_str(stamp, STAMP).ok()?;
             Some((path, date))
         })
@@ -85,7 +89,10 @@ mod tests {
     use chrono::NaiveDate;
 
     fn at(day: u32, hour: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, 0, 0).unwrap()
+        NaiveDate::from_ymd_opt(2026, 11, day)
+            .unwrap()
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
     }
 
     #[test]

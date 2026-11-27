@@ -41,15 +41,15 @@ pub fn view<'a>(
     let list: Element<'a, Message> = if database_empty {
         empty_database(c)
     } else if patients.is_empty() {
-        container(text("Aucun patient ne correspond.").color(c.muted)).padding([8, 8]).into()
+        container(text("Aucun patient ne correspond.").color(c.muted))
+            .padding([8, 8])
+            .into()
     } else {
-        Column::with_children(
-            patients.iter().map(|p| {
-                // `and_then` : seulement si le patient a un id ET une visite.
-                let last_visit = p.id.and_then(|id| last_visits.get(&id).copied());
-                item(c, p, last_visit, selected == p.id, editing)
-            }),
-        )
+        Column::with_children(patients.iter().map(|p| {
+            // `and_then` : seulement si le patient a un id ET une visite.
+            let last_visit = p.id.and_then(|id| last_visits.get(&id).copied());
+            item(c, p, last_visit, selected == p.id, editing)
+        }))
         .spacing(2)
         .into()
     };

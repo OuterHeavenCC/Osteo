@@ -286,16 +286,26 @@ impl LegacySettings {
             self.rates.clone()
         };
         let non_empty = |value: &str, default: String| {
-            if value.trim().is_empty() { default } else { value.to_string() }
+            if value.trim().is_empty() {
+                default
+            } else {
+                value.to_string()
+            }
         };
         Profile {
             title: non_empty(&self.practitioner_title, defaults.title),
-            professional_id_label: non_empty(&self.professional_id_label, defaults.professional_id_label),
+            professional_id_label: non_empty(
+                &self.professional_id_label,
+                defaults.professional_id_label,
+            ),
             professional_id: self.professional_id.clone(),
             email: self.email.clone(),
             rates,
             default_rate: self.default_rate,
-            invoice_footer: self.invoice_footer.clone().unwrap_or(defaults.invoice_footer),
+            invoice_footer: self
+                .invoice_footer
+                .clone()
+                .unwrap_or(defaults.invoice_footer),
             invoice_start_number: self.invoice_start_number.unwrap_or(1),
             stamp_image: self.stamp_image,
             signature_image: self.signature_image,
@@ -334,7 +344,8 @@ fn multi_practitioners(conn: &Connection) -> Result<()> {
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok())
         .unwrap_or_default();
-    let has_invoices: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM invoices)", [], |r| r.get(0))?;
+    let has_invoices: bool =
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM invoices)", [], |r| r.get(0))?;
 
     let mut practitioner_id = None;
     let mut cabinet_id = None;
@@ -421,7 +432,12 @@ pub(super) fn run_until(conn: &mut Connection, target: usize) -> Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
     // `skip(current)` saute les migrations déjà appliquées.
-    for (index, migration) in MIGRATIONS.iter().enumerate().take(target).skip(current as usize) {
+    for (index, migration) in MIGRATIONS
+        .iter()
+        .enumerate()
+        .take(target)
+        .skip(current as usize)
+    {
         // Une transaction par migration : soit tout passe, soit rien.
         let tx = conn.transaction()?;
         match migration {
@@ -486,12 +502,17 @@ mod tests {
 
         // Le praticien repris, sans mot de passe, avec son profil.
         let (pid, family, hash, profile): (i64, String, Option<String>, String) = conn
-            .query_row("SELECT id, family_name, password_hash, profile FROM practitioners", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
+            .query_row(
+                "SELECT id, family_name, password_hash, profile FROM practitioners",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .unwrap();
         assert_eq!(family, "Dupont");
-        assert!(hash.is_none(), "il choisira son mot de passe à la connexion");
+        assert!(
+            hash.is_none(),
+            "il choisira son mot de passe à la connexion"
+        );
         let profile: Profile = serde_json::from_str(&profile).unwrap();
         assert_eq!(profile.rates[0].name, "Enfant");
         assert_eq!(profile.theme, "nord");
@@ -499,9 +520,11 @@ mod tests {
 
         // Le cabinet, et le SIRET porté par le lien praticien–cabinet.
         let (cid, siret): (i64, String) = conn
-            .query_row("SELECT cabinet_id, siret FROM memberships WHERE practitioner_id = ?1", [pid], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT cabinet_id, siret FROM memberships WHERE practitioner_id = ?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(siret, "12345678900012");
         assert_eq!(profile.default_cabinet, Some(cid));
@@ -516,15 +539,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(linked, 3);
-        let cancels: Option<i64> = conn.query_row("SELECT cancels FROM invoices WHERE id = 2", [], |r| r.get(0)).unwrap();
+        let cancels: Option<i64> = conn
+            .query_row("SELECT cancels FROM invoices WHERE id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(cancels, Some(1));
 
         // Les factures restent immuables après reconstruction de la table.
-        assert!(conn.execute("UPDATE invoices SET amount_cents = 1", []).is_err());
+        assert!(
+            conn.execute("UPDATE invoices SET amount_cents = 1", [])
+                .is_err()
+        );
         assert!(conn.execute("DELETE FROM invoices", []).is_err());
 
         // Les paramètres ne gardent que le global.
-        let settings: String = conn.query_row("SELECT data FROM settings", [], |r| r.get(0)).unwrap();
+        let settings: String = conn
+            .query_row("SELECT data FROM settings", [], |r| r.get(0))
+            .unwrap();
         let settings: Settings = serde_json::from_str(&settings).unwrap();
         assert_eq!(settings.backup_keep, 12);
         assert_eq!(settings.last_practitioner, Some(pid));
@@ -536,8 +568,13 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_until(&mut conn, 4).unwrap();
         run(&mut conn).unwrap();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM practitioners", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0, "aucun praticien inventé : l'assistant de démarrage s'en chargera");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM practitioners", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "aucun praticien inventé : l'assistant de démarrage s'en chargera"
+        );
     }
 
     #[test]
@@ -558,7 +595,13 @@ mod tests {
             )
         };
         assert!(insert(1).is_ok());
-        assert!(insert(2).is_ok(), "chacun sa numérotation : 2026-0001 pour les deux");
-        assert!(insert(1).is_err(), "mais pas deux fois le même numéro pour un praticien");
+        assert!(
+            insert(2).is_ok(),
+            "chacun sa numérotation : 2026-0001 pour les deux"
+        );
+        assert!(
+            insert(1).is_err(),
+            "mais pas deux fois le même numéro pour un praticien"
+        );
     }
 }

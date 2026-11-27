@@ -95,7 +95,10 @@ impl Profile {
 
     /// Le tarif proposé par défaut.
     pub fn default_rate(&self) -> Rate {
-        self.rates.get(self.default_rate).cloned().unwrap_or_else(Rate::standard)
+        self.rates
+            .get(self.default_rate)
+            .cloned()
+            .unwrap_or_else(Rate::standard)
     }
 }
 
@@ -122,7 +125,9 @@ impl Practitioner {
     }
 
     pub fn full_name(&self) -> String {
-        format!("{} {}", self.first_name, self.family_name).trim().to_string()
+        format!("{} {}", self.first_name, self.family_name)
+            .trim()
+            .to_string()
     }
 
     /// « C. Dupont » : pour les espaces restreints (menu latéral).
@@ -157,7 +162,12 @@ mod tests {
 
     #[test]
     fn profil_normalise() {
-        let p = Profile { rates: vec![], default_rate: 5, ..Profile::default() }.normalize();
+        let p = Profile {
+            rates: vec![],
+            default_rate: 5,
+            ..Profile::default()
+        }
+        .normalize();
         assert_eq!(p.rates.len(), 1);
         assert_eq!(p.default_rate, 0);
     }

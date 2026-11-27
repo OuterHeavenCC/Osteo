@@ -17,7 +17,9 @@ fn from_row(row: &Row) -> rusqlite::Result<Practitioner> {
         family_name: row.get("family_name")?,
         has_password: hash.is_some(),
         // Profil illisible (base modifiée à la main) : on repart des défauts.
-        profile: serde_json::from_str::<Profile>(&profile).unwrap_or_default().normalize(),
+        profile: serde_json::from_str::<Profile>(&profile)
+            .unwrap_or_default()
+            .normalize(),
     })
 }
 
@@ -81,7 +83,11 @@ impl Db {
     pub fn check_password(&self, id: i64, password: &str) -> Result<bool> {
         let hash: Option<String> = self
             .conn
-            .query_row("SELECT password_hash FROM practitioners WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT password_hash FROM practitioners WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
             .optional()?
             .flatten();
         Ok(hash.is_some_and(|h| auth::verify(password, &h)))
@@ -117,9 +123,17 @@ mod tests {
     #[test]
     fn le_mot_de_passe_n_est_jamais_stocke_en_clair() {
         let db = Db::open_in_memory().unwrap();
-        let id = db.insert_practitioner(&Practitioner::new("A", "B"), "secret123").unwrap();
-        let stored: String =
-            db.conn.query_row("SELECT password_hash FROM practitioners WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        let id = db
+            .insert_practitioner(&Practitioner::new("A", "B"), "secret123")
+            .unwrap();
+        let stored: String = db
+            .conn
+            .query_row(
+                "SELECT password_hash FROM practitioners WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert!(!stored.contains("secret123"));
     }
 }

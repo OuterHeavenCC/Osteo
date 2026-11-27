@@ -126,11 +126,18 @@ impl PatientForm {
             FormMessage::Changed(field, value) => *self.field_mut(field) = value,
             // Recliquer sur le choix actif le désélectionne.
             FormMessage::SexPicked(sex) => {
-                self.draft.sex = if self.draft.sex == Some(sex) { None } else { Some(sex) };
+                self.draft.sex = if self.draft.sex == Some(sex) {
+                    None
+                } else {
+                    Some(sex)
+                };
             }
             FormMessage::LateralityPicked(lat) => {
-                self.draft.laterality =
-                    if self.draft.laterality == Some(lat) { None } else { Some(lat) };
+                self.draft.laterality = if self.draft.laterality == Some(lat) {
+                    None
+                } else {
+                    Some(lat)
+                };
             }
             FormMessage::SmokerToggled(smoker) => self.draft.smoker = smoker,
             FormMessage::Save | FormMessage::Cancel => {}
@@ -143,7 +150,12 @@ impl PatientForm {
         let mut p = self.draft.clone();
 
         // On nettoie les espaces superflus de tous les champs texte.
-        for field in [&mut p.family_name, &mut p.birth_name, &mut p.first_name, &mut p.email] {
+        for field in [
+            &mut p.family_name,
+            &mut p.birth_name,
+            &mut p.first_name,
+            &mut p.email,
+        ] {
             *field = field.trim().to_string();
         }
 
@@ -181,14 +193,43 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
         c,
         "Identité",
         column![
-            pair(input(c, form, Field::FamilyName, "Nom *", "Martin"), input(c, form, Field::FirstName, "Prénom *", "Léa")),
             pair(
-                input(c, form, Field::BirthName, "Nom de naissance", "Si différent"),
-                input(c, form, Field::BirthDate, "Date de naissance *", "JJ/MM/AAAA"),
+                input(c, form, Field::FamilyName, "Nom *", "Martin"),
+                input(c, form, Field::FirstName, "Prénom *", "Léa")
             ),
             pair(
-                choices(c, "Sexe", &Sex::ALL, form.draft.sex, Sex::label, FormMessage::SexPicked),
-                choices(c, "Latéralité", &Laterality::ALL, form.draft.laterality, Laterality::label, FormMessage::LateralityPicked),
+                input(
+                    c,
+                    form,
+                    Field::BirthName,
+                    "Nom de naissance",
+                    "Si différent"
+                ),
+                input(
+                    c,
+                    form,
+                    Field::BirthDate,
+                    "Date de naissance *",
+                    "JJ/MM/AAAA"
+                ),
+            ),
+            pair(
+                choices(
+                    c,
+                    "Sexe",
+                    &Sex::ALL,
+                    form.draft.sex,
+                    Sex::label,
+                    FormMessage::SexPicked
+                ),
+                choices(
+                    c,
+                    "Latéralité",
+                    &Laterality::ALL,
+                    form.draft.laterality,
+                    Laterality::label,
+                    FormMessage::LateralityPicked
+                ),
             ),
         ]
         .spacing(16),
@@ -198,13 +239,24 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
         c,
         "Contact",
         column![
-            pair(input(c, form, Field::MobilePhone, "Téléphone mobile", "06 …"), input(c, form, Field::Phone, "Téléphone fixe", "04 …")),
+            pair(
+                input(c, form, Field::MobilePhone, "Téléphone mobile", "06 …"),
+                input(c, form, Field::Phone, "Téléphone fixe", "04 …")
+            ),
             input(c, form, Field::Email, "E-mail", "prenom.nom@exemple.fr"),
             input(c, form, Field::Street, "Adresse", "N° et rue"),
-            input(c, form, Field::Complement, "Complément d'adresse", "Bâtiment, étage…"),
+            input(
+                c,
+                form,
+                Field::Complement,
+                "Complément d'adresse",
+                "Bâtiment, étage…"
+            ),
             row![
-                container(input(c, form, Field::Zipcode, "Code postal", "69001")).width(Length::FillPortion(1)),
-                container(input(c, form, Field::City, "Ville", "Lyon")).width(Length::FillPortion(2)),
+                container(input(c, form, Field::Zipcode, "Code postal", "69001"))
+                    .width(Length::FillPortion(1)),
+                container(input(c, form, Field::City, "Ville", "Lyon"))
+                    .width(Length::FillPortion(2)),
             ]
             .spacing(16),
         ]
@@ -215,11 +267,20 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
         c,
         "Mode de vie",
         column![
-            pair(input(c, form, Field::Job, "Profession", ""), input(c, form, Field::Hobbies, "Loisirs, sports", "")),
+            pair(
+                input(c, form, Field::Job, "Profession", ""),
+                input(c, form, Field::Hobbies, "Loisirs, sports", "")
+            ),
             checkbox(form.draft.smoker)
                 .label("Fumeur")
                 .on_toggle(FormMessage::SmokerToggled),
-            input(c, form, Field::ImportantInfo, "Note importante (affichée en évidence)", "Allergie, contre-indication…"),
+            input(
+                c,
+                form,
+                Field::ImportantInfo,
+                "Note importante (affichée en évidence)",
+                "Allergie, contre-indication…"
+            ),
         ]
         .spacing(16),
     );
@@ -314,7 +375,10 @@ where
 }
 
 /// Deux éléments côte à côte, de même largeur.
-fn pair<'a>(left: Element<'a, FormMessage>, right: Element<'a, FormMessage>) -> Element<'a, FormMessage> {
+fn pair<'a>(
+    left: Element<'a, FormMessage>,
+    right: Element<'a, FormMessage>,
+) -> Element<'a, FormMessage> {
     row![
         container(left).width(Length::Fill),
         container(right).width(Length::Fill),
@@ -329,11 +393,17 @@ fn card<'a>(
     title: &'a str,
     content: impl Into<Element<'a, FormMessage>>,
 ) -> Element<'a, FormMessage> {
-    container(column![text(title).size(16).font(BOLD).color(c.text), content.into()].spacing(16))
-        .padding([18, 22])
-        .width(Length::Fill)
-        .style(style::card(c))
-        .into()
+    container(
+        column![
+            text(title).size(16).font(BOLD).color(c.text),
+            content.into()
+        ]
+        .spacing(16),
+    )
+    .padding([18, 22])
+    .width(Length::Fill)
+    .style(style::card(c))
+    .into()
 }
 
 #[cfg(test)]

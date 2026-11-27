@@ -31,7 +31,11 @@ fn hard_shadow(c: &Colors, scale: f32) -> Shadow {
     if offset <= 0.0 {
         return Shadow::default();
     }
-    Shadow { color: c.shape.shadow, offset: Vector::new(offset, offset), blur_radius: 0.0 }
+    Shadow {
+        color: c.shape.shadow,
+        offset: Vector::new(offset, offset),
+        blur_radius: 0.0,
+    }
 }
 
 /// Ombre d'un bouton : elle disparaît quand on appuie (le bouton « s'enfonce »).
@@ -64,7 +68,11 @@ pub fn avatar(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
         } else {
             Border::default().rounded(999)
         };
-        container::Style { background: Some(c.accent_soft.into()), border, ..Default::default() }
+        container::Style {
+            background: Some(c.accent_soft.into()),
+            border,
+            ..Default::default()
+        }
     }
 }
 
@@ -72,7 +80,10 @@ pub fn avatar(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
 pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(c.surface.into()),
-        border: Border::default().rounded(c.shape.radius).width(c.shape.border_width).color(c.border),
+        border: Border::default()
+            .rounded(c.shape.radius)
+            .width(c.shape.border_width)
+            .color(c.border),
         shadow: hard_shadow(c, 1.0),
         ..Default::default()
     }
@@ -121,7 +132,10 @@ pub fn bar_track(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
 // ───────────────────────────── Boutons ─────────────────────────────
 
 /// Élément du menu latéral : teinté s'il est actif, grisé au survol.
-pub fn nav_item(c: &'static Colors, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn nav_item(
+    c: &'static Colors,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let background = match (active, is_hovered(status)) {
             (true, _) => Some(c.accent_soft.into()),
@@ -132,15 +146,26 @@ pub fn nav_item(c: &'static Colors, active: bool) -> impl Fn(&Theme, button::Sta
         button::Style {
             background,
             text_color: if active { c.accent_text } else { c.text },
-            border: if outlined { outline(c, c.border) } else { Border::default().rounded(c.shape.radius_small) },
-            shadow: if outlined { hard_shadow(c, 0.6) } else { Shadow::default() },
+            border: if outlined {
+                outline(c, c.border)
+            } else {
+                Border::default().rounded(c.shape.radius_small)
+            },
+            shadow: if outlined {
+                hard_shadow(c, 0.6)
+            } else {
+                Shadow::default()
+            },
             ..Default::default()
         }
     }
 }
 
 /// Ligne de la liste des patients : encadrée si sélectionnée.
-pub fn list_item(c: &'static Colors, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn list_item(
+    c: &'static Colors,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (background, border) = match (selected, is_hovered(status)) {
             (true, _) => (Some(c.surface.into()), c.input_border),
@@ -151,7 +176,11 @@ pub fn list_item(c: &'static Colors, selected: bool) -> impl Fn(&Theme, button::
             background,
             text_color: c.text,
             border: outline(c, border),
-            shadow: if selected { hard_shadow(c, 0.6) } else { Shadow::default() },
+            shadow: if selected {
+                hard_shadow(c, 0.6)
+            } else {
+                Shadow::default()
+            },
             ..Default::default()
         }
     }
@@ -160,7 +189,14 @@ pub fn list_item(c: &'static Colors, selected: bool) -> impl Fn(&Theme, button::
 /// Bouton principal (fond couleur accent).
 pub fn primary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
-        background: Some(if is_hovered(status) { c.accent_hover } else { c.accent }.into()),
+        background: Some(
+            if is_hovered(status) {
+                c.accent_hover
+            } else {
+                c.accent
+            }
+            .into(),
+        ),
         text_color: c.on_accent,
         border: if c.shape.outlined {
             outline(c, c.border)
@@ -175,7 +211,14 @@ pub fn primary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> 
 /// Bouton secondaire (fond de carte, bordure).
 pub fn secondary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
-        background: Some(if is_hovered(status) { c.chip } else { c.surface }.into()),
+        background: Some(
+            if is_hovered(status) {
+                c.chip
+            } else {
+                c.surface
+            }
+            .into(),
+        ),
         text_color: c.text,
         border: outline(c, c.input_border),
         shadow: button_shadow(c, status),
@@ -184,7 +227,10 @@ pub fn secondary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -
 }
 
 /// Bouton d'un groupe à choix unique.
-pub fn choice(c: &'static Colors, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn choice(
+    c: &'static Colors,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (background, text_color, border) = if selected {
             let border = if c.shape.outlined { c.border } else { c.accent };
@@ -198,7 +244,11 @@ pub fn choice(c: &'static Colors, selected: bool) -> impl Fn(&Theme, button::Sta
             background: Some(background.into()),
             text_color,
             border: outline(c, border),
-            shadow: if selected { hard_shadow(c, 0.6) } else { Shadow::default() },
+            shadow: if selected {
+                hard_shadow(c, 0.6)
+            } else {
+                Shadow::default()
+            },
             ..Default::default()
         }
     }
@@ -208,7 +258,11 @@ pub fn choice(c: &'static Colors, selected: bool) -> impl Fn(&Theme, button::Sta
 pub fn tab(c: &'static Colors, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
         background: None,
-        text_color: if active || is_hovered(status) { c.text } else { c.muted },
+        text_color: if active || is_hovered(status) {
+            c.text
+        } else {
+            c.muted
+        },
         ..Default::default()
     }
 }
@@ -219,10 +273,13 @@ pub fn tab(c: &'static Colors, active: bool) -> impl Fn(&Theme, button::Status) 
 pub fn input(c: &'static Colors) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| text_input::Style {
         background: c.surface.into(),
-        border: outline(c, match status {
-            text_input::Status::Focused { .. } => c.focus,
-            _ => c.input_border,
-        }),
+        border: outline(
+            c,
+            match status {
+                text_input::Status::Focused { .. } => c.focus,
+                _ => c.input_border,
+            },
+        ),
         icon: c.muted,
         placeholder: c.muted,
         value: c.text,
@@ -255,10 +312,13 @@ pub fn dropdown(c: &'static Colors) -> impl Fn(&Theme, pick_list::Status) -> pic
         placeholder_color: c.muted,
         handle_color: c.muted,
         background: c.surface.into(),
-        border: outline(c, match status {
-            pick_list::Status::Active => c.input_border,
-            _ => c.focus,
-        }),
+        border: outline(
+            c,
+            match status {
+                pick_list::Status::Active => c.input_border,
+                _ => c.focus,
+            },
+        ),
     }
 }
 

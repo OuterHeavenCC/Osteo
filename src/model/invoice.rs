@@ -156,7 +156,11 @@ impl Issuer {
             address_city: cabinet.address_city.clone(),
             phone: cabinet.phone.clone(),
             // L'e-mail du praticien s'il en a un, sinon celui du cabinet.
-            email: if p.email.is_empty() { cabinet.email.clone() } else { p.email.clone() },
+            email: if p.email.is_empty() {
+                cabinet.email.clone()
+            } else {
+                p.email.clone()
+            },
             invoice_footer: p.invoice_footer.clone(),
             stamp_image: p.stamp_image,
             signature_image: p.signature_image,
@@ -164,19 +168,31 @@ impl Issuer {
     }
 
     pub fn practitioner_name(&self) -> String {
-        format!("{} {}", self.practitioner_first_name, self.practitioner_family_name)
-            .trim()
-            .to_string()
+        format!(
+            "{} {}",
+            self.practitioner_first_name, self.practitioner_family_name
+        )
+        .trim()
+        .to_string()
     }
 
     /// Les informations obligatoires manquantes pour pouvoir facturer.
     pub fn missing_for_invoicing(&self) -> Vec<&'static str> {
         let checks = [
-            (self.practitioner_family_name.as_str(), "nom du praticien (Mon profil)"),
+            (
+                self.practitioner_family_name.as_str(),
+                "nom du praticien (Mon profil)",
+            ),
             (&self.professional_id, "identifiant ADELI/RPPS (Mon profil)"),
             (&self.siret, "SIRET pour ce cabinet (Paramètres › Cabinets)"),
-            (&self.address_street, "adresse du cabinet (Paramètres › Cabinets)"),
-            (&self.address_city, "ville du cabinet (Paramètres › Cabinets)"),
+            (
+                &self.address_street,
+                "adresse du cabinet (Paramètres › Cabinets)",
+            ),
+            (
+                &self.address_city,
+                "ville du cabinet (Paramètres › Cabinets)",
+            ),
         ];
         checks
             .into_iter()
@@ -233,7 +249,10 @@ impl Invoice {
     }
 
     pub fn patient_name(&self) -> String {
-        format!("{} {}", self.snapshot.patient.family_name, self.snapshot.patient.first_name)
+        format!(
+            "{} {}",
+            self.snapshot.patient.family_name, self.snapshot.patient.first_name
+        )
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -293,7 +312,16 @@ mod tests {
             address_city: "Lyon".into(),
             ..Cabinet::default()
         };
-        assert_eq!(Issuer::new(&practitioner, &cabinet, "").missing_for_invoicing().len(), 1);
-        assert!(Issuer::new(&practitioner, &cabinet, "12345678900012").missing_for_invoicing().is_empty());
+        assert_eq!(
+            Issuer::new(&practitioner, &cabinet, "")
+                .missing_for_invoicing()
+                .len(),
+            1
+        );
+        assert!(
+            Issuer::new(&practitioner, &cabinet, "12345678900012")
+                .missing_for_invoicing()
+                .is_empty()
+        );
     }
 }

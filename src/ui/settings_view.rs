@@ -75,7 +75,12 @@ pub struct CabinetEditor {
 
 impl CabinetEditor {
     pub fn new(cabinet: Cabinet, siret: String) -> Self {
-        Self { draft: cabinet, siret, dirty: false, error: None }
+        Self {
+            draft: cabinet,
+            siret,
+            dirty: false,
+            error: None,
+        }
     }
 
     fn field_mut(&mut self, field: CabinetField) -> &mut String {
@@ -145,7 +150,10 @@ impl NewPractitionerForm {
             return Err("Le nom est obligatoire.".into());
         }
         auth::validate_new(&self.password, &self.confirm)?;
-        Ok((Practitioner::new(&self.first_name, &self.family_name), self.password.clone()))
+        Ok((
+            Practitioner::new(&self.first_name, &self.family_name),
+            self.password.clone(),
+        ))
     }
 }
 
@@ -209,13 +217,21 @@ impl SettingsForm {
 
     /// Les paramètres globaux avec les réglages de sauvegarde saisis.
     pub fn save_backups(&mut self, current: &Settings) -> Option<Settings> {
-        let keep = self.backup_keep.trim().parse().ok().filter(|n: &i64| *n >= 1);
+        let keep = self
+            .backup_keep
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n: &i64| *n >= 1);
         match keep {
-            Some(keep) => {
-                Some(Settings { backup_dir: self.backup_dir.trim().to_string(), backup_keep: keep, ..current.clone() })
-            }
+            Some(keep) => Some(Settings {
+                backup_dir: self.backup_dir.trim().to_string(),
+                backup_keep: keep,
+                ..current.clone()
+            }),
             None => {
-                self.backups_error = Some("Le nombre de sauvegardes à conserver doit être d'au moins 1.".into());
+                self.backups_error =
+                    Some("Le nombre de sauvegardes à conserver doit être d'au moins 1.".into());
                 None
             }
         }
@@ -251,7 +267,11 @@ pub struct SettingsData<'a> {
 
 // ───────────────────────────── Affichage ─────────────────────────────
 
-pub fn view<'a>(c: &'static Colors, form: &'a SettingsForm, data: SettingsData<'a>) -> Element<'a, SettingsMessage> {
+pub fn view<'a>(
+    c: &'static Colors,
+    form: &'a SettingsForm,
+    data: SettingsData<'a>,
+) -> Element<'a, SettingsMessage> {
     scrollable(
         container(
             column![
@@ -271,21 +291,38 @@ pub fn view<'a>(c: &'static Colors, form: &'a SettingsForm, data: SettingsData<'
     .into()
 }
 
-fn cabinets_card<'a>(c: &'static Colors, form: &'a SettingsForm, data: &SettingsData<'a>) -> Element<'a, SettingsMessage> {
+fn cabinets_card<'a>(
+    c: &'static Colors,
+    form: &'a SettingsForm,
+    data: &SettingsData<'a>,
+) -> Element<'a, SettingsMessage> {
     let list = Column::with_children(data.cabinets.iter().filter_map(|cabinet| {
         let id = cabinet.id?;
-        let editing = form.cabinet.as_ref().is_some_and(|e| e.draft.id == Some(id));
+        let editing = form
+            .cabinet
+            .as_ref()
+            .is_some_and(|e| e.draft.id == Some(id));
         let mut label = column![text(cabinet.display_name()).font(SEMIBOLD).color(c.text)];
-        let address = format!("{} {} {}", cabinet.address_street, cabinet.address_zipcode, cabinet.address_city);
+        let address = format!(
+            "{} {} {}",
+            cabinet.address_street, cabinet.address_zipcode, cabinet.address_city
+        );
         if !address.trim().is_empty() {
             label = label.push(text(address.trim().to_string()).size(12).color(c.muted));
         }
-        let mut line = row![label.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        let mut line = row![label.width(Length::Fill)]
+            .spacing(10)
+            .align_y(Alignment::Center);
         if data.current_cabinet == Some(id) {
             line = line.push(
-                container(text("Cabinet actuel").size(12).font(SEMIBOLD).color(c.accent_text))
-                    .padding([3, 8])
-                    .style(style::tag(c, c.accent_soft)),
+                container(
+                    text("Cabinet actuel")
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(c.accent_text),
+                )
+                .padding([3, 8])
+                .style(style::tag(c, c.accent_soft)),
             );
         }
         Some(
@@ -322,8 +359,14 @@ fn cabinets_card<'a>(c: &'static Colors, form: &'a SettingsForm, data: &Settings
     card(c, "Cabinets", content)
 }
 
-fn cabinet_editor<'a>(c: &'static Colors, editor: &'a CabinetEditor) -> Element<'a, SettingsMessage> {
-    let input = |field: CabinetField, label: &'a str, placeholder: &'a str| -> Element<'a, SettingsMessage> {
+fn cabinet_editor<'a>(
+    c: &'static Colors,
+    editor: &'a CabinetEditor,
+) -> Element<'a, SettingsMessage> {
+    let input = |field: CabinetField,
+                 label: &'a str,
+                 placeholder: &'a str|
+     -> Element<'a, SettingsMessage> {
         column![
             text(label).size(13).font(SEMIBOLD).color(c.text),
             text_input(placeholder, editor.value(field))
@@ -335,11 +378,18 @@ fn cabinet_editor<'a>(c: &'static Colors, editor: &'a CabinetEditor) -> Element<
         .width(Length::Fill)
         .into()
     };
-    let title = if editor.draft.id.is_some() { "Modifier le cabinet" } else { "Nouveau cabinet" };
+    let title = if editor.draft.id.is_some() {
+        "Modifier le cabinet"
+    } else {
+        "Nouveau cabinet"
+    };
 
     let status: Element<'a, SettingsMessage> = match (&editor.error, editor.dirty) {
         (Some(error), _) => text(error.as_str()).size(13).color(c.danger).into(),
-        (None, true) => text("Modifications non enregistrées").size(13).color(c.muted).into(),
+        (None, true) => text("Modifications non enregistrées")
+            .size(13)
+            .color(c.muted)
+            .into(),
         (None, false) => space().into(),
     };
 
@@ -349,10 +399,24 @@ fn cabinet_editor<'a>(c: &'static Colors, editor: &'a CabinetEditor) -> Element<
             input(CabinetField::Name, "Nom du cabinet", "Cabinet Bellecour"),
             input(CabinetField::Street, "Adresse *", "N° et rue"),
             input(CabinetField::Complement, "Complément d'adresse", ""),
-            row![input(CabinetField::Zipcode, "Code postal", ""), input(CabinetField::City, "Ville *", "")].spacing(16),
-            row![input(CabinetField::Phone, "Téléphone", ""), input(CabinetField::Email, "E-mail", "")].spacing(16),
-            input(CabinetField::Siret, "Votre SIRET pour ce cabinet *", "Chaque lieu d'exercice a son SIRET"),
-            text("Les champs * sont obligatoires pour facturer depuis ce cabinet.").size(12).color(c.muted),
+            row![
+                input(CabinetField::Zipcode, "Code postal", ""),
+                input(CabinetField::City, "Ville *", "")
+            ]
+            .spacing(16),
+            row![
+                input(CabinetField::Phone, "Téléphone", ""),
+                input(CabinetField::Email, "E-mail", "")
+            ]
+            .spacing(16),
+            input(
+                CabinetField::Siret,
+                "Votre SIRET pour ce cabinet *",
+                "Chaque lieu d'exercice a son SIRET"
+            ),
+            text("Les champs * sont obligatoires pour facturer depuis ce cabinet.")
+                .size(12)
+                .color(c.muted),
             row![
                 container(status).width(Length::Fill),
                 button(text("Fermer").font(SEMIBOLD))
@@ -381,15 +445,22 @@ fn practitioners_card<'a>(
     practitioners: &'a [Practitioner],
 ) -> Element<'a, SettingsMessage> {
     let list = Column::with_children(practitioners.iter().map(|p| {
-        row![avatar(c, p.initials(), 32.0), text(p.full_name()).color(c.text)]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into()
+        row![
+            avatar(c, p.initials(), 32.0),
+            text(p.full_name()).color(c.text)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
     }))
     .spacing(8);
 
     let f = &form.new_practitioner;
-    let input = |field: NewPractitionerField, label: &'a str, value: &'a str, secure: bool| -> Element<'a, SettingsMessage> {
+    let input = |field: NewPractitionerField,
+                 label: &'a str,
+                 value: &'a str,
+                 secure: bool|
+     -> Element<'a, SettingsMessage> {
         column![
             text(label).size(13).font(SEMIBOLD).color(c.text),
             text_input("", value)
@@ -405,9 +476,12 @@ fn practitioners_card<'a>(
 
     let status: Element<'a, SettingsMessage> = match (&f.error, &f.added) {
         (Some(error), _) => text(error.as_str()).size(13).color(c.danger).into(),
-        (None, Some(name)) => {
-            text(format!("✓ {name} peut maintenant se connecter et compléter son profil.")).size(13).color(c.accent_text).into()
-        }
+        (None, Some(name)) => text(format!(
+            "✓ {name} peut maintenant se connecter et compléter son profil."
+        ))
+        .size(13)
+        .color(c.accent_text)
+        .into(),
         (None, None) => space().into(),
     };
 
@@ -445,7 +519,11 @@ fn practitioners_card<'a>(
     )
 }
 
-fn backups_card<'a>(c: &'static Colors, form: &'a SettingsForm, status: &BackupStatus<'a>) -> Element<'a, SettingsMessage> {
+fn backups_card<'a>(
+    c: &'static Colors,
+    form: &'a SettingsForm,
+    status: &BackupStatus<'a>,
+) -> Element<'a, SettingsMessage> {
     let button_ = |label: &'a str, message: SettingsMessage| {
         button(text(label).font(SEMIBOLD))
             .padding([8, 14])
@@ -474,7 +552,9 @@ fn backups_card<'a>(c: &'static Colors, form: &'a SettingsForm, status: &BackupS
 
     let mut content = column![
         text(last).color(c.text),
-        text(format!("Dossier : {}", status.dir.display())).size(12).color(c.muted),
+        text(format!("Dossier : {}", status.dir.display()))
+            .size(12)
+            .color(c.muted),
         row![
             button_("Sauvegarder maintenant", SettingsMessage::BackupNow),
             button_("Exporter…", SettingsMessage::ExportBackup),
@@ -519,9 +599,13 @@ fn backups_card<'a>(c: &'static Colors, form: &'a SettingsForm, status: &BackupS
         );
     }
 
-    let save_status: Element<'a, SettingsMessage> = match (&form.backups_error, form.backups_dirty) {
+    let save_status: Element<'a, SettingsMessage> = match (&form.backups_error, form.backups_dirty)
+    {
         (Some(error), _) => text(error.as_str()).size(13).color(c.danger).into(),
-        (None, true) => text("Modifications non enregistrées").size(13).color(c.muted).into(),
+        (None, true) => text("Modifications non enregistrées")
+            .size(13)
+            .color(c.muted)
+            .into(),
         (None, false) => space().into(),
     };
 
@@ -557,12 +641,22 @@ fn backups_card<'a>(c: &'static Colors, form: &'a SettingsForm, status: &BackupS
     card(c, "Sauvegardes", content)
 }
 
-fn card<'a>(c: &'static Colors, title: &'a str, content: impl Into<Element<'a, SettingsMessage>>) -> Element<'a, SettingsMessage> {
-    container(column![text(title).size(16).font(BOLD).color(c.text), content.into()].spacing(16))
-        .padding([18, 22])
-        .width(Length::Fill)
-        .style(style::card(c))
-        .into()
+fn card<'a>(
+    c: &'static Colors,
+    title: &'a str,
+    content: impl Into<Element<'a, SettingsMessage>>,
+) -> Element<'a, SettingsMessage> {
+    container(
+        column![
+            text(title).size(16).font(BOLD).color(c.text),
+            content.into()
+        ]
+        .spacing(16),
+    )
+    .padding([18, 22])
+    .width(Length::Fill)
+    .style(style::card(c))
+    .into()
 }
 
 #[cfg(test)]
@@ -583,9 +677,18 @@ mod tests {
     #[test]
     fn reglages_de_sauvegarde() {
         let mut f = SettingsForm::new(&Settings::default());
-        f.update(SettingsMessage::BackupChanged(BackupField::Keep, "0".into()));
+        f.update(SettingsMessage::BackupChanged(
+            BackupField::Keep,
+            "0".into(),
+        ));
         assert!(f.save_backups(&Settings::default()).is_none());
-        f.update(SettingsMessage::BackupChanged(BackupField::Keep, "12".into()));
-        assert_eq!(f.save_backups(&Settings::default()).unwrap().backup_keep, 12);
+        f.update(SettingsMessage::BackupChanged(
+            BackupField::Keep,
+            "12".into(),
+        ));
+        assert_eq!(
+            f.save_backups(&Settings::default()).unwrap().backup_keep,
+            12
+        );
     }
 }

@@ -31,14 +31,23 @@ const MONTHS: [&str; 12] = [
     "novembre",
     "décembre",
 ];
-const MONTHS_SHORT: [&str; 12] =
-    ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
-const WEEKDAYS: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+const MONTHS_SHORT: [&str; 12] = [
+    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
+    "déc.",
+];
+const WEEKDAYS: [&str; 7] = [
+    "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+];
 const WEEKDAYS_SHORT: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
 
 /// Tranches d'âge affichées (borne basse incluse).
-const AGE_GROUPS: [(i32, &str); 5] =
-    [(0, "0 – 2 ans"), (3, "3 – 17 ans"), (18, "18 – 39 ans"), (40, "40 – 64 ans"), (65, "65 ans et plus")];
+const AGE_GROUPS: [(i32, &str); 5] = [
+    (0, "0 – 2 ans"),
+    (3, "3 – 17 ans"),
+    (18, "18 – 39 ans"),
+    (40, "40 – 64 ans"),
+    (65, "65 ans et plus"),
+];
 
 /// La période observée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,7 +61,13 @@ pub enum Period {
 }
 
 impl Period {
-    pub const ALL: [Period; 5] = [Period::Day, Period::Week, Period::Month, Period::Year, Period::AllTime];
+    pub const ALL: [Period; 5] = [
+        Period::Day,
+        Period::Week,
+        Period::Month,
+        Period::Year,
+        Period::AllTime,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -75,7 +90,9 @@ impl Period {
     fn start(self, anchor: NaiveDate) -> Option<NaiveDate> {
         match self {
             Period::Day => Some(anchor),
-            Period::Week => Some(anchor - Days::new(anchor.weekday().num_days_from_monday().into())),
+            Period::Week => {
+                Some(anchor - Days::new(anchor.weekday().num_days_from_monday().into()))
+            }
             Period::Month => anchor.with_day(1),
             Period::Year => NaiveDate::from_ymd_opt(anchor.year(), 1, 1),
             Period::AllTime => None,
@@ -114,10 +131,23 @@ impl Period {
             Period::Day if start == today => format!("Aujourd'hui, {}", long_date(start)),
             Period::Day => capitalize(&long_date(start)),
             Period::Week if start.month() == last.month() => {
-                format!("Semaine du {} au {} {} {}", start.day(), last.day(), month(last), last.year())
+                format!(
+                    "Semaine du {} au {} {} {}",
+                    start.day(),
+                    last.day(),
+                    month(last),
+                    last.year()
+                )
             }
             Period::Week if start.year() == last.year() => {
-                format!("Semaine du {} {} au {} {} {}", start.day(), month(start), last.day(), month(last), last.year())
+                format!(
+                    "Semaine du {} {} au {} {} {}",
+                    start.day(),
+                    month(start),
+                    last.day(),
+                    month(last),
+                    last.year()
+                )
             }
             Period::Week => format!("Semaine du {} au {}", short_date(start), short_date(last)),
             Period::Month => capitalize(&format!("{} {}", month(start), start.year())),
@@ -275,12 +305,24 @@ pub fn compute(
 ) -> Stats {
     let range = period.range(anchor);
     let previous = period.range(period.shift(anchor, -1));
-    let in_period: Vec<&Visit> = visits.iter().filter(|v| within(range, v.date.date())).collect();
+    let in_period: Vec<&Visit> = visits
+        .iter()
+        .filter(|v| within(range, v.date.date()))
+        .collect();
 
     let mut stats = Stats {
         consultations: in_period.len(),
-        previous_consultations: previous.map(|p| visits.iter().filter(|v| within(Some(p), v.date.date())).count()),
-        days_worked: in_period.iter().map(|v| v.date.date()).collect::<HashSet<_>>().len(),
+        previous_consultations: previous.map(|p| {
+            visits
+                .iter()
+                .filter(|v| within(Some(p), v.date.date()))
+                .count()
+        }),
+        days_worked: in_period
+            .iter()
+            .map(|v| v.date.date())
+            .collect::<HashSet<_>>()
+            .len(),
         chart: chart(period, range, today, visits, &in_period),
         todo: todo(visits, invoices),
         ..Stats::default()
@@ -292,7 +334,10 @@ pub fn compute(
 
     patientele(&mut stats, range, today, visits, &in_period, patients);
     stats.reasons = reasons(&in_period);
-    stats.without_reason = in_period.iter().filter(|v| v.reason.trim().is_empty()).count();
+    stats.without_reason = in_period
+        .iter()
+        .filter(|v| v.reason.trim().is_empty())
+        .count();
     money(&mut stats, range, previous, invoices);
     stats
 }
@@ -314,11 +359,16 @@ fn patientele(
 
     let seen: HashSet<i64> = in_period.iter().map(|v| v.patient_id).collect();
     stats.patients_seen = seen.len();
-    stats.new_patients = seen.iter().filter(|id| first.get(id).is_some_and(|d| within(range, *d))).count();
+    stats.new_patients = seen
+        .iter()
+        .filter(|id| first.get(id).is_some_and(|d| within(range, *d)))
+        .count();
 
     // L'âge est pris à la fin de la période (ou aujourd'hui si elle n'est
     // pas finie) : un patient vu en 2020 avait l'âge de 2020.
-    let on = range.and_then(|(_, end)| end.pred_opt()).map_or(today, |last| last.min(today));
+    let on = range
+        .and_then(|(_, end)| end.pred_opt())
+        .map_or(today, |last| last.min(today));
     let by_id: HashMap<i64, &Patient> = patients.iter().filter_map(|p| Some((p.id?, p))).collect();
     let mut ages = Vec::new();
     let mut groups = [0usize; AGE_GROUPS.len()];
@@ -326,7 +376,10 @@ fn patientele(
         let age = age_on(p.birth_date, on).max(0);
         ages.push(age);
         // Dernière tranche dont la borne basse est atteinte.
-        let g = AGE_GROUPS.iter().rposition(|(min, _)| age >= *min).unwrap_or(0);
+        let g = AGE_GROUPS
+            .iter()
+            .rposition(|(min, _)| age >= *min)
+            .unwrap_or(0);
         groups[g] += 1;
         match p.sex {
             Some(Sex::Female) => stats.women += 1,
@@ -340,7 +393,11 @@ fn patientele(
     stats.age_groups = AGE_GROUPS
         .iter()
         .zip(groups)
-        .map(|((_, label), count)| Share { label: (*label).into(), count, amount: Amount(0) })
+        .map(|((_, label), count)| Share {
+            label: (*label).into(),
+            count,
+            amount: Amount(0),
+        })
         .collect();
 }
 
@@ -352,7 +409,11 @@ fn reasons(in_period: &[&Visit]) -> Vec<Share> {
     for v in in_period {
         let reason = v.reason.trim();
         if !reason.is_empty() {
-            *groups.entry(fold(reason)).or_default().entry(reason).or_default() += 1;
+            *groups
+                .entry(fold(reason))
+                .or_default()
+                .entry(reason)
+                .or_default() += 1;
         }
     }
     let shares = groups
@@ -364,10 +425,21 @@ fn reasons(in_period: &[&Visit]) -> Vec<Share> {
             let accents = |s: &str| s.chars().filter(|c| !c.is_ascii()).count();
             let best = spellings
                 .into_iter()
-                .max_by_key(|(spelling, n)| (*n, accents(spelling), std::cmp::Reverse(spelling.len()), *spelling))
+                .max_by_key(|(spelling, n)| {
+                    (
+                        *n,
+                        accents(spelling),
+                        std::cmp::Reverse(spelling.len()),
+                        *spelling,
+                    )
+                })
                 .map(|(spelling, _)| spelling)
                 .unwrap_or_default();
-            Share { label: capitalize(best), count, amount: Amount(0) }
+            Share {
+                label: capitalize(best),
+                count,
+                amount: Amount(0),
+            }
         })
         .collect();
     sorted(shares)
@@ -385,7 +457,13 @@ fn money(
     previous: Option<(NaiveDate, NaiveDate)>,
     invoices: &[Invoice],
 ) {
-    let revenue_in = |r| invoices.iter().filter(|i| within(r, i.date.date())).map(|i| i.amount).sum();
+    let revenue_in = |r| {
+        invoices
+            .iter()
+            .filter(|i| within(r, i.date.date()))
+            .map(|i| i.amount)
+            .sum()
+    };
     stats.revenue = revenue_in(range);
     stats.previous_revenue = previous.map(|p| revenue_in(Some(p)));
     stats.cashed = invoices
@@ -394,7 +472,10 @@ fn money(
         .map(|i| i.amount)
         .sum();
 
-    let issued: Vec<&Invoice> = invoices.iter().filter(|i| is_current(i) && within(range, i.date.date())).collect();
+    let issued: Vec<&Invoice> = invoices
+        .iter()
+        .filter(|i| is_current(i) && within(range, i.date.date()))
+        .collect();
     stats.invoices = issued.len();
     if !issued.is_empty() {
         let total: Amount = issued.iter().map(|i| i.amount).sum();
@@ -404,8 +485,10 @@ fn money(
 
     let mut payments: Vec<Share> = Vec::new();
     for method in PaymentMethod::ALL {
-        let paid: Vec<&&Invoice> =
-            issued.iter().filter(|i| i.paid_on.is_some() && i.payment_method == method).collect();
+        let paid: Vec<&&Invoice> = issued
+            .iter()
+            .filter(|i| i.paid_on.is_some() && i.payment_method == method)
+            .collect();
         if !paid.is_empty() {
             payments.push(Share {
                 label: method.label().into(),
@@ -426,8 +509,16 @@ fn money(
 
     let mut rates: HashMap<String, Share> = HashMap::new();
     for i in &issued {
-        let name = i.snapshot.rate.clone().unwrap_or_else(|| "Sans tarif".into());
-        let share = rates.entry(name.clone()).or_insert(Share { label: name, count: 0, amount: Amount(0) });
+        let name = i
+            .snapshot
+            .rate
+            .clone()
+            .unwrap_or_else(|| "Sans tarif".into());
+        let share = rates.entry(name.clone()).or_insert(Share {
+            label: name,
+            count: 0,
+            amount: Amount(0),
+        });
         share.count += 1;
         share.amount = share.amount + i.amount;
     }
@@ -435,11 +526,21 @@ fn money(
 }
 
 fn todo(visits: &[Visit], invoices: &[Invoice]) -> ToDo {
-    let billed: HashSet<i64> = invoices.iter().filter(|i| is_current(i)).filter_map(|i| i.consultation_id).collect();
-    let unpaid: Vec<&Invoice> = invoices.iter().filter(|i| is_current(i) && i.paid_on.is_none()).collect();
+    let billed: HashSet<i64> = invoices
+        .iter()
+        .filter(|i| is_current(i))
+        .filter_map(|i| i.consultation_id)
+        .collect();
+    let unpaid: Vec<&Invoice> = invoices
+        .iter()
+        .filter(|i| is_current(i) && i.paid_on.is_none())
+        .collect();
     ToDo {
         in_progress: visits.iter().filter(|v| !v.closed).count(),
-        unbilled: visits.iter().filter(|v| v.closed && !billed.contains(&v.id)).count(),
+        unbilled: visits
+            .iter()
+            .filter(|v| v.closed && !billed.contains(&v.id))
+            .count(),
         unpaid: unpaid.len(),
         unpaid_total: unpaid.iter().map(|i| i.amount).sum(),
     }
@@ -463,27 +564,43 @@ fn chart(
             let hours = in_period.iter().map(|v| v.date.hour());
             let first = hours.clone().min().unwrap_or(8).min(8);
             let last = hours.max().unwrap_or(19).max(19);
-            (first..=last).map(|h| bar(format!("{h} h"), count_if(&|v| v.date.hour() == h))).collect()
+            (first..=last)
+                .map(|h| bar(format!("{h} h"), count_if(&|v| v.date.hour() == h)))
+                .collect()
         }
         (Period::Week | Period::Month, Some((start, end))) => start
             .iter_days()
             .take_while(|d| *d < end)
             .map(|d| {
                 let label = if period == Period::Week {
-                    format!("{} {}", WEEKDAYS_SHORT[d.weekday().num_days_from_monday() as usize], d.day())
+                    format!(
+                        "{} {}",
+                        WEEKDAYS_SHORT[d.weekday().num_days_from_monday() as usize],
+                        d.day()
+                    )
                 } else {
                     d.day().to_string()
                 };
                 bar(label, count_if(&|v| v.date.date() == d))
             })
             .collect(),
-        (Period::Year, _) => {
-            (0..12u32).map(|m| bar(MONTHS_SHORT[m as usize].into(), count_if(&|v| v.date.month0() == m))).collect()
-        }
+        (Period::Year, _) => (0..12u32)
+            .map(|m| {
+                bar(
+                    MONTHS_SHORT[m as usize].into(),
+                    count_if(&|v| v.date.month0() == m),
+                )
+            })
+            .collect(),
         _ => {
             let first = visits.first().map_or(today.year(), |v| v.date.year());
-            let last = visits.last().map_or(today.year(), |v| v.date.year()).max(today.year());
-            (first..=last).map(|y| bar(y.to_string(), count_if(&|v| v.date.year() == y))).collect()
+            let last = visits
+                .last()
+                .map_or(today.year(), |v| v.date.year())
+                .max(today.year());
+            (first..=last)
+                .map(|y| bar(y.to_string(), count_if(&|v| v.date.year() == y)))
+                .collect()
         }
     }
 }
@@ -545,9 +662,18 @@ mod tests {
     fn bornes_des_periodes() {
         let jeudi = d(2026, 11, 26);
         assert_eq!(Period::Day.range(jeudi), Some((jeudi, d(2026, 11, 27))));
-        assert_eq!(Period::Week.range(jeudi), Some((d(2026, 11, 23), d(2026, 11, 30))));
-        assert_eq!(Period::Month.range(jeudi), Some((d(2026, 11, 1), d(2026, 12, 1))));
-        assert_eq!(Period::Year.range(jeudi), Some((d(2026, 1, 1), d(2027, 1, 1))));
+        assert_eq!(
+            Period::Week.range(jeudi),
+            Some((d(2026, 11, 23), d(2026, 11, 30)))
+        );
+        assert_eq!(
+            Period::Month.range(jeudi),
+            Some((d(2026, 11, 1), d(2026, 12, 1)))
+        );
+        assert_eq!(
+            Period::Year.range(jeudi),
+            Some((d(2026, 1, 1), d(2027, 1, 1)))
+        );
         assert_eq!(Period::AllTime.range(jeudi), None);
     }
 
@@ -560,9 +686,18 @@ mod tests {
     #[test]
     fn titres() {
         let today = d(2026, 11, 27);
-        assert_eq!(Period::Day.title(today, today), "Aujourd'hui, vendredi 27 novembre 2026");
-        assert_eq!(Period::Week.title(today, today), "Semaine du 23 au 29 novembre 2026");
-        assert_eq!(Period::Week.title(d(2026, 12, 1), today), "Semaine du 30 novembre au 6 décembre 2026");
+        assert_eq!(
+            Period::Day.title(today, today),
+            "Aujourd'hui, vendredi 27 novembre 2026"
+        );
+        assert_eq!(
+            Period::Week.title(today, today),
+            "Semaine du 23 au 29 novembre 2026"
+        );
+        assert_eq!(
+            Period::Week.title(d(2026, 12, 1), today),
+            "Semaine du 30 novembre au 6 décembre 2026"
+        );
         assert_eq!(Period::Month.title(today, today), "Novembre 2026");
     }
 
@@ -578,7 +713,10 @@ mod tests {
         ];
         let s = compute(Period::Day, today, today, &visits, &[], &[]);
         assert_eq!(s.reasons[0].label, "Lombalgie aiguë");
-        assert_eq!(s.reasons[0].count, 3, "l'écriture la plus fréquente l'emporte");
+        assert_eq!(
+            s.reasons[0].count, 3,
+            "l'écriture la plus fréquente l'emporte"
+        );
         assert_eq!(s.reasons[1].label, "Cervicalgie");
         assert_eq!(s.without_reason, 1);
     }
@@ -616,8 +754,15 @@ mod tests {
     #[test]
     fn chiffre_d_affaires_avoirs_et_a_faire() {
         let today = d(2026, 11, 27);
-        let visits = [visit(1, 1, today, "A"), visit(2, 1, today, "B"), visit(3, 1, today, "C")];
-        let annulee = Invoice { cancelled_by: Some(3), ..invoice(1, 1, today, 6000, false) };
+        let visits = [
+            visit(1, 1, today, "A"),
+            visit(2, 1, today, "B"),
+            visit(3, 1, today, "C"),
+        ];
+        let annulee = Invoice {
+            cancelled_by: Some(3),
+            ..invoice(1, 1, today, 6000, false)
+        };
         let avoir = Invoice {
             kind: InvoiceKind::CreditNote,
             cancels: Some(1),
@@ -625,10 +770,19 @@ mod tests {
             consultation_id: Some(1),
             ..invoice(3, 1, today, 6000, false)
         };
-        let invoices = [annulee, invoice(2, 2, today, 5000, true), avoir, invoice(4, 3, d(2026, 10, 1), 4000, false)];
+        let invoices = [
+            annulee,
+            invoice(2, 2, today, 5000, true),
+            avoir,
+            invoice(4, 3, d(2026, 10, 1), 4000, false),
+        ];
 
         let s = compute(Period::Month, today, today, &visits, &invoices, &[]);
-        assert_eq!(s.revenue, Amount(5000), "la facture annulée et son avoir s'annulent");
+        assert_eq!(
+            s.revenue,
+            Amount(5000),
+            "la facture annulée et son avoir s'annulent"
+        );
         assert_eq!(s.previous_revenue, Some(Amount(4000)));
         assert_eq!(s.cashed, Amount(5000));
         assert_eq!(s.invoices, 1);

@@ -20,6 +20,10 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { backup_dir: String::new(), backup_keep: 30, last_practitioner: None }
+        Self {
+            backup_dir: String::new(),
+            backup_keep: 30,
+            last_practitioner: None,
+        }
     }
 }

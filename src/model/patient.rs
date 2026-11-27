@@ -222,7 +222,10 @@ impl Patient {
         query.is_empty()
             || self.full_name().to_lowercase().contains(&query)
             || self.birth_name.to_lowercase().contains(&query)
-            || self.mobile_phone.replace(' ', "").contains(&query.replace(' ', ""))
+            || self
+                .mobile_phone
+                .replace(' ', "")
+                .contains(&query.replace(' ', ""))
     }
 }
 
@@ -248,20 +251,48 @@ pub fn demo_patients() -> Vec<Patient> {
     };
     use Sex::{Female as F, Male as M};
 
-    let mut lea = p("Léa", "Martin", date(1992, 3, 12), F, "Développeuse", "Lyon");
+    let mut lea = p(
+        "Léa",
+        "Martin",
+        date(1992, 3, 12),
+        F,
+        "Développeuse",
+        "Lyon",
+    );
     lea.important_info = "Allergie : ibuprofène".to_string();
     lea.surgical_history = "Césarienne (2021)".to_string();
     lea.medical_history = "Migraines".to_string();
 
     vec![
         lea,
-        p("Hugo", "Bernard", date(1974, 5, 2), M, "Menuisier", "Villeurbanne"),
+        p(
+            "Hugo",
+            "Bernard",
+            date(1974, 5, 2),
+            M,
+            "Menuisier",
+            "Villeurbanne",
+        ),
         p("Camille", "Petit", date(2018, 1, 30), F, "", "Lyon"),
-        p("Nathalie", "Roux", date(1965, 9, 8), F, "Retraitée", "Caluire"),
+        p(
+            "Nathalie",
+            "Roux",
+            date(1965, 9, 8),
+            F,
+            "Retraitée",
+            "Caluire",
+        ),
         p("Thomas", "Girard", date(1999, 7, 21), M, "Cycliste", "Lyon"),
         p("Inès", "Moreau", date(1981, 4, 17), F, "Infirmière", "Bron"),
         p("Julien", "Fournier", date(1987, 12, 3), M, "", "Lyon"),
-        p("Sophie", "Lambert", date(1956, 2, 25), F, "Retraitée", "Écully"),
+        p(
+            "Sophie",
+            "Lambert",
+            date(1956, 2, 25),
+            F,
+            "Retraitée",
+            "Écully",
+        ),
     ]
 }
 
@@ -282,7 +313,10 @@ mod tests {
 
     #[test]
     fn initiales() {
-        assert_eq!(Patient::new("martin", "léa", d(1992, 3, 12)).initials(), "LM");
+        assert_eq!(
+            Patient::new("martin", "léa", d(1992, 3, 12)).initials(),
+            "LM"
+        );
     }
 
     #[test]

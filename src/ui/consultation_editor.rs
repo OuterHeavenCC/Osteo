@@ -49,7 +49,13 @@ impl ConsultationEditor {
         let show_spheres = TextField::SPHERES
             .iter()
             .any(|&f| !consultation.text(f).is_empty());
-        Self { consultation, contents, show_spheres, dirty: false, last_saved: None }
+        Self {
+            consultation,
+            contents,
+            show_spheres,
+            dirty: false,
+            last_saved: None,
+        }
     }
 
     pub fn id(&self) -> Option<i64> {
@@ -131,11 +137,14 @@ pub fn view<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'
             .size(12)
             .font(SEMIBOLD)
             .color(c.muted),
-            text_input("Motif de consultation (ex. lombalgie aiguë)", &consultation.reason)
-                .on_input_maybe((!closed).then_some(EditorMessage::ReasonChanged))
-                .size(18)
-                .padding([8, 10])
-                .style(style::input(c)),
+            text_input(
+                "Motif de consultation (ex. lombalgie aiguë)",
+                &consultation.reason
+            )
+            .on_input_maybe((!closed).then_some(EditorMessage::ReasonChanged))
+            .size(18)
+            .padding([8, 10])
+            .style(style::input(c)),
         ]
         .spacing(6)
         .width(Length::Fill),
@@ -170,7 +179,9 @@ pub fn view<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'
     if editor.show_spheres {
         // Les six sphères, deux par ligne.
         let rows = TextField::SPHERES.chunks(2).map(|pair| {
-            Row::with_children(pair.iter().map(|&f| field(f))).spacing(16).into()
+            Row::with_children(pair.iter().map(|&f| field(f)))
+                .spacing(16)
+                .into()
         });
         body = body.push(Column::with_children(rows).spacing(16));
     }
@@ -230,9 +241,13 @@ fn footer<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'a,
         ]
     };
 
-    row![text(status).size(13).color(c.muted), space::horizontal(), action]
-        .align_y(Alignment::Center)
-        .into()
+    row![
+        text(status).size(13).color(c.muted),
+        space::horizontal(),
+        action
+    ]
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// La colonne chronologique des consultations du patient.
@@ -254,14 +269,23 @@ pub fn timeline<'a, M: Clone + 'a>(
         } else {
             consultation.reason.clone()
         };
-        let mut line = row![text(consultation.date.format("%d/%m/%Y").to_string()).font(SEMIBOLD).color(c.text)]
-            .spacing(8)
-            .align_y(Alignment::Center);
+        let mut line = row![
+            text(consultation.date.format("%d/%m/%Y").to_string())
+                .font(SEMIBOLD)
+                .color(c.text)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
         if !consultation.is_closed() {
             line = line.push(
-                container(text("En cours").size(11).font(SEMIBOLD).color(c.accent_text))
-                    .padding([2, 6])
-                    .style(style::tag(c, c.accent_soft)),
+                container(
+                    text("En cours")
+                        .size(11)
+                        .font(SEMIBOLD)
+                        .color(c.accent_text),
+                )
+                .padding([2, 6])
+                .style(style::tag(c, c.accent_soft)),
             );
         }
         let mut details = column![line, text(reason).size(13).color(c.muted)].spacing(2);
@@ -295,7 +319,10 @@ pub fn timeline<'a, M: Clone + 'a>(
 pub fn empty<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
     container(
         column![
-            text("Aucune consultation").size(16).font(BOLD).color(c.text),
+            text("Aucune consultation")
+                .size(16)
+                .font(BOLD)
+                .color(c.text),
             text("Créez la première avec « Nouvelle consultation ».").color(c.muted),
         ]
         .spacing(6),

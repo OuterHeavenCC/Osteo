@@ -83,7 +83,12 @@ pub fn view<'a>(c: &'static Colors, form: &'a HistoryForm) -> Element<'a, Histor
     .align_y(Alignment::Center);
 
     iced::widget::container(
-        column![text("Antécédents").size(16).font(BOLD).color(c.text), fields, actions].spacing(16),
+        column![
+            text("Antécédents").size(16).font(BOLD).color(c.text),
+            fields,
+            actions
+        ]
+        .spacing(16),
     )
     .padding([18, 22])
     .width(Length::Fill)

@@ -23,7 +23,8 @@ pub struct NewInvoice {
 /// `cancelled_by` n'est pas une colonne : on le calcule (l'avoir éventuel qui
 /// référence cette facture). Ainsi une facture n'a jamais à être modifiée
 /// quand on l'annule.
-const SELECT: &str = "SELECT i.*, (SELECT c.id FROM invoices c WHERE c.cancels = i.id) AS cancelled_by
+const SELECT: &str =
+    "SELECT i.*, (SELECT c.id FROM invoices c WHERE c.cancels = i.id) AS cancelled_by
                       FROM invoices i";
 
 fn from_row(row: &Row) -> rusqlite::Result<Invoice> {
@@ -102,20 +103,30 @@ fn insert(
 impl Db {
     /// Toutes les factures et avoirs, du plus récent au plus ancien.
     pub fn invoices(&self) -> Result<Vec<Invoice>> {
-        let mut stmt = self.conn.prepare(&format!("{SELECT} ORDER BY i.year DESC, i.sequence DESC"))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SELECT} ORDER BY i.year DESC, i.sequence DESC"))?;
         stmt.query_map([], from_row)?.collect()
     }
 
     pub fn invoice(&self, id: i64) -> Result<Invoice> {
-        self.conn.query_row(&format!("{SELECT} WHERE i.id = ?1"), [id], from_row)
+        self.conn
+            .query_row(&format!("{SELECT} WHERE i.id = ?1"), [id], from_row)
     }
 
     /// Émet une facture. `start` : numéro de reprise (voir `Profile`).
-    pub fn issue_invoice(&mut self, new: &NewInvoice, date: NaiveDateTime, start: i64) -> Result<Invoice> {
+    pub fn issue_invoice(
+        &mut self,
+        new: &NewInvoice,
+        date: NaiveDateTime,
+        start: i64,
+    ) -> Result<Invoice> {
         // Transaction « IMMEDIATE » : on verrouille la base en écriture dès le
         // début, pour que deux émissions simultanées ne prennent jamais le même
         // numéro (utile le jour où plusieurs postes partageront la base).
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = insert(&tx, InvoiceKind::Invoice, truncate(date), new, None, start)?;
         tx.commit()?;
         self.invoice(id)
@@ -137,14 +148,28 @@ impl Db {
             paid_on: None,
             snapshot: original.snapshot.clone(),
         };
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let credit_id = insert(&tx, InvoiceKind::CreditNote, truncate(date), &credit, Some(id), 1)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let credit_id = insert(
+            &tx,
+            InvoiceKind::CreditNote,
+            truncate(date),
+            &credit,
+            Some(id),
+            1,
+        )?;
         tx.commit()?;
         self.invoice(credit_id)
     }
 
     /// Enregistre (ou annule) le règlement d'une facture.
-    pub fn set_payment(&self, id: i64, method: PaymentMethod, paid_on: Option<NaiveDate>) -> Result<()> {
+    pub fn set_payment(
+        &self,
+        id: i64,
+        method: PaymentMethod,
+        paid_on: Option<NaiveDate>,
+    ) -> Result<()> {
         self.conn.execute(
             "UPDATE invoices SET payment_method = ?1, paid_on = ?2 WHERE id = ?3",
             params![method.code(), paid_on, id],
@@ -166,14 +191,23 @@ mod tests {
     use crate::model::invoice::{Issuer, PatientSnapshot};
 
     fn at(y: i32, m: u32, d: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(10, 0, 0).unwrap()
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
     }
 
     fn setup() -> (Db, NewInvoice) {
         let db = Db::open_in_memory().unwrap();
-        let p = Patient::new("Martin", "Léa", NaiveDate::from_ymd_opt(1992, 3, 12).unwrap());
+        let p = Patient::new(
+            "Martin",
+            "Léa",
+            NaiveDate::from_ymd_opt(1992, 3, 12).unwrap(),
+        );
         let patient_id = db.insert_patient(&p).unwrap();
-        let practitioner_id = db.insert_practitioner(&Practitioner::new("Camille", "Dupont"), "motdepasse").unwrap();
+        let practitioner_id = db
+            .insert_practitioner(&Practitioner::new("Camille", "Dupont"), "motdepasse")
+            .unwrap();
         let new = NewInvoice {
             practitioner_id,
             cabinet_id: None,
@@ -217,13 +251,26 @@ mod tests {
     fn annulation_par_avoir() {
         let (mut db, new) = setup();
         let facture = db.issue_invoice(&new, at(2026, 3, 1), 1).unwrap();
-        let avoir = db.cancel_invoice(facture.id.unwrap(), at(2026, 3, 2)).unwrap();
+        let avoir = db
+            .cancel_invoice(facture.id.unwrap(), at(2026, 3, 2))
+            .unwrap();
 
-        assert_eq!(avoir.number(), "2026-0002", "l'avoir prend le numéro suivant");
+        assert_eq!(
+            avoir.number(),
+            "2026-0002",
+            "l'avoir prend le numéro suivant"
+        );
         assert_eq!(avoir.amount, Amount(-6000));
         assert_eq!(avoir.cancels, facture.id);
-        assert_eq!(db.invoice(facture.id.unwrap()).unwrap().cancelled_by, avoir.id);
-        assert!(db.cancel_invoice(facture.id.unwrap(), at(2026, 3, 3)).is_err(), "pas deux fois");
+        assert_eq!(
+            db.invoice(facture.id.unwrap()).unwrap().cancelled_by,
+            avoir.id
+        );
+        assert!(
+            db.cancel_invoice(facture.id.unwrap(), at(2026, 3, 3))
+                .is_err(),
+            "pas deux fois"
+        );
     }
 
     #[test]
@@ -231,11 +278,20 @@ mod tests {
         let (mut db, new) = setup();
         let f = db.issue_invoice(&new, at(2026, 3, 1), 1).unwrap();
         let id = f.id.unwrap();
-        assert!(db.conn.execute("UPDATE invoices SET amount_cents = 1 WHERE id = ?1", [id]).is_err());
-        assert!(db.conn.execute("DELETE FROM invoices WHERE id = ?1", [id]).is_err());
+        assert!(
+            db.conn
+                .execute("UPDATE invoices SET amount_cents = 1 WHERE id = ?1", [id])
+                .is_err()
+        );
+        assert!(
+            db.conn
+                .execute("DELETE FROM invoices WHERE id = ?1", [id])
+                .is_err()
+        );
         // Le règlement, lui, peut être saisi après coup.
         let today = NaiveDate::from_ymd_opt(2026, 3, 5).unwrap();
-        db.set_payment(id, PaymentMethod::Check, Some(today)).unwrap();
+        db.set_payment(id, PaymentMethod::Check, Some(today))
+            .unwrap();
         assert_eq!(db.invoice(id).unwrap().paid_on, Some(today));
     }
 
@@ -246,6 +302,13 @@ mod tests {
         let mut p = db.patients().unwrap().remove(0);
         p.address_city = "Marseille".into();
         db.update_patient(&p).unwrap();
-        assert_eq!(db.invoice(f.id.unwrap()).unwrap().snapshot.patient.address_city, "");
+        assert_eq!(
+            db.invoice(f.id.unwrap())
+                .unwrap()
+                .snapshot
+                .patient
+                .address_city,
+            ""
+        );
     }
 }

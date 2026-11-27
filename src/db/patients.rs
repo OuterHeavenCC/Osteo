@@ -181,7 +181,11 @@ mod tests {
     #[test]
     fn insertion_lecture_modification() {
         let db = Db::open_in_memory().unwrap();
-        let mut p = Patient::new("Martin", "Léa", NaiveDate::from_ymd_opt(1992, 3, 12).unwrap());
+        let mut p = Patient::new(
+            "Martin",
+            "Léa",
+            NaiveDate::from_ymd_opt(1992, 3, 12).unwrap(),
+        );
         p.sex = Some(Sex::Female);
 
         let id = db.insert_patient(&p).unwrap();
@@ -200,7 +204,12 @@ mod tests {
     fn tri_par_nom_sans_casse() {
         let mut db = Db::open_in_memory().unwrap();
         db.insert_demo_patients().unwrap();
-        let noms: Vec<String> = db.patients().unwrap().into_iter().map(|p| p.family_name).collect();
+        let noms: Vec<String> = db
+            .patients()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.family_name)
+            .collect();
         let mut tries = noms.clone();
         tries.sort_by_key(|n| n.to_lowercase());
         assert_eq!(noms, tries);

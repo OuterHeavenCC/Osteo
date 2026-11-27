@@ -8,7 +8,9 @@
 
 use std::collections::HashSet;
 
-use iced::widget::{Column, button, column, container, image, pick_list, row, scrollable, space, text, text_input};
+use iced::widget::{
+    Column, button, column, container, image, pick_list, row, scrollable, space, text, text_input,
+};
 use iced::{Alignment, ContentFit, Element, Length};
 
 use super::auth::CabinetChoice;
@@ -53,12 +55,17 @@ impl Field {
             | Field::ProfessionalId
             | Field::Email => Section::Identity,
             Field::Footer | Field::StartNumber => Section::Invoicing,
-            Field::CurrentPassword | Field::NewPassword | Field::ConfirmPassword => Section::Password,
+            Field::CurrentPassword | Field::NewPassword | Field::ConfirmPassword => {
+                Section::Password
+            }
         }
     }
 
     fn is_secret(self) -> bool {
-        matches!(self, Field::CurrentPassword | Field::NewPassword | Field::ConfirmPassword)
+        matches!(
+            self,
+            Field::CurrentPassword | Field::NewPassword | Field::ConfirmPassword
+        )
     }
 }
 
@@ -141,7 +148,11 @@ impl ProfileForm {
                 .profile
                 .rates
                 .iter()
-                .map(|r| RateInput { name: r.name.clone(), label: r.label.clone(), amount: r.amount.to_input() })
+                .map(|r| RateInput {
+                    name: r.name.clone(),
+                    label: r.label.clone(),
+                    amount: r.amount.to_input(),
+                })
                 .collect(),
             default_rate: p.profile.default_rate,
             start_number: p.profile.invoice_start_number.to_string(),
@@ -215,7 +226,11 @@ impl ProfileForm {
                 Section::Rates
             }
             ProfileMessage::AddRate => {
-                self.rates.push(RateInput { name: String::new(), label: Rate::standard().label, amount: String::new() });
+                self.rates.push(RateInput {
+                    name: String::new(),
+                    label: Rate::standard().label,
+                    amount: String::new(),
+                });
                 Section::Rates
             }
             ProfileMessage::RemoveRate(index) => {
@@ -321,17 +336,30 @@ fn validate_rates(inputs: &[RateInput]) -> Result<Vec<Rate>, String> {
         if name.is_empty() {
             return Err(format!("Tarif n° {} : le nom est obligatoire.", i + 1));
         }
-        if rates.iter().any(|r| r.name.to_lowercase() == name.to_lowercase()) {
-            return Err(format!("Deux tarifs s'appellent « {name} » : les noms doivent être différents."));
+        if rates
+            .iter()
+            .any(|r| r.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(format!(
+                "Deux tarifs s'appellent « {name} » : les noms doivent être différents."
+            ));
         }
         let label = input.label.trim().to_string();
         if label.is_empty() {
-            return Err(format!("Tarif « {name} » : la désignation sur la facture est obligatoire."));
+            return Err(format!(
+                "Tarif « {name} » : la désignation sur la facture est obligatoire."
+            ));
         }
         let amount = Amount::parse(&input.amount)
             .filter(|a| a.cents() > 0)
-            .ok_or(format!("Tarif « {name} » : montant invalide (exemple : 60 ou 55,50)."))?;
-        rates.push(Rate { name, label, amount });
+            .ok_or(format!(
+                "Tarif « {name} » : montant invalide (exemple : 60 ou 55,50)."
+            ))?;
+        rates.push(Rate {
+            name,
+            label,
+            amount,
+        });
     }
     if rates.is_empty() {
         return Err("Il faut au moins un tarif.".into());
@@ -352,20 +380,25 @@ pub struct ProfileStatus<'a> {
     pub has_password: bool,
 }
 
-pub fn view<'a>(c: &'static Colors, form: &'a ProfileForm, status: ProfileStatus<'a>) -> Element<'a, ProfileMessage> {
-    let input = |field: Field, label: &'a str, placeholder: &'a str| -> Element<'a, ProfileMessage> {
-        column![
-            text(label).size(13).font(SEMIBOLD).color(c.text),
-            text_input(placeholder, form.value(field))
-                .secure(field.is_secret())
-                .on_input(move |v| ProfileMessage::Changed(field, v))
-                .padding([10, 12])
-                .style(style::input(c)),
-        ]
-        .spacing(6)
-        .width(Length::Fill)
-        .into()
-    };
+pub fn view<'a>(
+    c: &'static Colors,
+    form: &'a ProfileForm,
+    status: ProfileStatus<'a>,
+) -> Element<'a, ProfileMessage> {
+    let input =
+        |field: Field, label: &'a str, placeholder: &'a str| -> Element<'a, ProfileMessage> {
+            column![
+                text(label).size(13).font(SEMIBOLD).color(c.text),
+                text_input(placeholder, form.value(field))
+                    .secure(field.is_secret())
+                    .on_input(move |v| ProfileMessage::Changed(field, v))
+                    .padding([10, 12])
+                    .style(style::input(c)),
+            ]
+            .spacing(6)
+            .width(Length::Fill)
+            .into()
+        };
 
     let identity = card(
         c,
@@ -373,10 +406,18 @@ pub fn view<'a>(c: &'static Colors, form: &'a ProfileForm, status: ProfileStatus
         Some(Section::Identity),
         "Identité",
         column![
-            row![input(Field::FirstName, "Prénom", ""), input(Field::FamilyName, "Nom *", "")].spacing(16),
+            row![
+                input(Field::FirstName, "Prénom", ""),
+                input(Field::FamilyName, "Nom *", "")
+            ]
+            .spacing(16),
             input(Field::Title, "Titre", "Ostéopathe D.O."),
             row![
-                input(Field::ProfessionalIdLabel, "Libellé de l'identifiant", "N° ADELI"),
+                input(
+                    Field::ProfessionalIdLabel,
+                    "Libellé de l'identifiant",
+                    "N° ADELI"
+                ),
                 input(Field::ProfessionalId, "Identifiant professionnel *", ""),
             ]
             .spacing(16),
@@ -412,7 +453,11 @@ pub fn view<'a>(c: &'static Colors, form: &'a ProfileForm, status: ProfileStatus
             "Mot de passe",
             fields.push(
                 row![
-                    input(Field::NewPassword, "Nouveau mot de passe", "8 caractères minimum"),
+                    input(
+                        Field::NewPassword,
+                        "Nouveau mot de passe",
+                        "8 caractères minimum"
+                    ),
                     input(Field::ConfirmPassword, "Confirmation", ""),
                 ]
                 .spacing(16),
@@ -420,7 +465,11 @@ pub fn view<'a>(c: &'static Colors, form: &'a ProfileForm, status: ProfileStatus
         )
     };
 
-    let selected = status.cabinets.iter().find(|ch| Some(ch.id) == status.default_cabinet).cloned();
+    let selected = status
+        .cabinets
+        .iter()
+        .find(|ch| Some(ch.id) == status.default_cabinet)
+        .cloned();
     let preferences = card(
         c,
         form,
@@ -429,26 +478,39 @@ pub fn view<'a>(c: &'static Colors, form: &'a ProfileForm, status: ProfileStatus
         column![
             row![
                 text("Thème").font(SEMIBOLD).color(c.text).width(160),
-                pick_list(&ThemeName::ALL[..], Some(status.theme), ProfileMessage::ThemePicked)
-                    .padding([10, 12])
-                    .width(260)
-                    .style(style::dropdown(c))
-                    .menu_style(style::dropdown_menu(c)),
+                pick_list(
+                    &ThemeName::ALL[..],
+                    Some(status.theme),
+                    ProfileMessage::ThemePicked
+                )
+                .padding([10, 12])
+                .width(260)
+                .style(style::dropdown(c))
+                .menu_style(style::dropdown_menu(c)),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
             row![
-                text("Cabinet par défaut").font(SEMIBOLD).color(c.text).width(160),
-                pick_list(status.cabinets.clone(), selected, ProfileMessage::DefaultCabinetPicked)
-                    .placeholder("Aucun")
-                    .padding([10, 12])
-                    .width(260)
-                    .style(style::dropdown(c))
-                    .menu_style(style::dropdown_menu(c)),
+                text("Cabinet par défaut")
+                    .font(SEMIBOLD)
+                    .color(c.text)
+                    .width(160),
+                pick_list(
+                    status.cabinets.clone(),
+                    selected,
+                    ProfileMessage::DefaultCabinetPicked
+                )
+                .placeholder("Aucun")
+                .padding([10, 12])
+                .width(260)
+                .style(style::dropdown(c))
+                .menu_style(style::dropdown_menu(c)),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
-            text("Appliqués immédiatement. Le cabinet par défaut est proposé à la connexion.").size(12).color(c.muted),
+            text("Appliqués immédiatement. Le cabinet par défaut est proposé à la connexion.")
+                .size(12)
+                .color(c.muted),
         ]
         .spacing(14),
     );
@@ -477,9 +539,21 @@ pub fn view<'a>(c: &'static Colors, form: &'a ProfileForm, status: ProfileStatus
 
 fn rates_card<'a>(c: &'static Colors, form: &'a ProfileForm) -> Element<'a, ProfileMessage> {
     let header = row![
-        text("Nom").size(12).font(SEMIBOLD).color(c.muted).width(170),
-        text("Désignation sur la facture").size(12).font(SEMIBOLD).color(c.muted).width(Length::Fill),
-        text("Montant (€)").size(12).font(SEMIBOLD).color(c.muted).width(100),
+        text("Nom")
+            .size(12)
+            .font(SEMIBOLD)
+            .color(c.muted)
+            .width(170),
+        text("Désignation sur la facture")
+            .size(12)
+            .font(SEMIBOLD)
+            .color(c.muted)
+            .width(Length::Fill),
+        text("Montant (€)")
+            .size(12)
+            .font(SEMIBOLD)
+            .color(c.muted)
+            .width(100),
         space().width(232),
     ]
     .spacing(10);
@@ -497,11 +571,18 @@ fn rates_card<'a>(c: &'static Colors, form: &'a ProfileForm) -> Element<'a, Prof
             field(&rate.name, "Enfant", RateField::Name).width(170),
             field(&rate.label, "Consultation d'ostéopathie", RateField::Label).width(Length::Fill),
             field(&rate.amount, "50", RateField::Amount).width(100),
-            button(text(if is_default { "★ Par défaut" } else { "☆ Par défaut" }).size(13))
-                .padding([8, 10])
-                .width(122)
-                .style(style::choice(c, is_default))
-                .on_press(ProfileMessage::SetDefaultRate(index)),
+            button(
+                text(if is_default {
+                    "★ Par défaut"
+                } else {
+                    "☆ Par défaut"
+                })
+                .size(13)
+            )
+            .padding([8, 10])
+            .width(122)
+            .style(style::choice(c, is_default))
+            .on_press(ProfileMessage::SetDefaultRate(index)),
             button(text("Supprimer").size(13))
                 .padding([8, 10])
                 .width(100)
@@ -537,9 +618,11 @@ fn rates_card<'a>(c: &'static Colors, form: &'a ProfileForm) -> Element<'a, Prof
 fn visuals_card<'a>(c: &'static Colors, status: &ProfileStatus<'a>) -> Element<'a, ProfileMessage> {
     let slot = |slot: Slot, current: Option<&'a ImagePreview>| -> Element<'a, ProfileMessage> {
         let preview: Element<'a, ProfileMessage> = match current {
-            Some(ImagePreview::Picture(handle)) => {
-                image(handle.clone()).content_fit(ContentFit::Contain).width(Length::Fill).height(Length::Fill).into()
-            }
+            Some(ImagePreview::Picture(handle)) => image(handle.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
             Some(ImagePreview::Pdf) => text("Document PDF\n(visible dans l'aperçu de facture)")
                 .size(13)
                 .color(c.muted)
@@ -548,10 +631,17 @@ fn visuals_card<'a>(c: &'static Colors, status: &ProfileStatus<'a>) -> Element<'
             None => text("Aucun").color(c.muted).into(),
         };
         let mut actions = row![
-            button(text(if current.is_some() { "Remplacer…" } else { "Importer…" }).font(SEMIBOLD))
-                .padding([8, 14])
-                .style(style::secondary_button(c))
-                .on_press(ProfileMessage::PickImage(slot)),
+            button(
+                text(if current.is_some() {
+                    "Remplacer…"
+                } else {
+                    "Importer…"
+                })
+                .font(SEMIBOLD)
+            )
+            .padding([8, 14])
+            .style(style::secondary_button(c))
+            .on_press(ProfileMessage::PickImage(slot)),
         ]
         .spacing(8);
         if current.is_some() {
@@ -564,7 +654,11 @@ fn visuals_card<'a>(c: &'static Colors, status: &ProfileStatus<'a>) -> Element<'
         }
         column![
             text(slot.label()).font(SEMIBOLD).color(c.text),
-            container(preview).center(Length::Fill).height(140).padding(8).style(style::filled(c.surface_alt)),
+            container(preview)
+                .center(Length::Fill)
+                .height(140)
+                .padding(8)
+                .style(style::filled(c.surface_alt)),
             actions,
         ]
         .spacing(10)
@@ -603,22 +697,45 @@ fn card<'a>(
     title: &'a str,
     content: impl Into<Element<'a, ProfileMessage>>,
 ) -> Element<'a, ProfileMessage> {
-    let mut col = column![text(title).size(16).font(BOLD).color(c.text), content.into()].spacing(16);
+    let mut col = column![
+        text(title).size(16).font(BOLD).color(c.text),
+        content.into()
+    ]
+    .spacing(16);
     if let Some(section) = section {
         col = col.push(super::hline(c)).push(save_bar(c, form, section));
     }
-    container(col).padding([18, 22]).width(Length::Fill).style(style::card(c)).into()
+    container(col)
+        .padding([18, 22])
+        .width(Length::Fill)
+        .style(style::card(c))
+        .into()
 }
 
-fn save_bar<'a>(c: &'static Colors, form: &'a ProfileForm, section: Section) -> Element<'a, ProfileMessage> {
+fn save_bar<'a>(
+    c: &'static Colors,
+    form: &'a ProfileForm,
+    section: Section,
+) -> Element<'a, ProfileMessage> {
     let dirty = form.dirty.contains(&section);
     let status: Element<'a, ProfileMessage> = match &form.error {
-        Some((s, message)) if *s == section => text(message.as_str()).size(13).color(c.danger).into(),
-        _ if dirty => text("Modifications non enregistrées").size(13).color(c.muted).into(),
-        _ if form.saved == Some(section) => text("✓ Enregistré").size(13).color(c.accent_text).into(),
+        Some((s, message)) if *s == section => {
+            text(message.as_str()).size(13).color(c.danger).into()
+        }
+        _ if dirty => text("Modifications non enregistrées")
+            .size(13)
+            .color(c.muted)
+            .into(),
+        _ if form.saved == Some(section) => {
+            text("✓ Enregistré").size(13).color(c.accent_text).into()
+        }
         _ => space().into(),
     };
-    let label = if section == Section::Password { "Changer le mot de passe" } else { "Enregistrer" };
+    let label = if section == Section::Password {
+        "Changer le mot de passe"
+    } else {
+        "Enregistrer"
+    };
     row![
         container(status).width(Length::Fill),
         button(text(label).font(SEMIBOLD))
@@ -639,7 +756,11 @@ mod tests {
         f.update(ProfileMessage::AddRate);
         let i = f.rates.len() - 1;
         f.update(ProfileMessage::RateChanged(i, RateField::Name, name.into()));
-        f.update(ProfileMessage::RateChanged(i, RateField::Amount, amount.into()));
+        f.update(ProfileMessage::RateChanged(
+            i,
+            RateField::Amount,
+            amount.into(),
+        ));
     }
 
     fn practitioner() -> Practitioner {
@@ -665,10 +786,24 @@ mod tests {
         add(&mut f, "Sport", "50");
         f.update(ProfileMessage::SetDefaultRate(2));
         f.update(ProfileMessage::RemoveRate(0));
-        assert_eq!(f.save(Section::Rates, &practitioner()).unwrap().profile.default_rate().name, "Sport");
+        assert_eq!(
+            f.save(Section::Rates, &practitioner())
+                .unwrap()
+                .profile
+                .default_rate()
+                .name,
+            "Sport"
+        );
         f.update(ProfileMessage::RemoveRate(1));
         f.update(ProfileMessage::RemoveRate(0)); // refusé : c'est le dernier
-        assert_eq!(f.save(Section::Rates, &practitioner()).unwrap().profile.rates.len(), 1);
+        assert_eq!(
+            f.save(Section::Rates, &practitioner())
+                .unwrap()
+                .profile
+                .rates
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -684,11 +819,17 @@ mod tests {
         let current = practitioner();
         let mut f = ProfileForm::new(&current);
         f.update(ProfileMessage::Changed(Field::ProfessionalId, "123".into()));
-        f.update(ProfileMessage::Changed(Field::Footer, "Autre mention".into()));
+        f.update(ProfileMessage::Changed(
+            Field::Footer,
+            "Autre mention".into(),
+        ));
         let saved = f.save(Section::Identity, &current).unwrap();
         f.mark_saved(Section::Identity);
         assert_eq!(saved.profile.professional_id, "123");
-        assert_ne!(saved.profile.invoice_footer, "Autre mention", "carte Facturation pas enregistrée");
+        assert_ne!(
+            saved.profile.invoice_footer, "Autre mention",
+            "carte Facturation pas enregistrée"
+        );
         assert!(f.has_unsaved_changes());
     }
 
@@ -696,12 +837,25 @@ mod tests {
     fn changement_de_mot_de_passe_controle() {
         let mut f = ProfileForm::new(&practitioner());
         f.update(ProfileMessage::Changed(Field::NewPassword, "court".into()));
-        f.update(ProfileMessage::Changed(Field::ConfirmPassword, "court".into()));
+        f.update(ProfileMessage::Changed(
+            Field::ConfirmPassword,
+            "court".into(),
+        ));
         assert!(f.password_change().is_none());
-        f.update(ProfileMessage::Changed(Field::NewPassword, "assez long".into()));
-        f.update(ProfileMessage::Changed(Field::ConfirmPassword, "assez long".into()));
+        f.update(ProfileMessage::Changed(
+            Field::NewPassword,
+            "assez long".into(),
+        ));
+        f.update(ProfileMessage::Changed(
+            Field::ConfirmPassword,
+            "assez long".into(),
+        ));
         assert!(f.password_change().is_some());
         f.mark_saved(Section::Password);
-        assert_eq!(f.value(Field::NewPassword), "", "les mots de passe saisis sont effacés");
+        assert_eq!(
+            f.value(Field::NewPassword),
+            "",
+            "les mots de passe saisis sont effacés"
+        );
     }
 }

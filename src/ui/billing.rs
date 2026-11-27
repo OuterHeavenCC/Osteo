@@ -4,9 +4,9 @@ use iced::widget::{Row, button, checkbox, column, container, row, space, text, t
 use iced::{Alignment, Element, Length};
 
 use super::style;
+use crate::model::Amount;
 use crate::model::Invoice;
 use crate::model::invoice::PaymentMethod;
-use crate::model::Amount;
 use crate::model::practitioner::{Profile, Rate};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
@@ -108,7 +108,9 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
     let content: Element<'a, BillingMessage> = match billing {
         Billing::Invoiced(invoice) => row![
             column![
-                text(format!("Facture n° {}", invoice.number())).font(SEMIBOLD).color(c.text),
+                text(format!("Facture n° {}", invoice.number()))
+                    .font(SEMIBOLD)
+                    .color(c.text),
                 text(format!(
                     "{} · {} · {}",
                     invoice.amount,
@@ -129,9 +131,12 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
         .into(),
 
         Billing::MissingSettings(missing) => row![
-            text(format!("Pour facturer, complétez les paramètres : {}.", missing.join(", ")))
-                .color(c.muted)
-                .width(Length::Fill),
+            text(format!(
+                "Pour facturer, complétez les paramètres : {}.",
+                missing.join(", ")
+            ))
+            .color(c.muted)
+            .width(Length::Fill),
             button(text("Compléter").font(SEMIBOLD))
                 .padding([8, 14])
                 .style(style::secondary_button(c))
@@ -155,19 +160,32 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
         Billing::Draft(draft, rates) => draft_view(c, draft, rates),
     };
 
-    container(column![text("Facturation").size(16).font(BOLD).color(c.text), content].spacing(14))
-        .padding([18, 22])
-        .width(Length::Fill)
-        .style(style::card(c))
-        .into()
+    container(
+        column![
+            text("Facturation").size(16).font(BOLD).color(c.text),
+            content
+        ]
+        .spacing(14),
+    )
+    .padding([18, 22])
+    .width(Length::Fill)
+    .style(style::card(c))
+    .into()
 }
 
-fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft, rates: &'a [Rate]) -> Element<'a, BillingMessage> {
+fn draft_view<'a>(
+    c: &'static Colors,
+    draft: &'a InvoiceDraft,
+    rates: &'a [Rate],
+) -> Element<'a, BillingMessage> {
     // Un bouton par tarif ; `.wrap()` passe à la ligne s'il y en a beaucoup.
     let presets = Row::with_children(rates.iter().enumerate().map(|(index, rate)| {
         button(text(format!("{} · {}", rate.name, rate.amount)).size(13))
             .padding([8, 12])
-            .style(style::choice(c, draft.rate.as_deref() == Some(rate.name.as_str())))
+            .style(style::choice(
+                c,
+                draft.rate.as_deref() == Some(rate.name.as_str()),
+            ))
             .on_press(BillingMessage::RatePicked(index))
             .into()
     }))
@@ -188,7 +206,10 @@ fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft, rates: &'a [Rate]
         column![text("Tarif").size(13).font(SEMIBOLD).color(c.text), presets].spacing(6),
         row![
             column![
-                text("Désignation sur la facture").size(13).font(SEMIBOLD).color(c.text),
+                text("Désignation sur la facture")
+                    .size(13)
+                    .font(SEMIBOLD)
+                    .color(c.text),
                 text_input("Consultation d'ostéopathie", &draft.label)
                     .on_input(BillingMessage::LabelChanged)
                     .padding([10, 12])
@@ -207,7 +228,14 @@ fn draft_view<'a>(c: &'static Colors, draft: &'a InvoiceDraft, rates: &'a [Rate]
             .spacing(6),
         ]
         .spacing(16),
-        column![text("Moyen de paiement").size(13).font(SEMIBOLD).color(c.text), methods].spacing(6),
+        column![
+            text("Moyen de paiement")
+                .size(13)
+                .font(SEMIBOLD)
+                .color(c.text),
+            methods
+        ]
+        .spacing(6),
         checkbox(draft.paid)
             .label("Réglée aujourd'hui")
             .on_toggle(BillingMessage::PaidToggled),
@@ -247,7 +275,11 @@ mod tests {
         Profile {
             rates: vec![
                 Rate::standard(),
-                Rate { name: "Enfant".into(), label: "Consultation enfant".into(), amount: Amount(5000) },
+                Rate {
+                    name: "Enfant".into(),
+                    label: "Consultation enfant".into(),
+                    amount: Amount(5000),
+                },
             ],
             default_rate: 0,
             ..Profile::default()

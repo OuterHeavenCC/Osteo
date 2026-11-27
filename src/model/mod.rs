@@ -10,10 +10,10 @@ pub mod patient;
 pub mod practitioner;
 pub mod settings;
 
+pub use cabinet::Cabinet;
 pub use consultation::Consultation;
 pub use invoice::Invoice;
 pub use money::Amount;
-pub use cabinet::Cabinet;
 pub use patient::Patient;
 pub use practitioner::Practitioner;
 pub use settings::Settings;

@@ -19,18 +19,24 @@ fn json(cabinet: &Cabinet) -> String {
 
 impl Db {
     pub fn cabinets(&self) -> Result<Vec<Cabinet>> {
-        let mut stmt = self.conn.prepare("SELECT id, data FROM cabinets ORDER BY id")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, data FROM cabinets ORDER BY id")?;
         stmt.query_map([], from_row)?.collect()
     }
 
     pub fn insert_cabinet(&self, cabinet: &Cabinet) -> Result<i64> {
-        self.conn.execute("INSERT INTO cabinets (data) VALUES (?1)", [json(cabinet)])?;
+        self.conn
+            .execute("INSERT INTO cabinets (data) VALUES (?1)", [json(cabinet)])?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn update_cabinet(&self, cabinet: &Cabinet) -> Result<()> {
         let id = cabinet.id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        self.conn.execute("UPDATE cabinets SET data = ?1 WHERE id = ?2", params![json(cabinet), id])?;
+        self.conn.execute(
+            "UPDATE cabinets SET data = ?1 WHERE id = ?2",
+            params![json(cabinet), id],
+        )?;
         Ok(())
     }
 
@@ -41,7 +47,11 @@ impl Db {
              WHERE practitioner_id = ?1 ORDER BY cabinet_id",
         )?;
         stmt.query_map([practitioner_id], |r| {
-            Ok(Membership { practitioner_id: r.get(0)?, cabinet_id: r.get(1)?, siret: r.get(2)? })
+            Ok(Membership {
+                practitioner_id: r.get(0)?,
+                cabinet_id: r.get(1)?,
+                siret: r.get(2)?,
+            })
         })?
         .collect()
     }
@@ -65,8 +75,14 @@ mod tests {
     #[test]
     fn cabinets_et_rattachements() {
         let db = Db::open_in_memory().unwrap();
-        let pid = db.insert_practitioner(&Practitioner::new("A", "B"), "motdepasse").unwrap();
-        let mut c = Cabinet { name: "Bellecour".into(), address_city: "Lyon".into(), ..Cabinet::default() };
+        let pid = db
+            .insert_practitioner(&Practitioner::new("A", "B"), "motdepasse")
+            .unwrap();
+        let mut c = Cabinet {
+            name: "Bellecour".into(),
+            address_city: "Lyon".into(),
+            ..Cabinet::default()
+        };
         let cid = db.insert_cabinet(&c).unwrap();
         c.id = Some(cid);
         c.phone = "04 00 00 00 00".into();

@@ -39,7 +39,11 @@ impl Amount {
         }
         let euros: i64 = euros.parse().ok()?;
         // « 60,5 » signifie 60,50 : on complète à deux chiffres.
-        let cents: i64 = if cents.is_empty() { 0 } else { format!("{cents:0<2}").parse().ok()? };
+        let cents: i64 = if cents.is_empty() {
+            0
+        } else {
+            format!("{cents:0<2}").parse().ok()?
+        };
 
         let total = euros.checked_mul(100)?.checked_add(cents)?;
         Some(Amount(if negative { -total } else { total }))

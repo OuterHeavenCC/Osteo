@@ -47,12 +47,17 @@ pub fn hline<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
 
 /// Pastille ronde avec des initiales.
 pub fn avatar<'a, M: 'a>(c: &'static Colors, initials: String, size: f32) -> Element<'a, M> {
-    container(text(initials).size(size * 0.36).font(BOLD).color(c.accent_text))
-        .width(size)
-        .height(size)
-        .center(size)
-        .style(style::avatar(c))
-        .into()
+    container(
+        text(initials)
+            .size(size * 0.36)
+            .font(BOLD)
+            .color(c.accent_text),
+    )
+    .width(size)
+    .height(size)
+    .center(size)
+    .style(style::avatar(c))
+    .into()
 }
 
 /// Page provisoire pour les sections pas encore construites.

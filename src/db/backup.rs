@@ -67,7 +67,10 @@ impl From<rusqlite::Error> for BackupError {
 /// Vérifie qu'un fichier est une sauvegarde lisible et résume son contenu.
 pub fn inspect_backup(path: &Path) -> Result<BackupInfo, BackupError> {
     if !path.is_file() {
-        return Err(BackupError::Io(format!("fichier introuvable : {}", path.display())));
+        return Err(BackupError::Io(format!(
+            "fichier introuvable : {}",
+            path.display()
+        )));
     }
     // Lecture seule : on ne touche surtout pas au fichier choisi.
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -117,14 +120,15 @@ impl Db {
     /// coupure de courant ne peut jamais laisser une sauvegarde à moitié écrite.
     pub fn backup_to(&self, path: &Path) -> Result<(), BackupError> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| BackupError::Io(format!("création du dossier {} : {e}", dir.display())))?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                BackupError::Io(format!("création du dossier {} : {e}", dir.display()))
+            })?;
         }
         let tmp = path.with_extension("tmp");
         let _ = std::fs::remove_file(&tmp); // VACUUM INTO refuse un fichier existant
-        let tmp_str = tmp
-            .to_str()
-            .ok_or_else(|| BackupError::Io(format!("chemin non pris en charge : {}", tmp.display())))?;
+        let tmp_str = tmp.to_str().ok_or_else(|| {
+            BackupError::Io(format!("chemin non pris en charge : {}", tmp.display()))
+        })?;
 
         self.conn.execute("VACUUM INTO ?1", [tmp_str])?;
         std::fs::rename(&tmp, path)
@@ -189,16 +193,32 @@ mod tests {
 
         let mut other = db_with(&["Autre"]);
         other.restore_from(&file).unwrap();
-        let names: Vec<String> = other.patients().unwrap().into_iter().map(|p| p.family_name).collect();
-        assert_eq!(names, vec!["Bernard", "Martin"], "le contenu a été remplacé");
+        let names: Vec<String> = other
+            .patients()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.family_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Bernard", "Martin"],
+            "le contenu a été remplacé"
+        );
     }
 
     #[test]
     fn un_fichier_quelconque_est_refuse() {
         let dir = tmp_dir("faux");
         let file = dir.join("notes.osteo");
-        std::fs::write(&file, "ceci n'est pas une base de données, juste du texte assez long").unwrap();
-        assert!(matches!(inspect_backup(&file), Err(BackupError::NotABackup)));
+        std::fs::write(
+            &file,
+            "ceci n'est pas une base de données, juste du texte assez long",
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_backup(&file),
+            Err(BackupError::NotABackup)
+        ));
     }
 
     #[test]
@@ -206,9 +226,13 @@ mod tests {
         let dir = tmp_dir("etrangere");
         let file = dir.join("autre.db");
         let conn = Connection::open(&file).unwrap();
-        conn.execute_batch("CREATE TABLE recettes (nom TEXT);").unwrap();
+        conn.execute_batch("CREATE TABLE recettes (nom TEXT);")
+            .unwrap();
         drop(conn);
-        assert!(matches!(inspect_backup(&file), Err(BackupError::NotABackup)));
+        assert!(matches!(
+            inspect_backup(&file),
+            Err(BackupError::NotABackup)
+        ));
     }
 
     #[test]
@@ -216,8 +240,14 @@ mod tests {
         let dir = tmp_dir("recente");
         let file = dir.join("futur.osteo");
         db_with(&["Martin"]).backup_to(&file).unwrap();
-        Connection::open(&file).unwrap().pragma_update(None, "user_version", 999).unwrap();
-        assert!(matches!(inspect_backup(&file), Err(BackupError::TooRecent(999))));
+        Connection::open(&file)
+            .unwrap()
+            .pragma_update(None, "user_version", 999)
+            .unwrap();
+        assert!(matches!(
+            inspect_backup(&file),
+            Err(BackupError::TooRecent(999))
+        ));
     }
 
     #[test]

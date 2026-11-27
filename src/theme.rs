@@ -243,7 +243,10 @@ impl ThemeName {
 
     /// Thème inconnu (paramètres d'une version future, par exemple) : défaut.
     pub fn from_code(code: &str) -> Self {
-        Self::ALL.into_iter().find(|t| t.code() == code).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|t| t.code() == code)
+            .unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
@@ -299,7 +302,11 @@ mod tests {
     /// Luminance relative d'une couleur (définition WCAG 2).
     fn luminance(c: Color) -> f32 {
         let channel = |v: f32| {
-            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
         };
         0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
     }
@@ -336,11 +343,19 @@ mod tests {
             ];
             for (fg, bg, usage) in pairs {
                 let ratio = contrast(fg, bg);
-                assert!(ratio >= 4.5, "{} : {usage} trop peu contrasté ({ratio:.2}:1)", theme.label());
+                assert!(
+                    ratio >= 4.5,
+                    "{} : {usage} trop peu contrasté ({ratio:.2}:1)",
+                    theme.label()
+                );
             }
             // Indicateur de focus : 3:1 suffit pour un élément non textuel.
             let ratio = contrast(c.focus, c.surface);
-            assert!(ratio >= 3.0, "{} : focus peu visible ({ratio:.2}:1)", theme.label());
+            assert!(
+                ratio >= 3.0,
+                "{} : focus peu visible ({ratio:.2}:1)",
+                theme.label()
+            );
         }
     }
 

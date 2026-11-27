@@ -10,7 +10,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Normal, Kind::Continuation, Kind::Return, Kind::Emergency];
+    pub const ALL: [Kind; 4] = [
+        Kind::Normal,
+        Kind::Continuation,
+        Kind::Return,
+        Kind::Emergency,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -149,7 +154,10 @@ impl Consultation {
             cabinet_id: None,
             // Précision à la seconde : inutile de stocker les nanosecondes.
             // (`with_nanosecond` vient du trait `Timelike`, importé en haut.)
-            date: Local::now().naive_local().with_nanosecond(0).unwrap_or_default(),
+            date: Local::now()
+                .naive_local()
+                .with_nanosecond(0)
+                .unwrap_or_default(),
             kind: Kind::Normal,
             status: Status::InProgress,
             reason: String::new(),

@@ -24,7 +24,9 @@ pub fn hash(password: &str) -> String {
 /// Le mot de passe correspond-il à l'empreinte enregistrée ?
 pub fn verify(password: &str, stored_hash: &str) -> bool {
     match PasswordHash::new(stored_hash) {
-        Ok(parsed) => Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok(),
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
         Err(_) => false, // empreinte illisible : on refuse
     }
 }
@@ -32,7 +34,9 @@ pub fn verify(password: &str, stored_hash: &str) -> bool {
 /// Contrôle un nouveau mot de passe saisi deux fois.
 pub fn validate_new(password: &str, confirmation: &str) -> Result<(), String> {
     if password.chars().count() < MIN_LENGTH {
-        return Err(format!("Le mot de passe doit contenir au moins {MIN_LENGTH} caractères."));
+        return Err(format!(
+            "Le mot de passe doit contenir au moins {MIN_LENGTH} caractères."
+        ));
     }
     if password != confirmation {
         return Err("Les deux mots de passe ne correspondent pas.".into());

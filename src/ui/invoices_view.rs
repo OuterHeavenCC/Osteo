@@ -40,19 +40,23 @@ pub fn view<'a>(
 
     let stats = row![
         stat(c, "Facturé ce mois-ci", month_total.to_string()),
-        stat(c, "À encaisser", format!("{unpaid_total} · {} facture(s)", unpaid.len())),
+        stat(
+            c,
+            "À encaisser",
+            format!("{unpaid_total} · {} facture(s)", unpaid.len())
+        ),
     ]
     .spacing(16);
 
-    let filters = Row::with_children([(Filter::All, "Toutes"), (Filter::Unpaid, "À encaisser")].map(
-        |(f, label)| {
+    let filters = Row::with_children(
+        [(Filter::All, "Toutes"), (Filter::Unpaid, "À encaisser")].map(|(f, label)| {
             button(text(label).size(13))
                 .padding([8, 12])
                 .style(style::choice(c, filter == f))
                 .on_press(Message::InvoiceFilter(f))
                 .into()
-        },
-    ))
+        }),
+    )
     .spacing(6);
 
     let shown: Vec<&Invoice> = invoices
@@ -70,17 +74,37 @@ pub fn view<'a>(
     } else {
         let header = row![
             text("N°").size(12).font(SEMIBOLD).color(c.muted).width(110),
-            text("Date").size(12).font(SEMIBOLD).color(c.muted).width(100),
-            text("Patient").size(12).font(SEMIBOLD).color(c.muted).width(Length::Fill),
-            text("Montant").size(12).font(SEMIBOLD).color(c.muted).width(110),
-            text("Statut").size(12).font(SEMIBOLD).color(c.muted).width(100),
+            text("Date")
+                .size(12)
+                .font(SEMIBOLD)
+                .color(c.muted)
+                .width(100),
+            text("Patient")
+                .size(12)
+                .font(SEMIBOLD)
+                .color(c.muted)
+                .width(Length::Fill),
+            text("Montant")
+                .size(12)
+                .font(SEMIBOLD)
+                .color(c.muted)
+                .width(110),
+            text("Statut")
+                .size(12)
+                .font(SEMIBOLD)
+                .color(c.muted)
+                .width(100),
             space().width(300),
         ]
         .spacing(12);
         let rows = shown.into_iter().map(|i| invoice_row(c, i, confirm_cancel));
-        column![header, super::hline(c), Column::with_children(rows).spacing(2)]
-            .spacing(8)
-            .into()
+        column![
+            header,
+            super::hline(c),
+            Column::with_children(rows).spacing(2)
+        ]
+        .spacing(8)
+        .into()
     };
 
     scrollable(
@@ -89,7 +113,10 @@ pub fn view<'a>(
                 text("Factures").size(22).font(BOLD).color(c.text),
                 stats,
                 filters,
-                container(list).padding([18, 22]).width(Length::Fill).style(style::card(c)),
+                container(list)
+                    .padding([18, 22])
+                    .width(Length::Fill)
+                    .style(style::card(c)),
             ]
             .spacing(20)
             .max_width(1200),
@@ -114,8 +141,14 @@ fn stat<'a>(c: &'static Colors, label: &'a str, value: String) -> Element<'a, Me
     .into()
 }
 
-fn invoice_row<'a>(c: &'static Colors, i: &'a Invoice, confirm_cancel: Option<i64>) -> Element<'a, Message> {
-    let Some(id) = i.id else { return space().into() };
+fn invoice_row<'a>(
+    c: &'static Colors,
+    i: &'a Invoice,
+    confirm_cancel: Option<i64>,
+) -> Element<'a, Message> {
+    let Some(id) = i.id else {
+        return space().into();
+    };
 
     let (tag_bg, tag_fg) = match i.status_label() {
         "Payée" => (c.accent_soft, c.accent_text),
@@ -129,7 +162,11 @@ fn invoice_row<'a>(c: &'static Colors, i: &'a Invoice, confirm_cancel: Option<i6
     let mut actions = Row::new().spacing(6).align_y(Alignment::Center);
     actions = actions.push(small_button(c, "PDF", Message::OpenInvoicePdf(id)));
     if is_unpaid(i) {
-        actions = actions.push(small_button(c, "Marquer payée", Message::MarkInvoicePaid(id)));
+        actions = actions.push(small_button(
+            c,
+            "Marquer payée",
+            Message::MarkInvoicePaid(id),
+        ));
     }
     if !i.is_credit_note() && !i.is_cancelled() {
         // Annulation en deux temps, pour éviter un clic malheureux.
@@ -145,9 +182,16 @@ fn invoice_row<'a>(c: &'static Colors, i: &'a Invoice, confirm_cancel: Option<i6
 
     let muted_if_void = if i.is_cancelled() { c.muted } else { c.text };
     row![
-        text(i.number()).font(SEMIBOLD).color(muted_if_void).width(110),
-        text(i.date.format("%d/%m/%Y").to_string()).color(muted_if_void).width(100),
-        text(i.patient_name()).color(muted_if_void).width(Length::Fill),
+        text(i.number())
+            .font(SEMIBOLD)
+            .color(muted_if_void)
+            .width(110),
+        text(i.date.format("%d/%m/%Y").to_string())
+            .color(muted_if_void)
+            .width(100),
+        text(i.patient_name())
+            .color(muted_if_void)
+            .width(Length::Fill),
         text(i.amount.to_string()).color(muted_if_void).width(110),
         container(status).width(100),
         container(actions).width(300),

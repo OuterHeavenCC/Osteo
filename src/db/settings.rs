@@ -10,7 +10,9 @@ impl Db {
     pub fn settings(&self) -> Result<Settings> {
         let json: Option<String> = self
             .conn
-            .query_row("SELECT data FROM settings WHERE id = 1", [], |row| row.get(0))
+            .query_row("SELECT data FROM settings WHERE id = 1", [], |row| {
+                row.get(0)
+            })
             // `optional()` transforme « aucune ligne » en `None` au lieu d'une erreur.
             .optional()?;
 
@@ -44,7 +46,11 @@ mod tests {
         assert_eq!(db.settings().unwrap(), Settings::default());
 
         // `..Default::default()` : les autres champs prennent leur valeur par défaut.
-        let s = Settings { backup_keep: 12, last_practitioner: Some(3), ..Default::default() };
+        let s = Settings {
+            backup_keep: 12,
+            last_practitioner: Some(3),
+            ..Default::default()
+        };
         db.save_settings(&s).unwrap();
         db.save_settings(&s).unwrap(); // deux fois : pas de doublon
         assert_eq!(db.settings().unwrap(), s);

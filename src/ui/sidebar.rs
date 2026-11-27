@@ -40,12 +40,16 @@ pub fn view(c: &'static Colors, current: Page, user: UserBlock) -> Element<'stat
     // itérateur d'éléments : pratique pour construire une liste.
     let items = Column::with_children(Page::ALL.into_iter().map(|page| {
         let active = page == current;
-        button(text(page.label()).font(if active { SEMIBOLD } else { iced::Font::DEFAULT }))
-            .width(Length::Fill)
-            .padding([10, 12])
-            .style(style::nav_item(c, active))
-            .on_press(Message::Navigate(page))
-            .into()
+        button(text(page.label()).font(if active {
+            SEMIBOLD
+        } else {
+            iced::Font::DEFAULT
+        }))
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(style::nav_item(c, active))
+        .on_press(Message::Navigate(page))
+        .into()
     }))
     .spacing(4);
 
@@ -75,15 +79,24 @@ pub fn view(c: &'static Colors, current: Page, user: UserBlock) -> Element<'stat
     .style(style::nav_item(c, user.menu_open))
     .on_press(Message::ToggleUserMenu);
 
-    container(sidebar.push(hline(c)).push(space().height(6)).push(user_button))
-        .width(232)
-        .height(Length::Fill)
-        .padding([20, 14])
-        .style(style::filled(c.surface))
-        .into()
+    container(
+        sidebar
+            .push(hline(c))
+            .push(space().height(6))
+            .push(user_button),
+    )
+    .width(232)
+    .height(Length::Fill)
+    .padding([20, 14])
+    .style(style::filled(c.surface))
+    .into()
 }
 
-fn user_menu(c: &'static Colors, current: Page, cabinets: &[(i64, String, bool)]) -> Element<'static, Message> {
+fn user_menu(
+    c: &'static Colors,
+    current: Page,
+    cabinets: &[(i64, String, bool)],
+) -> Element<'static, Message> {
     let entry = |label: String, active: bool, message: Message| -> Element<'static, Message> {
         button(text(label).size(14))
             .width(Length::Fill)
@@ -93,16 +106,29 @@ fn user_menu(c: &'static Colors, current: Page, cabinets: &[(i64, String, bool)]
             .into()
     };
 
-    let mut menu = column![entry("Mon profil".into(), current == Page::Profile, Message::Navigate(Page::Profile))]
-        .spacing(2);
+    let mut menu = column![entry(
+        "Mon profil".into(),
+        current == Page::Profile,
+        Message::Navigate(Page::Profile)
+    )]
+    .spacing(2);
 
-    menu = menu.push(container(text("CABINET").size(11).font(SEMIBOLD).color(c.muted)).padding([8, 12]));
+    menu = menu
+        .push(container(text("CABINET").size(11).font(SEMIBOLD).color(c.muted)).padding([8, 12]));
     for (id, name, is_current) in cabinets {
-        let label = if *is_current { format!("✓ {name}") } else { format!("   {name}") };
+        let label = if *is_current {
+            format!("✓ {name}")
+        } else {
+            format!("   {name}")
+        };
         menu = menu.push(entry(label, false, Message::SwitchCabinet(*id)));
     }
 
-    menu = menu.push(hline(c)).push(entry("Verrouiller / changer de praticien".into(), false, Message::Lock));
+    menu = menu.push(hline(c)).push(entry(
+        "Verrouiller / changer de praticien".into(),
+        false,
+        Message::Lock,
+    ));
 
     container(menu)
         .padding(6)

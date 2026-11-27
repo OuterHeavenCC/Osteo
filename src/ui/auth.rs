@@ -1,7 +1,9 @@
 //! Écrans d'accès : premier démarrage (création du premier praticien et du
 //! premier cabinet) et connexion d'un praticien par mot de passe.
 
-use iced::widget::{Column, button, column, container, pick_list, row, scrollable, space, text, text_input};
+use iced::widget::{
+    Column, button, column, container, pick_list, row, scrollable, space, text, text_input,
+};
 use iced::{Alignment, Element, Length};
 
 use super::{avatar, style};
@@ -104,19 +106,20 @@ pub enum AuthMessage {
 }
 
 pub fn setup_view<'a>(c: &'static Colors, form: &'a SetupForm) -> Element<'a, AuthMessage> {
-    let input = |field: SetupField, label: &'a str, placeholder: &'a str, value: &'a str, secure: bool| {
-        column![
-            text(label).size(13).font(SEMIBOLD).color(c.text),
-            text_input(placeholder, value)
-                .secure(secure)
-                .on_input(move |v| AuthMessage::SetupChanged(field, v))
-                .on_submit(AuthMessage::SetupSubmit)
-                .padding([10, 12])
-                .style(style::input(c)),
-        ]
-        .spacing(6)
-        .width(Length::Fill)
-    };
+    let input =
+        |field: SetupField, label: &'a str, placeholder: &'a str, value: &'a str, secure: bool| {
+            column![
+                text(label).size(13).font(SEMIBOLD).color(c.text),
+                text_input(placeholder, value)
+                    .secure(secure)
+                    .on_input(move |v| AuthMessage::SetupChanged(field, v))
+                    .on_submit(AuthMessage::SetupSubmit)
+                    .padding([10, 12])
+                    .style(style::input(c)),
+            ]
+            .spacing(6)
+            .width(Length::Fill)
+        };
     let f = form;
 
     let you = card(
@@ -160,7 +163,10 @@ pub fn setup_view<'a>(c: &'static Colors, form: &'a SetupForm) -> Element<'a, Au
     );
 
     let mut body = column![
-        text("Bienvenue dans Osteo").size(26).font(BOLD).color(c.text),
+        text("Bienvenue dans Osteo")
+            .size(26)
+            .font(BOLD)
+            .color(c.text),
         text("Deux minutes pour créer votre compte et votre premier cabinet.").color(c.muted),
         you,
         cabinet,
@@ -170,15 +176,13 @@ pub fn setup_view<'a>(c: &'static Colors, form: &'a SetupForm) -> Element<'a, Au
     if let Some(error) = &form.error {
         body = body.push(text(error.as_str()).color(c.danger));
     }
-    body = body.push(
-        row![
-            space::horizontal(),
-            button(text("Commencer").font(SEMIBOLD))
-                .padding([12, 24])
-                .style(style::primary_button(c))
-                .on_press(AuthMessage::SetupSubmit),
-        ],
-    );
+    body = body.push(row![
+        space::horizontal(),
+        button(text("Commencer").font(SEMIBOLD))
+            .padding([12, 24])
+            .style(style::primary_button(c))
+            .on_press(AuthMessage::SetupSubmit),
+    ]);
 
     page(c, body)
 }
@@ -197,7 +201,11 @@ pub struct LoginForm {
 
 impl LoginForm {
     pub fn new(selected: Option<i64>, cabinet: Option<i64>) -> Self {
-        Self { selected, cabinet, ..Self::default() }
+        Self {
+            selected,
+            cabinet,
+            ..Self::default()
+        }
     }
 }
 
@@ -217,7 +225,12 @@ impl std::fmt::Display for CabinetChoice {
 pub fn cabinet_choices(cabinets: &[Cabinet]) -> Vec<CabinetChoice> {
     cabinets
         .iter()
-        .filter_map(|c| Some(CabinetChoice { id: c.id?, name: c.display_name() }))
+        .filter_map(|c| {
+            Some(CabinetChoice {
+                id: c.id?,
+                name: c.display_name(),
+            })
+        })
         .collect()
 }
 
@@ -231,9 +244,12 @@ pub fn login_view<'a>(
         let id = p.id?;
         Some(
             button(
-                row![avatar(c, p.initials(), 40.0), text(p.full_name()).size(16).font(SEMIBOLD).color(c.text)]
-                    .spacing(14)
-                    .align_y(Alignment::Center),
+                row![
+                    avatar(c, p.initials(), 40.0),
+                    text(p.full_name()).size(16).font(SEMIBOLD).color(c.text)
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding([10, 12])
@@ -252,29 +268,51 @@ pub fn login_view<'a>(
     .spacing(16)
     .max_width(460);
 
-    let selected = form.selected.and_then(|id| practitioners.iter().find(|p| p.id == Some(id)));
+    let selected = form
+        .selected
+        .and_then(|id| practitioners.iter().find(|p| p.id == Some(id)));
     if let Some(p) = selected {
-        let password = |placeholder: &'a str, value: &'a str, on_input: fn(String) -> AuthMessage| {
-            text_input(placeholder, value)
-                .secure(true)
-                .on_input(on_input)
-                .on_submit(AuthMessage::LoginSubmit)
-                .padding([10, 12])
-                .style(style::input(c))
-        };
+        let password =
+            |placeholder: &'a str, value: &'a str, on_input: fn(String) -> AuthMessage| {
+                text_input(placeholder, value)
+                    .secure(true)
+                    .on_input(on_input)
+                    .on_submit(AuthMessage::LoginSubmit)
+                    .padding([10, 12])
+                    .style(style::input(c))
+            };
         let mut credentials = column![].spacing(10);
         if p.has_password {
-            credentials = credentials.push(password("Mot de passe", &form.password, AuthMessage::LoginPassword));
+            credentials = credentials.push(password(
+                "Mot de passe",
+                &form.password,
+                AuthMessage::LoginPassword,
+            ));
         } else {
             // Praticien repris d'une ancienne version : il choisit son mot de passe.
             credentials = credentials
-                .push(text("Choisissez votre mot de passe (8 caractères minimum).").size(13).color(c.text))
-                .push(password("Nouveau mot de passe", &form.password, AuthMessage::LoginPassword))
-                .push(password("Confirmation", &form.confirm, AuthMessage::LoginConfirm));
+                .push(
+                    text("Choisissez votre mot de passe (8 caractères minimum).")
+                        .size(13)
+                        .color(c.text),
+                )
+                .push(password(
+                    "Nouveau mot de passe",
+                    &form.password,
+                    AuthMessage::LoginPassword,
+                ))
+                .push(password(
+                    "Confirmation",
+                    &form.confirm,
+                    AuthMessage::LoginConfirm,
+                ));
         }
 
         let choices = cabinet_choices(cabinets);
-        let current = choices.iter().find(|ch| Some(ch.id) == form.cabinet).cloned();
+        let current = choices
+            .iter()
+            .find(|ch| Some(ch.id) == form.cabinet)
+            .cloned();
         credentials = credentials.push(
             row![
                 text("Cabinet").font(SEMIBOLD).color(c.text).width(80),
@@ -306,21 +344,36 @@ pub fn login_view<'a>(
 
 // ───────────────────────────── Communs ─────────────────────────────
 
-fn card<'a>(c: &'static Colors, title: &'a str, content: impl Into<Element<'a, AuthMessage>>) -> Element<'a, AuthMessage> {
-    container(column![text(title).size(16).font(BOLD).color(c.text), content.into()].spacing(16))
-        .padding([18, 22])
-        .width(Length::Fill)
-        .style(style::card(c))
-        .into()
+fn card<'a>(
+    c: &'static Colors,
+    title: &'a str,
+    content: impl Into<Element<'a, AuthMessage>>,
+) -> Element<'a, AuthMessage> {
+    container(
+        column![
+            text(title).size(16).font(BOLD).color(c.text),
+            content.into()
+        ]
+        .spacing(16),
+    )
+    .padding([18, 22])
+    .width(Length::Fill)
+    .style(style::card(c))
+    .into()
 }
 
 /// Fond de page, contenu centré et défilant.
-fn page<'a>(c: &'static Colors, body: impl Into<Element<'a, AuthMessage>>) -> Element<'a, AuthMessage> {
-    container(scrollable(container(body).center_x(Length::Fill).padding([48, 24])).height(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(style::filled(c.background))
-        .into()
+fn page<'a>(
+    c: &'static Colors,
+    body: impl Into<Element<'a, AuthMessage>>,
+) -> Element<'a, AuthMessage> {
+    container(
+        scrollable(container(body).center_x(Length::Fill).padding([48, 24])).height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(style::filled(c.background))
+    .into()
 }
 
 #[cfg(test)]

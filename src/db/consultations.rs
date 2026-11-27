@@ -16,8 +16,15 @@ use crate::model::consultation::{Consultation, Kind, Status, TextField, Visit};
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Colonnes communes, avant les textes libres.
-const BASE_COLUMNS: [&str; 7] =
-    ["patient_id", "practitioner_id", "cabinet_id", "date", "kind", "status", "reason"];
+const BASE_COLUMNS: [&str; 7] = [
+    "patient_id",
+    "practitioner_id",
+    "cabinet_id",
+    "date",
+    "kind",
+    "status",
+    "reason",
+];
 
 /// Nom de la colonne SQL d'un champ texte.
 fn column(field: TextField) -> &'static str {
@@ -38,7 +45,10 @@ fn column(field: TextField) -> &'static str {
 
 /// Toutes les colonnes écrites, dans l'ordre de `values`.
 fn columns() -> Vec<&'static str> {
-    BASE_COLUMNS.into_iter().chain(TextField::ALL.map(column)).collect()
+    BASE_COLUMNS
+        .into_iter()
+        .chain(TextField::ALL.map(column))
+        .collect()
 }
 
 /// Les valeurs à écrire, dans l'ordre de `columns`.
@@ -124,14 +134,17 @@ impl Db {
         );
 
         let mut values = values(c);
-        values.push(Value::Text(Local::now().naive_local().format(DATE_FORMAT).to_string()));
+        values.push(Value::Text(
+            Local::now().naive_local().format(DATE_FORMAT).to_string(),
+        ));
         values.push(Value::Integer(id));
         self.conn.execute(&sql, params_from_iter(values))?;
         Ok(())
     }
 
     pub fn delete_consultation(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM consultations WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM consultations WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -177,7 +190,11 @@ mod tests {
 
     fn base_avec_patient() -> (Db, i64) {
         let db = Db::open_in_memory().unwrap();
-        let p = Patient::new("Martin", "Léa", NaiveDate::from_ymd_opt(1992, 3, 12).unwrap());
+        let p = Patient::new(
+            "Martin",
+            "Léa",
+            NaiveDate::from_ymd_opt(1992, 3, 12).unwrap(),
+        );
         let id = db.insert_patient(&p).unwrap();
         (db, id)
     }
@@ -198,7 +215,10 @@ mod tests {
         db.update_consultation(&c).unwrap();
         assert_eq!(db.consultations_of(patient_id).unwrap()[0], c);
 
-        assert_eq!(db.last_visits().unwrap().get(&patient_id), Some(&c.date.date()));
+        assert_eq!(
+            db.last_visits().unwrap().get(&patient_id),
+            Some(&c.date.date())
+        );
 
         db.delete_consultation(id).unwrap();
         assert!(db.consultations_of(patient_id).unwrap().is_empty());
@@ -208,9 +228,13 @@ mod tests {
     fn plus_recente_en_premier() {
         let (db, patient_id) = base_avec_patient();
         let mut ancienne = Consultation::new(patient_id);
-        ancienne.date = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        ancienne.date = NaiveDate::from_ymd_opt(2026, 1, 5)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
         db.insert_consultation(&ancienne).unwrap();
-        db.insert_consultation(&Consultation::new(patient_id)).unwrap();
+        db.insert_consultation(&Consultation::new(patient_id))
+            .unwrap();
 
         let liste = db.consultations_of(patient_id).unwrap();
         assert!(liste[0].date > liste[1].date);
@@ -219,8 +243,14 @@ mod tests {
     #[test]
     fn impossible_de_supprimer_un_patient_avec_consultations() {
         let (db, patient_id) = base_avec_patient();
-        db.insert_consultation(&Consultation::new(patient_id)).unwrap();
-        let resultat = db.conn.execute("DELETE FROM patients WHERE id = ?1", [patient_id]);
-        assert!(resultat.is_err(), "la clé étrangère doit protéger l'historique");
+        db.insert_consultation(&Consultation::new(patient_id))
+            .unwrap();
+        let resultat = db
+            .conn
+            .execute("DELETE FROM patients WHERE id = ?1", [patient_id]);
+        assert!(
+            resultat.is_err(),
+            "la clé étrangère doit protéger l'historique"
+        );
     }
 }
