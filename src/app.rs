@@ -26,7 +26,7 @@ use crate::ui;
 use crate::ui::billing::{Billing, BillingMessage, InvoiceDraft};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::invoices_view::Filter;
-use crate::ui::settings_view::{BackupStatus, Field as SettingsField, SettingsForm, SettingsMessage};
+use crate::ui::settings_view::{BackupStatus, Field as SettingsField, Section, SettingsForm, SettingsMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
 use crate::ui::patient_form::{FormMessage, PatientForm};
 use crate::ui::patient_view::{Dossier, Tab};
@@ -237,7 +237,10 @@ impl Osteo {
             Message::Navigate(page) => {
                 self.save_editor();
                 self.confirm_cancel = None;
-                if page == Page::Settings {
+                // On repart des paramètres enregistrés, sauf s'il reste des
+                // modifications en attente : on ne les jette pas en silence.
+                let keep_form = self.settings_form.as_ref().is_some_and(|f| f.has_unsaved_changes());
+                if page == Page::Settings && !keep_form {
                     self.settings_form = Some(SettingsForm::new(&self.settings));
                 }
                 self.page = page;
@@ -312,7 +315,7 @@ impl Osteo {
                 }
             },
 
-            Message::Settings(SettingsMessage::Save) => self.save_settings(),
+            Message::Settings(SettingsMessage::Save(section)) => self.save_settings(section),
             Message::Settings(SettingsMessage::BackupNow) => match self.auto_backup() {
                 Ok(path) => self.notice = Some(format!("Sauvegarde enregistrée : {}", path.display())),
                 Err(e) => self.error = Some(format!("Sauvegarde impossible : {e}")),
@@ -372,7 +375,8 @@ impl Osteo {
                 if let Some(form) = &mut self.settings_form {
                     form.update(SettingsMessage::Changed(SettingsField::BackupDir, dir.display().to_string()));
                 }
-                self.save_settings();
+                // Un dossier choisi dans la boîte de dialogue est enregistré tout de suite.
+                self.save_settings(Section::Backups);
             }
             Message::Settings(other) => {
                 if let Some(form) = &mut self.settings_form {
@@ -574,19 +578,27 @@ impl Osteo {
 
     // ───────────────────── Paramètres et factures ─────────────────────
 
-    fn save_settings(&mut self) {
+    /// Enregistre une carte de la page « Paramètres ».
+    fn save_settings(&mut self, section: Section) {
+        // Premier temps : le formulaire prépare les nouveaux paramètres.
+        // (L'emprunt de `self.settings_form` se termine à la fin du bloc, ce
+        // qui libère `self` pour écrire en base juste après.)
+        let prepared = match &mut self.settings_form {
+            Some(form) => form.save(section, &self.settings),
+            None => return,
+        };
+        let Some(settings) = prepared else { return }; // erreur affichée dans la carte
+
+        // Second temps : écriture en base, puis retour au formulaire.
+        let result = self.db.save_settings(&settings);
         let Some(form) = &mut self.settings_form else { return };
-        match form.validate() {
-            Ok(settings) => match self.db.save_settings(&settings) {
-                Ok(()) => {
-                    self.settings = settings;
-                    form.error = None;
-                    form.saved = true;
-                    self.refresh_backup_status(); // le dossier a pu changer
-                }
-                Err(e) => form.error = Some(format!("Enregistrement impossible : {e}")),
-            },
-            Err(message) => form.error = Some(message),
+        match result {
+            Ok(()) => {
+                form.mark_saved(section);
+                self.settings = settings;
+                self.refresh_backup_status(); // le dossier a pu changer
+            }
+            Err(e) => form.mark_failed(section, format!("Enregistrement impossible : {e}")),
         }
     }
 
@@ -933,7 +945,8 @@ mod tests {
         ] {
             let _ = app.update(Message::Settings(SettingsMessage::Changed(field, value.into())));
         }
-        let _ = app.update(Message::Settings(SettingsMessage::Save));
+        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Practitioner)));
+        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Office)));
         let _ = app.update(Message::Navigate(Page::Patients));
     }
 
@@ -1185,8 +1198,8 @@ mod tests {
         ] {
             let _ = app.update(Message::Settings(SettingsMessage::RateChanged(1, field, value.into())));
         }
-        let _ = app.update(Message::Settings(SettingsMessage::Save));
-        assert_eq!(app.settings.rates.len(), 2, "{:?}", app.settings_form.as_ref().unwrap().error);
+        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Rates)));
+        assert_eq!(app.settings.rates.len(), 2, "{:?}", app.settings_form.as_ref().unwrap().error());
 
         // Facturation : on choisit ce tarif.
         let _ = app.update(Message::Navigate(Page::Patients));
@@ -1199,5 +1212,21 @@ mod tests {
         assert_eq!(invoice.amount, crate::model::Amount(5000));
         assert_eq!(invoice.snapshot.label, "Consultation d'ostéopathie (partenariat Be Good Fitness)");
         assert_eq!(invoice.snapshot.rate.as_deref(), Some("Be Good Fitness"));
+    }
+
+    #[test]
+    fn les_modifications_en_attente_survivent_a_un_changement_de_page() {
+        let mut app = app();
+        let _ = app.update(Message::Navigate(Page::Settings));
+        let _ = app.update(Message::Settings(SettingsMessage::Changed(SettingsField::Siret, "123".into())));
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::Navigate(Page::Settings));
+        let form = app.settings_form.as_ref().unwrap();
+        assert!(form.has_unsaved_changes(), "la saisie n'est pas perdue");
+        assert_eq!(app.settings.siret, "", "mais elle n'est pas enregistrée pour autant");
+
+        let _ = app.update(Message::Settings(SettingsMessage::Save(Section::Practitioner)));
+        assert_eq!(app.settings.siret, "123");
+        assert_eq!(app.db.settings().unwrap().siret, "123");
     }
 }
