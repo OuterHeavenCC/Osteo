@@ -8,6 +8,11 @@ argon2 = "0.6.0"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0.0"
 iced = { version = "0.14", features = ["advanced", "image", "smol"] }
+# Trousseau du système (mot de passe de la messagerie). Sous Linux : Secret
+# Service en Rust pur (zbus), sans bibliothèque système.
+keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }
+# Envoi des e-mails (SMTP), chiffré avec rustls : pas d'OpenSSL.
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "hostname", "rustls-tls"] }
 open = "5.4.5"
 rfd = "0.18"
 rusqlite = { version = "0.43", features = ["backup", "bundled", "chrono"] }

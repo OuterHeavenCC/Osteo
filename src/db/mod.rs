@@ -14,6 +14,7 @@ mod consultations;
 mod documents;
 mod images;
 mod import;
+mod invoice_emails;
 mod invoices;
 mod migrations;
 mod patients;

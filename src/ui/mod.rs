@@ -18,6 +18,7 @@ pub mod patient_form;
 pub mod patient_list;
 pub mod patient_view;
 pub mod profile_view;
+pub mod send_invoice;
 pub mod settings_view;
 pub mod sidebar;
 pub mod style;

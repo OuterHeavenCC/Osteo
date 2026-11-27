@@ -87,6 +87,11 @@ pub fn key_to_message(
     _window: window::Id,
 ) -> Option<Message> {
     match event {
+        // Échap ferme la fenêtre ouverte (envoi d'une facture).
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Escape),
+            ..
+        }) => Some(Message::Escape),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::Tab),
             modifiers,

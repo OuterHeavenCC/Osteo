@@ -1,6 +1,8 @@
 //! La page « Factures » : toutes les factures et avoirs, avec les actions
 //! de suivi (règlement, annulation, PDF).
 
+use std::collections::HashMap;
+
 use chrono::{Local, NaiveDate};
 use iced::widget::{
     Column, Row, button, checkbox, column, container, row, scrollable, space, text,
@@ -9,6 +11,7 @@ use iced::{Alignment, Element, Length};
 
 use super::style;
 use crate::app::Message;
+use crate::model::invoice_email::EmailStatus;
 use crate::model::{Amount, Invoice};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
@@ -21,6 +24,7 @@ pub fn view<'a>(
     invoices: &'a [Invoice],
     selection: &Selection,
     calendar: &Calendar,
+    statuses: &HashMap<i64, EmailStatus>,
     confirm_cancel: Option<i64>,
 ) -> Element<'a, Message> {
     let today = Local::now().date_naive();
@@ -109,10 +113,16 @@ pub fn view<'a>(
                 .font(SEMIBOLD)
                 .color(c.muted)
                 .width(100),
-            space().width(300),
+            space().width(440),
         ]
         .spacing(12);
-        let rows = shown.into_iter().map(|i| invoice_row(c, i, confirm_cancel));
+        let rows = shown.into_iter().map(|i| {
+            let status =
+                i.id.and_then(|id| statuses.get(&id))
+                    .cloned()
+                    .unwrap_or_default();
+            invoice_row(c, i, status, confirm_cancel)
+        });
         column![
             header,
             super::hline(c),
@@ -220,6 +230,7 @@ fn stat<'a>(c: &'static Colors, label: &'a str, value: String) -> Element<'a, Me
 fn invoice_row<'a>(
     c: &'static Colors,
     i: &'a Invoice,
+    email: EmailStatus,
     confirm_cancel: Option<i64>,
 ) -> Element<'a, Message> {
     let Some(id) = i.id else {
@@ -237,6 +248,20 @@ fn invoice_row<'a>(
 
     let mut actions = Row::new().spacing(6).align_y(Alignment::Center);
     actions = actions.push(small_button(c, "PDF", Message::OpenInvoicePdf(id)));
+    // Envoi par e-mail : toujours cliquable, pour (r)envoyer.
+    let (label, sent_style) = match &email {
+        EmailStatus::Never => ("Envoyer".to_string(), None),
+        EmailStatus::Sent(at) => (format!("Envoyée le {}", at.format("%d/%m")), Some(true)),
+        EmailStatus::Failed(_) => ("Échec de l'envoi".to_string(), Some(false)),
+    };
+    let send = button(text(label).size(13))
+        .padding([5, 10])
+        .on_press(Message::OpenSendInvoice(id));
+    actions = actions.push(match sent_style {
+        None => send.style(style::secondary_button(c)),
+        Some(true) => send.style(style::success_button(c)),
+        Some(false) => send.style(style::alert_button(c, false)),
+    });
     if is_unpaid(i) {
         actions = actions.push(small_button(
             c,
@@ -270,7 +295,7 @@ fn invoice_row<'a>(
             .width(Length::Fill),
         text(i.amount.to_string()).color(muted_if_void).width(110),
         container(status).width(100),
-        container(actions).width(300),
+        container(actions).width(440),
     ]
     .spacing(12)
     .padding([6, 0])

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{Local, NaiveDate, NaiveDateTime};
+use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
@@ -24,10 +24,13 @@ use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
 use crate::import::{self, ImportOptions, ImportPlan};
 use crate::invoicing::{self, Filter, InvoicePeriod, PeriodKind, Selection};
+use crate::mail::secrets::SecretStore;
+use crate::mail::{self, Account, MailError, Mailer, OutgoingMail};
 use crate::model::consultation::{Kind, Visit};
 use crate::model::document::{self, Document, DocumentFile};
 use crate::model::image::{ImageFormat, StoredImage};
 use crate::model::invoice::{Issuer, PatientSnapshot, Snapshot};
+use crate::model::invoice_email::{EmailStatus, InvoiceEmail};
 use crate::model::practitioner::Profile;
 use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
 use crate::pdf;
@@ -47,6 +50,7 @@ use crate::ui::patient_view::{Dossier, Tab};
 use crate::ui::profile_view::{
     ImagePreview, ProfileForm, ProfileMessage, ProfileStatus, Section, Slot,
 };
+use crate::ui::send_invoice::{SendForm, SendMessage};
 use crate::ui::settings_view::{
     BackupStatus, CabinetEditor, SettingsData, SettingsForm, SettingsMessage,
 };
@@ -169,6 +173,18 @@ pub enum Message {
     /// Tab / Maj+Tab : champ de saisie suivant ou précédent.
     FocusNext,
     FocusPrevious,
+    /// Échap : ferme la fenêtre ouverte.
+    Escape,
+    // Envoi des factures par e-mail.
+    OpenSendInvoice(i64),
+    SendForm(SendMessage),
+    InvoiceSent {
+        invoice_id: i64,
+        recipient: String,
+        result: Result<(), MailError>,
+    },
+    /// Résultat de l'e-mail d'essai (Mon profil).
+    MailTested(Result<(), MailError>),
 }
 
 /// Les dossiers où l'application écrit des fichiers.
@@ -262,6 +278,18 @@ pub struct Osteo {
     signature_preview: Option<ImagePreview>,
     /// Import d'une base d'un autre logiciel, s'il est en cours.
     import: Option<ImportScreen>,
+    /// Envoi des e-mails et trousseau : les vrais en temps normal, des faux
+    /// en test (aucun réseau, aucun trousseau réel).
+    mailer: Arc<dyn Mailer>,
+    secrets: Arc<dyn SecretStore>,
+    /// En test, l'envoi se fait tout de suite au lieu d'un fil à part.
+    mail_inline: bool,
+    #[cfg(test)]
+    fake_mailer: Arc<mail::FakeMailer>,
+    /// Fenêtre d'envoi d'une facture, si elle est ouverte.
+    send_form: Option<SendForm>,
+    /// État d'envoi par e-mail des factures du praticien connecté.
+    email_statuses: HashMap<i64, EmailStatus>,
     /// Erreur à afficher dans un bandeau (ex. : écriture en base impossible).
     error: Option<String>,
     /// Information à afficher dans un bandeau (ex. : facture émise).
@@ -289,6 +317,20 @@ impl Osteo {
     /// pour les tests, par exemple).
     fn with_db(db: Db, dirs: Dirs) -> Self {
         let settings = db.settings().unwrap_or_default();
+        #[cfg(test)]
+        let fake_mailer = Arc::new(mail::FakeMailer::default());
+        #[cfg(test)]
+        let (mailer, secrets, mail_inline): (Arc<dyn Mailer>, Arc<dyn SecretStore>, bool) = (
+            fake_mailer.clone(),
+            Arc::new(mail::secrets::MemorySecrets::default()),
+            true,
+        );
+        #[cfg(not(test))]
+        let (mailer, secrets, mail_inline): (Arc<dyn Mailer>, Arc<dyn SecretStore>, bool) = (
+            Arc::new(mail::SmtpMailer),
+            Arc::new(mail::secrets::KeyringStore),
+            false,
+        );
         let mut app = Self {
             db,
             dirs,
@@ -330,6 +372,13 @@ impl Osteo {
             stamp_preview: None,
             signature_preview: None,
             import: None,
+            mailer,
+            secrets,
+            mail_inline,
+            #[cfg(test)]
+            fake_mailer,
+            send_form: None,
+            email_statuses: HashMap::new(),
             error: None,
             notice: None,
         };
@@ -393,7 +442,10 @@ impl Osteo {
                         .is_some_and(|f| f.has_unsaved_changes())
                     && let Some(session) = &self.session
                 {
-                    self.profile_form = Some(ProfileForm::new(&session.practitioner));
+                    let mut form = ProfileForm::new(&session.practitioner);
+                    form.mail_password_known =
+                        self.mail_password_known(&session.practitioner.profile.mail);
+                    self.profile_form = Some(form);
                 }
                 if page == Page::Dashboard {
                     self.refresh_dashboard();
@@ -682,6 +734,21 @@ impl Osteo {
                 self.error = None;
                 self.notice = None;
             }
+            Message::Escape => self.send_form = None,
+            Message::OpenSendInvoice(id) => self.open_send_invoice(id),
+            Message::SendForm(SendMessage::Close) => self.send_form = None,
+            Message::SendForm(SendMessage::Send) => return self.send_invoice(),
+            Message::SendForm(other) => {
+                if let Some(form) = &mut self.send_form {
+                    form.update(other);
+                }
+            }
+            Message::InvoiceSent {
+                invoice_id,
+                recipient,
+                result,
+            } => self.invoice_sent(invoice_id, recipient, result),
+            Message::MailTested(result) => self.mail_tested(result),
             Message::FocusNext => return ui::focus::cycle(true),
             Message::FocusPrevious => return ui::focus::cycle(false),
             Message::CloseRequested => {
@@ -946,6 +1013,7 @@ impl Osteo {
         self.settings_form = None;
         self.invoice_draft = None;
         self.import = None;
+        self.send_form = None;
         self.session = None;
         self.invoices.clear();
         self.user_menu_open = false;
@@ -1379,6 +1447,7 @@ impl Osteo {
             }
             Err(e) => self.error = Some(format!("Lecture des factures impossible : {e}")),
         }
+        self.email_statuses = self.db.email_statuses(me).unwrap_or_default();
     }
 
     fn invoice(&self, id: i64) -> Option<&Invoice> {
@@ -1548,6 +1617,9 @@ impl Osteo {
     fn update_profile(&mut self, message: ProfileMessage) -> Task<Message> {
         match message {
             ProfileMessage::Save(Section::Password) => self.change_password(),
+            ProfileMessage::Save(Section::Mail) => self.save_mail(),
+            ProfileMessage::MailTest => return self.test_mail(),
+            ProfileMessage::MailForget => self.forget_mail(),
             ProfileMessage::Save(section) => self.save_profile(section),
             ProfileMessage::ThemePicked(theme) => {
                 self.theme = theme;
@@ -1937,6 +2009,352 @@ impl Osteo {
         }
     }
 
+    // ───────────────────────── E-mail ─────────────────────────
+
+    /// Un mot de passe est-il déjà dans le trousseau pour cette messagerie ?
+    fn mail_password_known(&self, settings: &mail::MailSettings) -> bool {
+        settings.is_configured() && matches!(self.secrets.get(&settings.secret_key()), Ok(Some(_)))
+    }
+
+    /// Envoie un e-mail sans figer l'interface (dans un fil à part ; tout de
+    /// suite en test), puis transforme le résultat en message.
+    fn send_mail(
+        &mut self,
+        account: Account,
+        outgoing: OutgoingMail,
+        done: impl Fn(Result<(), MailError>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let mailer = self.mailer.clone();
+        if self.mail_inline {
+            let result = mailer.send(&account, &outgoing);
+            return self.update(done(result));
+        }
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(mailer.send(&account, &outgoing));
+        });
+        Task::perform(
+            async move {
+                rx.await
+                    .unwrap_or_else(|_| Err(MailError::Other("envoi interrompu".into())))
+            },
+            done,
+        )
+    }
+
+    /// « Mon profil » : enregistre la messagerie ; le mot de passe saisi part
+    /// au trousseau, jamais en base.
+    fn save_mail(&mut self) {
+        let Some(current) = self.practitioner().cloned() else {
+            return;
+        };
+        let Some(form) = &mut self.profile_form else {
+            return;
+        };
+        let Some(practitioner) = form.save(Section::Mail, &current) else {
+            return;
+        };
+        let password = form.take_mail_password();
+        let key = practitioner.profile.mail.secret_key();
+        if !password.is_empty()
+            && let Err(e) = self.secrets.set(&key, &password)
+        {
+            if let Some(form) = &mut self.profile_form {
+                form.mark_failed(Section::Mail, e.to_string());
+            }
+            return;
+        }
+        let known = self.mail_password_known(&practitioner.profile.mail);
+        let result = self.db.update_practitioner(&practitioner);
+        let Some(form) = &mut self.profile_form else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                form.mark_saved(Section::Mail);
+                form.mail_password_known = known;
+                form.mail_note = None;
+                if let Some(session) = &mut self.session {
+                    session.practitioner = practitioner;
+                }
+                self.reload_people();
+            }
+            Err(e) => form.mark_failed(Section::Mail, format!("Enregistrement impossible : {e}")),
+        }
+    }
+
+    /// Le compte d'envoi du praticien connecté, mot de passe compris.
+    /// `typed` : mot de passe saisi à l'instant (prioritaire sur le trousseau).
+    fn mail_account(&self, typed: &str) -> Result<Account, MailError> {
+        let settings = self
+            .practitioner()
+            .map(|p| p.profile.mail.clone())
+            .unwrap_or_default();
+        if !settings.is_configured() {
+            return Err(MailError::NotConfigured);
+        }
+        let password = if typed.is_empty() {
+            match self.secrets.get(&settings.secret_key()) {
+                Ok(Some(p)) => p,
+                Ok(None) => return Err(MailError::NoPassword),
+                Err(e) => return Err(MailError::Other(e.to_string())),
+            }
+        } else {
+            typed.to_string()
+        };
+        Ok(Account { settings, password })
+    }
+
+    fn test_mail(&mut self) -> Task<Message> {
+        let account = match self.mail_account("") {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(form) = &mut self.profile_form {
+                    form.mail_note = Some((false, e.to_string()));
+                }
+                return Task::none();
+            }
+        };
+        let s = &account.settings;
+        let outgoing = OutgoingMail {
+            to: s.from_address.clone(),
+            subject: "Osteo : e-mail d'essai".into(),
+            body: "Bonjour,\n\nCet e-mail d'essai confirme qu'Osteo peut envoyer vos factures depuis cette adresse.\n\nOsteo".into(),
+            attachment_name: String::new(),
+            pdf: Vec::new(),
+        };
+        if let Some(form) = &mut self.profile_form {
+            form.mail_busy = true;
+            form.mail_note = None;
+        }
+        self.send_mail(account, outgoing, Message::MailTested)
+    }
+
+    fn mail_tested(&mut self, result: Result<(), MailError>) {
+        let address = self
+            .practitioner()
+            .map(|p| p.profile.mail.from_address.clone())
+            .unwrap_or_default();
+        if result.is_ok() {
+            let now = Local::now()
+                .naive_local()
+                .with_nanosecond(0)
+                .unwrap_or_default();
+            self.change_profile(|p| p.mail.verified_at = Some(now));
+        }
+        if let Some(form) = &mut self.profile_form {
+            form.mail_busy = false;
+            form.mail_note = Some(match result {
+                Ok(()) => (true, format!("✓ E-mail d'essai envoyé à {address}.")),
+                Err(e) => (false, e.to_string()),
+            });
+            if let Some(p) = self.session.as_ref().map(|s| &s.practitioner) {
+                form.reset_mail(p);
+            }
+        }
+    }
+
+    fn forget_mail(&mut self) {
+        let Some(settings) = self.practitioner().map(|p| p.profile.mail.clone()) else {
+            return;
+        };
+        if let Err(e) = self.secrets.delete(&settings.secret_key()) {
+            self.error = Some(e.to_string());
+        }
+        self.change_profile(|p| p.mail = mail::MailSettings::default());
+        if let (Some(form), Some(session)) = (&mut self.profile_form, &self.session) {
+            form.reset_mail(&session.practitioner);
+            form.mail_password_known = false;
+            form.mail_note = Some((true, "Messagerie déconnectée.".into()));
+        }
+    }
+
+    /// Ouvre la fenêtre d'envoi d'une facture, pré-remplie.
+    fn open_send_invoice(&mut self, id: i64) {
+        let Some(invoice) = self.invoice(id).cloned() else {
+            return;
+        };
+        let Some(settings) = self.practitioner().map(|p| p.profile.mail.clone()) else {
+            return;
+        };
+        if !settings.is_configured() {
+            self.error = Some(MailError::NotConfigured.to_string());
+            return;
+        }
+        // L'adresse actuelle du patient, à défaut celle figée sur la facture.
+        let patient_email = self
+            .patients
+            .iter()
+            .find(|p| p.id == Some(invoice.patient_id))
+            .map(|p| p.email.clone())
+            .unwrap_or_default();
+        let to = if patient_email.trim().is_empty() {
+            invoice.snapshot.patient.email.clone()
+        } else {
+            patient_email.clone()
+        };
+        let kind = if invoice.is_credit_note() {
+            "l'avoir"
+        } else {
+            "la facture"
+        };
+        self.send_form = Some(SendForm {
+            invoice_id: id,
+            title: format!("Envoyer {kind} n° {}", invoice.number()),
+            attachment_name: mail::attachment_name(&invoice),
+            patient_email,
+            to,
+            subject: mail::fill_template(&settings.subject_template, &invoice),
+            body: iced::widget::text_editor::Content::with_text(&mail::fill_template(
+                &settings.body_template,
+                &invoice,
+            )),
+            save_address: false,
+            ask_password: !self.mail_password_known(&settings),
+            password: String::new(),
+            sending: false,
+            error: None,
+            history: self.db.invoice_email_history(id).unwrap_or_default(),
+            cancelled: invoice.is_cancelled(),
+        });
+    }
+
+    fn send_invoice(&mut self) -> Task<Message> {
+        let Some(form) = &self.send_form else {
+            return Task::none();
+        };
+        if !form.can_send() {
+            return Task::none();
+        }
+        let (id, to, subject, body, typed) = (
+            form.invoice_id,
+            form.to.trim().to_string(),
+            form.subject.clone(),
+            form.body.text(),
+            form.password.clone(),
+        );
+        let Some(invoice) = self.invoice(id).cloned() else {
+            return Task::none();
+        };
+        let account = match self.mail_account(&typed) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(form) = &mut self.send_form {
+                    form.error = Some(e.to_string());
+                    form.ask_password |= e == MailError::NoPassword;
+                }
+                return Task::none();
+            }
+        };
+        // La pièce jointe : exactement le PDF du bouton « PDF ».
+        let cancels = invoice
+            .cancels
+            .and_then(|c| self.invoice(c))
+            .map(|i| i.number());
+        let visuals = self.visuals(&invoice.snapshot.issuer);
+        let pdf = match pdf::render(&invoice, cancels, &visuals) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if let Some(form) = &mut self.send_form {
+                    form.error = Some(format!("PDF impossible : {e}"));
+                }
+                return Task::none();
+            }
+        };
+        let outgoing = OutgoingMail {
+            to: to.clone(),
+            subject,
+            body: body.trim_end().to_string(),
+            attachment_name: mail::attachment_name(&invoice),
+            pdf,
+        };
+        if let Some(form) = &mut self.send_form {
+            form.sending = true;
+            form.error = None;
+        }
+        self.send_mail(account, outgoing, move |result| Message::InvoiceSent {
+            invoice_id: id,
+            recipient: to.clone(),
+            result,
+        })
+    }
+
+    /// Le serveur a répondu : on note la tentative, puis on ferme la fenêtre
+    /// (succès) ou on y affiche l'erreur.
+    fn invoice_sent(&mut self, invoice_id: i64, recipient: String, result: Result<(), MailError>) {
+        let Some(practitioner_id) = self.invoice(invoice_id).map(|i| i.practitioner_id) else {
+            return;
+        };
+        let attempt = InvoiceEmail {
+            id: 0,
+            invoice_id,
+            practitioner_id,
+            sent_at: Local::now()
+                .naive_local()
+                .with_nanosecond(0)
+                .unwrap_or_default(),
+            recipient: recipient.clone(),
+            ok: result.is_ok(),
+            error: result
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+        };
+        if let Err(e) = self.db.insert_invoice_email(&attempt) {
+            self.error = Some(format!("Enregistrement de l'envoi impossible : {e}"));
+        }
+        self.email_statuses = self.db.email_statuses(practitioner_id).unwrap_or_default();
+        match result {
+            Ok(()) => {
+                let Some(form) = self.send_form.take() else {
+                    return;
+                };
+                // Mot de passe saisi et validé par le serveur : au trousseau.
+                if !form.password.is_empty()
+                    && let Some(settings) = self.practitioner().map(|p| p.profile.mail.clone())
+                    && let Err(e) = self.secrets.set(&settings.secret_key(), &form.password)
+                {
+                    self.error = Some(e.to_string());
+                }
+                if form.save_address && form.address_changed() {
+                    self.save_patient_email(invoice_id, recipient.trim());
+                }
+                self.notice = Some(format!("Facture envoyée à {recipient}."));
+            }
+            Err(e) => {
+                let history = self
+                    .db
+                    .invoice_email_history(invoice_id)
+                    .unwrap_or_default();
+                if let Some(form) = &mut self.send_form {
+                    form.sending = false;
+                    form.error = Some(e.to_string());
+                    form.history = history;
+                }
+            }
+        }
+    }
+
+    fn save_patient_email(&mut self, invoice_id: i64, email: &str) {
+        let Some(patient_id) = self.invoice(invoice_id).map(|i| i.patient_id) else {
+            return;
+        };
+        let Some(mut patient) = self
+            .patients
+            .iter()
+            .find(|p| p.id == Some(patient_id))
+            .cloned()
+        else {
+            return;
+        };
+        patient.email = email.to_string();
+        match self.db.update_patient(&patient) {
+            Ok(()) => self.reload_patients(),
+            Err(e) => self.error = Some(format!("Enregistrement de l'adresse impossible : {e}")),
+        }
+    }
+
     // ───────────────────────── Export CSV ─────────────────────────
 
     /// Écrit l'export CSV de la sélection actuelle. Le fichier est d'abord
@@ -2079,7 +2497,19 @@ impl Osteo {
                 ui::auth::login_view(colors, form, &self.practitioners, &self.cabinets)
                     .map(Message::Auth)
             }
-            Screen::Main => self.main_view(),
+            Screen::Main => match &self.send_form {
+                // La fenêtre d'envoi s'ouvre par-dessus la page, sur un voile.
+                Some(form) => iced::widget::stack![
+                    self.main_view(),
+                    iced::widget::opaque(
+                        container(ui::send_invoice::view(colors, form).map(Message::SendForm))
+                            .center(Length::Fill)
+                            .style(ui::style::backdrop(colors))
+                    ),
+                ]
+                .into(),
+                None => self.main_view(),
+            },
         };
 
         // Bandeau éventuel au-dessus du contenu : erreur en priorité, sinon
@@ -2131,6 +2561,7 @@ impl Osteo {
                 &self.invoices,
                 &self.invoice_selection,
                 &self.calendar,
+                &self.email_statuses,
                 self.confirm_cancel,
             ),
             Page::Settings if self.import.is_some() => match &self.import {
@@ -3663,6 +4094,264 @@ mod tests {
             app.invoice_selection.apply(&app.invoices).len(),
             2,
             "toutes les impayées, même hors du mois choisi"
+        );
+    }
+
+    // ─────────────────────── Envoi des factures par e-mail ───────────────────────
+
+    /// Mon profil → E-mail d'envoi : une adresse Gmail et son mot de passe.
+    fn connect_mail(app: &mut Osteo) {
+        let _ = app.update(Message::Navigate(Page::Profile));
+        for (field, value) in [
+            (ProfileField::MailAddress, "camille@gmail.com"),
+            (ProfileField::MailPassword, "mot-de-passe-appli"),
+        ] {
+            let _ = app.update(Message::Profile(ProfileMessage::Changed(
+                field,
+                value.into(),
+            )));
+        }
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Mail)));
+    }
+
+    #[test]
+    fn envoi_reglages_messagerie() {
+        let mut app = app();
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::Changed(
+            ProfileField::MailAddress,
+            "camille@gmail.com".into(),
+        )));
+        // Serveur Gmail proposé, identifiant = adresse.
+        connect_mail(&mut app);
+        let me = app.practitioner_id().unwrap();
+        let stored = app.db.practitioner(me).unwrap().profile.mail;
+        assert_eq!((stored.host.as_str(), stored.port), ("smtp.gmail.com", 587));
+        assert_eq!(stored.security, mail::Security::StartTls);
+        assert_eq!(stored.username, "camille@gmail.com");
+        assert_eq!(stored.from_name, "Camille Dupont");
+        // Mot de passe : dans le trousseau, jamais dans la base.
+        assert_eq!(
+            app.secrets.get(&stored.secret_key()).unwrap().as_deref(),
+            Some("mot-de-passe-appli")
+        );
+        let raw: String = app
+            .db
+            .conn_for_tests()
+            .query_row(
+                "SELECT profile FROM practitioners WHERE id = ?1",
+                [me],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains("mot-de-passe-appli"));
+        assert!(app.profile_form.as_ref().unwrap().mail_password_known);
+
+        // E-mail d'essai : envoyé à sa propre adresse, « vérifiée ».
+        let _ = app.update(Message::Profile(ProfileMessage::MailTest));
+        let sent = app.fake_mailer.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].0.as_str(), sent[0].1.to.as_str()),
+            ("mot-de-passe-appli", "camille@gmail.com")
+        );
+        assert!(
+            app.practitioner()
+                .unwrap()
+                .profile
+                .mail
+                .verified_at
+                .is_some()
+        );
+
+        // Essai refusé : message clair, pas de nouvelle vérification.
+        app.fake_mailer.fail_with(Some(MailError::Auth));
+        let _ = app.update(Message::Profile(ProfileMessage::MailTest));
+        let note = app
+            .profile_form
+            .as_ref()
+            .unwrap()
+            .mail_note
+            .clone()
+            .unwrap();
+        assert!(!note.0 && note.1.contains("mot de passe d'application"));
+
+        // Déconnexion : réglages vidés, mot de passe effacé du trousseau.
+        let _ = app.update(Message::Profile(ProfileMessage::MailForget));
+        assert!(!app.practitioner().unwrap().profile.mail.is_configured());
+        assert_eq!(app.secrets.get(&stored.secret_key()).unwrap(), None);
+    }
+
+    #[test]
+    fn envoi_facture_par_email() {
+        let mut app = app();
+        configure(&mut app);
+        // Sans messagerie : message d'aide.
+        bill_new_consultation(&mut app);
+        let id = app.invoices[0].id.unwrap();
+        let _ = app.update(Message::OpenSendInvoice(id));
+        assert!(app.send_form.is_none());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("Connectez d'abord votre messagerie dans Mon profil.")
+        );
+        app.error = None;
+
+        connect_mail(&mut app);
+        let _ = app.update(Message::Navigate(Page::Invoices));
+        let _ = app.update(Message::OpenSendInvoice(id));
+        let form = app.send_form.as_ref().expect("fenêtre ouverte");
+        let invoice = app.invoices[0].clone();
+        assert_eq!(
+            form.subject,
+            format!("Votre facture n° {}", invoice.number())
+        );
+        assert!(
+            form.body
+                .text()
+                .starts_with(&format!("Bonjour {},", invoice.snapshot.patient.first_name))
+        );
+        assert!(!form.ask_password, "mot de passe déjà au trousseau");
+        // Le patient de démonstration n'a pas forcément d'adresse : on en saisit une.
+        let _ = app.update(Message::SendForm(SendMessage::To("pas une adresse".into())));
+        assert!(!app.send_form.as_ref().unwrap().can_send());
+        let _ = app.update(Message::SendForm(SendMessage::To("lea@example.fr".into())));
+        let _ = app.update(Message::SendForm(SendMessage::SaveAddress(true)));
+        let _ = app.update(Message::SendForm(SendMessage::Send));
+
+        // Parti avec le PDF identique au bouton « PDF », fenêtre fermée.
+        let sent = app.fake_mailer.sent();
+        let mail = &sent.last().unwrap().1;
+        assert_eq!(mail.to, "lea@example.fr");
+        assert_eq!(
+            mail.attachment_name,
+            format!("Facture {}.pdf", invoice.number())
+        );
+        let visuals = app.visuals(&invoice.snapshot.issuer);
+        assert_eq!(mail.pdf, pdf::render(&invoice, None, &visuals).unwrap());
+        assert!(app.send_form.is_none());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("lea@example.fr"))
+        );
+        // Adresse enregistrée dans la fiche du patient.
+        let patient = app
+            .patients
+            .iter()
+            .find(|p| p.id == Some(invoice.patient_id))
+            .unwrap();
+        assert_eq!(patient.email, "lea@example.fr");
+        assert!(matches!(
+            app.email_statuses.get(&id),
+            Some(EmailStatus::Sent(_))
+        ));
+    }
+
+    #[test]
+    fn envoi_echec_puis_renvoi() {
+        let mut app = app();
+        configure(&mut app);
+        connect_mail(&mut app);
+        bill_new_consultation(&mut app);
+        let id = app.invoices[0].id.unwrap();
+
+        app.fake_mailer.fail_with(Some(MailError::Connection));
+        let _ = app.update(Message::OpenSendInvoice(id));
+        let _ = app.update(Message::SendForm(SendMessage::To("lea@example.fr".into())));
+        let _ = app.update(Message::SendForm(SendMessage::Send));
+        let form = app.send_form.as_ref().expect("la fenêtre reste ouverte");
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|e| e.contains("connexion Internet"))
+        );
+        assert!(!form.sending);
+        assert_eq!(form.history.len(), 1);
+        assert!(matches!(
+            app.email_statuses.get(&id),
+            Some(EmailStatus::Failed(_))
+        ));
+
+        app.fake_mailer.fail_with(None);
+        let _ = app.update(Message::SendForm(SendMessage::Send));
+        assert!(app.send_form.is_none());
+        assert!(matches!(
+            app.email_statuses.get(&id),
+            Some(EmailStatus::Sent(_))
+        ));
+
+        // Conservé après verrouillage et reconnexion.
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert!(matches!(
+            app.email_statuses.get(&id),
+            Some(EmailStatus::Sent(_))
+        ));
+        assert_eq!(app.db.invoice_email_history(id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn envoi_mot_de_passe_absent_du_trousseau() {
+        let mut app = app();
+        configure(&mut app);
+        connect_mail(&mut app);
+        bill_new_consultation(&mut app);
+        let key = app.practitioner().unwrap().profile.mail.secret_key();
+        app.secrets.delete(&key).unwrap();
+        let id = app.invoices[0].id.unwrap();
+        let _ = app.update(Message::OpenSendInvoice(id));
+        assert!(app.send_form.as_ref().unwrap().ask_password);
+        let _ = app.update(Message::SendForm(SendMessage::To("lea@example.fr".into())));
+        assert!(
+            !app.send_form.as_ref().unwrap().can_send(),
+            "mot de passe requis"
+        );
+        let _ = app.update(Message::SendForm(SendMessage::Password("nouveau".into())));
+        let _ = app.update(Message::SendForm(SendMessage::Send));
+        assert!(app.send_form.is_none());
+        assert_eq!(
+            app.secrets.get(&key).unwrap().as_deref(),
+            Some("nouveau"),
+            "rangé au trousseau après succès"
+        );
+        // Échap ferme la fenêtre.
+        let _ = app.update(Message::OpenSendInvoice(id));
+        let _ = app.update(Message::Escape);
+        assert!(app.send_form.is_none());
+    }
+
+    #[test]
+    fn envoi_modele_personnalise() {
+        let mut app = app();
+        configure(&mut app);
+        connect_mail(&mut app);
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::Changed(
+            ProfileField::MailSubject,
+            "Facture {numéro} — {nom}".into(),
+        )));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Mail)));
+        let id = app.invoices[0].id.unwrap();
+        let invoice = app.invoices[0].clone();
+        let _ = app.update(Message::OpenSendInvoice(id));
+        assert_eq!(
+            app.send_form.as_ref().unwrap().subject,
+            format!(
+                "Facture {} — {}",
+                invoice.number(),
+                invoice.snapshot.patient.family_name
+            )
+        );
+        // Retour au modèle par défaut.
+        let _ = app.update(Message::Escape);
+        let _ = app.update(Message::Profile(ProfileMessage::MailResetTemplate));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Mail)));
+        assert_eq!(
+            app.practitioner().unwrap().profile.mail.subject_template,
+            mail::DEFAULT_SUBJECT
         );
     }
 }

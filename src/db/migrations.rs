@@ -185,6 +185,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 
     CREATE INDEX documents_by_patient ON documents (patient_id, document_date);
     "),
+    // 7 — Envois des factures par e-mail : une ligne par tentative. Les
+    // factures elles-mêmes ne changent pas.
+    Sql("
+    CREATE TABLE invoice_emails (
+        id              INTEGER PRIMARY KEY,
+        invoice_id      INTEGER NOT NULL REFERENCES invoices(id),
+        practitioner_id INTEGER NOT NULL REFERENCES practitioners(id),
+        sent_at         TEXT NOT NULL,
+        recipient       TEXT NOT NULL CHECK (recipient LIKE '%@%'),
+        ok              INTEGER NOT NULL CHECK (ok IN (0, 1)),
+        error           TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX invoice_emails_by_invoice ON invoice_emails (invoice_id, sent_at);
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -330,6 +345,7 @@ impl LegacySettings {
             theme: self.theme.clone().unwrap_or(defaults.theme),
             default_cabinet: None,
             invoice_resume: None,
+            mail: crate::mail::MailSettings::default(),
         }
         .normalize()
     }
@@ -638,7 +654,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert!(version >= 6);
 
         // Un document valide, puis trois que les contraintes refusent.
         let insert = |name: &str, format: &str, data: &[u8]| {
@@ -652,5 +668,34 @@ mod tests {
         assert!(insert("   ", "pdf", b"%PDF").is_err(), "nom vide");
         assert!(insert("Radio", "gif", b"GIF89a").is_err(), "format inconnu");
         assert!(insert("Radio", "pdf", b"").is_err(), "fichier vide");
+    }
+
+    #[test]
+    fn envois_apres_la_version_6() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_until(&mut conn, 6).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at) VALUES (1, 'A', '{}', '');
+             INSERT INTO patients (id, family_name, birth_date, created_at) VALUES (1, 'P', '2000-01-01', '');
+             INSERT INTO invoices (id, kind, practitioner_id, year, sequence, date, patient_id,
+                amount_cents, payment_method, snapshot)
+             VALUES (1, 'invoice', 1, 2026, 1, '', 1, 5500, 'card', '{}');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        let insert = |recipient: &str, ok: i64| {
+            conn.execute(
+                "INSERT INTO invoice_emails (invoice_id, practitioner_id, sent_at, recipient, ok)
+                 VALUES (1, 1, '2026-11-27 10:00:00', ?1, ?2)",
+                rusqlite::params![recipient, ok],
+            )
+        };
+        assert!(insert("lea@example.fr", 1).is_ok());
+        assert!(insert("sans-arobase", 1).is_err(), "adresse sans @");
+        assert!(insert("lea@example.fr", 2).is_err(), "ok vaut 0 ou 1");
     }
 }

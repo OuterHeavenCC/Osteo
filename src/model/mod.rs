@@ -6,6 +6,7 @@ pub mod consultation;
 pub mod document;
 pub mod image;
 pub mod invoice;
+pub mod invoice_email;
 pub mod money;
 pub mod patient;
 pub mod practitioner;

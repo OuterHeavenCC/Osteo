@@ -9,13 +9,15 @@
 use std::collections::HashSet;
 
 use iced::widget::{
-    Column, button, column, container, image, pick_list, row, scrollable, space, text, text_input,
+    Column, button, column, container, image, pick_list, row, scrollable, space, text, text_editor,
+    text_input,
 };
 use iced::{Alignment, ContentFit, Element, Length};
 
 use super::auth::CabinetChoice;
 use super::style;
 use crate::auth;
+use crate::mail::{self, MailSettings, Security};
 use crate::model::Amount;
 use crate::model::Practitioner;
 use crate::model::practitioner::Rate;
@@ -28,6 +30,8 @@ pub enum Section {
     Rates,
     Invoicing,
     Password,
+    /// Messagerie d'envoi des factures.
+    Mail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,13 @@ pub enum Field {
     CurrentPassword,
     NewPassword,
     ConfirmPassword,
+    MailAddress,
+    MailName,
+    MailHost,
+    MailPort,
+    MailUsername,
+    MailPassword,
+    MailSubject,
 }
 
 impl Field {
@@ -58,13 +69,23 @@ impl Field {
             Field::CurrentPassword | Field::NewPassword | Field::ConfirmPassword => {
                 Section::Password
             }
+            Field::MailAddress
+            | Field::MailName
+            | Field::MailHost
+            | Field::MailPort
+            | Field::MailUsername
+            | Field::MailPassword
+            | Field::MailSubject => Section::Mail,
         }
     }
 
     fn is_secret(self) -> bool {
         matches!(
             self,
-            Field::CurrentPassword | Field::NewPassword | Field::ConfirmPassword
+            Field::CurrentPassword
+                | Field::NewPassword
+                | Field::ConfirmPassword
+                | Field::MailPassword
         )
     }
 }
@@ -117,6 +138,15 @@ pub enum ProfileMessage {
     PickImage(Slot),
     RemoveImage(Slot),
     PreviewInvoice,
+    // Messagerie d'envoi.
+    MailSecurity(Security),
+    MailBody(text_editor::Action),
+    /// Rétablit l'objet et le message par défaut.
+    MailResetTemplate,
+    /// E-mail d'essai (traité par l'application).
+    MailTest,
+    /// Oublie la messagerie et son mot de passe (traité par l'application).
+    MailForget,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +169,16 @@ pub struct ProfileForm {
     dirty: HashSet<Section>,
     error: Option<(Section, String)>,
     saved: Option<Section>,
+    mail_port: String,
+    /// Mot de passe saisi (pas encore rangé dans le trousseau).
+    mail_password: String,
+    mail_body: text_editor::Content,
+    /// Un mot de passe est déjà dans le trousseau pour ce compte.
+    pub mail_password_known: bool,
+    /// Résultat du dernier essai : (réussi ?, message).
+    pub mail_note: Option<(bool, String)>,
+    /// Envoi d'essai en cours.
+    pub mail_busy: bool,
 }
 
 impl ProfileForm {
@@ -159,11 +199,36 @@ impl ProfileForm {
             current_password: String::new(),
             new_password: String::new(),
             confirm_password: String::new(),
+            mail_port: p.profile.mail.port.to_string(),
+            mail_password: String::new(),
+            mail_body: text_editor::Content::with_text(&p.profile.mail.body_template),
+            mail_password_known: false,
+            mail_note: None,
+            mail_busy: false,
             draft: p.clone(),
             dirty: HashSet::new(),
             error: None,
             saved: None,
         }
+    }
+
+    /// Recharge la carte « E-mail d'envoi » depuis le praticien enregistré.
+    pub fn reset_mail(&mut self, p: &Practitioner) {
+        self.draft.profile.mail = p.profile.mail.clone();
+        self.mail_port = p.profile.mail.port.to_string();
+        self.mail_password.clear();
+        self.mail_body = text_editor::Content::with_text(&p.profile.mail.body_template);
+        self.dirty.remove(&Section::Mail);
+    }
+
+    /// Le mot de passe saisi, vidé du formulaire (il part au trousseau).
+    pub fn take_mail_password(&mut self) -> String {
+        std::mem::take(&mut self.mail_password)
+    }
+
+    /// La messagerie **enregistrée** est complète (l'essai porte sur elle).
+    fn saved_mail_configured(&self) -> bool {
+        !self.dirty.contains(&Section::Mail) && self.draft.profile.mail.is_configured()
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
@@ -189,6 +254,13 @@ impl ProfileForm {
             Field::CurrentPassword => &mut self.current_password,
             Field::NewPassword => &mut self.new_password,
             Field::ConfirmPassword => &mut self.confirm_password,
+            Field::MailAddress => &mut p.profile.mail.from_address,
+            Field::MailName => &mut p.profile.mail.from_name,
+            Field::MailHost => &mut p.profile.mail.host,
+            Field::MailPort => &mut self.mail_port,
+            Field::MailUsername => &mut p.profile.mail.username,
+            Field::MailPassword => &mut self.mail_password,
+            Field::MailSubject => &mut p.profile.mail.subject_template,
         }
     }
 
@@ -206,14 +278,68 @@ impl ProfileForm {
             Field::CurrentPassword => &self.current_password,
             Field::NewPassword => &self.new_password,
             Field::ConfirmPassword => &self.confirm_password,
+            Field::MailAddress => &p.profile.mail.from_address,
+            Field::MailName => &p.profile.mail.from_name,
+            Field::MailHost => &p.profile.mail.host,
+            Field::MailPort => &self.mail_port,
+            Field::MailUsername => &p.profile.mail.username,
+            Field::MailPassword => &self.mail_password,
+            Field::MailSubject => &p.profile.mail.subject_template,
         }
     }
 
     pub fn update(&mut self, message: ProfileMessage) {
         let section = match message {
+            ProfileMessage::Changed(Field::MailAddress, value) => {
+                // Lu avant d'emprunter `m` : Rust interdit de lire `self.draft`
+                // pendant qu'on en modifie une partie.
+                let full_name = self.draft.full_name();
+                let m = &mut self.draft.profile.mail;
+                // Identifiant : par défaut l'adresse elle-même.
+                if m.username.trim().is_empty() || m.username == m.from_address {
+                    m.username = value.trim().to_string();
+                }
+                // Messagerie connue : serveur pré-rempli.
+                if let Some(provider) = mail::provider_for(&value) {
+                    m.host = provider.host.into();
+                    m.port = provider.port;
+                    m.security = provider.security;
+                    self.mail_port = provider.port.to_string();
+                }
+                if m.from_name.trim().is_empty() {
+                    m.from_name = full_name;
+                }
+                self.draft.profile.mail.from_address = value;
+                self.mail_note = None;
+                Section::Mail
+            }
             ProfileMessage::Changed(field, value) => {
                 *self.field_mut(field) = value;
                 field.section()
+            }
+            ProfileMessage::MailSecurity(security) => {
+                let m = &mut self.draft.profile.mail;
+                m.security = security;
+                // Port habituel de ce type de connexion.
+                self.mail_port = match security {
+                    Security::Tls => "465",
+                    Security::StartTls => "587",
+                }
+                .into();
+                Section::Mail
+            }
+            ProfileMessage::MailBody(action) => {
+                let edit = action.is_edit();
+                self.mail_body.perform(action);
+                if !edit {
+                    return;
+                }
+                Section::Mail
+            }
+            ProfileMessage::MailResetTemplate => {
+                self.draft.profile.mail.subject_template = mail::DEFAULT_SUBJECT.into();
+                self.mail_body = text_editor::Content::with_text(mail::DEFAULT_BODY);
+                Section::Mail
             }
             ProfileMessage::RateChanged(index, field, value) => {
                 if let Some(rate) = self.rates.get_mut(index) {
@@ -323,6 +449,50 @@ impl ProfileForm {
                     .ok_or("Le numéro de reprise doit être un entier supérieur ou égal à 1.")?;
             }
             Section::Password => {} // traité par `password_change`
+            Section::Mail => {
+                let m = &d.profile.mail;
+                if !mail::is_valid_address(&m.from_address) {
+                    return Err("Adresse e-mail d'envoi invalide.".into());
+                }
+                if m.host.trim().is_empty() || m.username.trim().is_empty() {
+                    return Err("Le serveur d'envoi et l'identifiant sont obligatoires.".into());
+                }
+                let port: u16 = self
+                    .mail_port
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or("Le port doit être un nombre (465 ou 587 en général).")?;
+                let new = MailSettings {
+                    from_address: m.from_address.trim().into(),
+                    from_name: m.from_name.trim().into(),
+                    host: m.host.trim().into(),
+                    port,
+                    security: m.security,
+                    username: m.username.trim().into(),
+                    verified_at: None,
+                    subject_template: m.subject_template.trim().into(),
+                    body_template: self.mail_body.text().trim_end().into(),
+                };
+                let old = &p.profile.mail;
+                // Même compte : la vérification reste valable.
+                let same_account = (
+                    &old.from_address,
+                    &old.host,
+                    old.port,
+                    old.security,
+                    &old.username,
+                ) == (
+                    &new.from_address,
+                    &new.host,
+                    new.port,
+                    new.security,
+                    &new.username,
+                );
+                let verified_at = if same_account { old.verified_at } else { None };
+                p.profile.mail = MailSettings { verified_at, ..new };
+            }
         }
         Ok(p)
     }
@@ -525,6 +695,7 @@ pub fn view<'a>(
                 rates_card(c, form),
                 invoicing,
                 visuals_card(c, &status),
+                mail_card(c, form),
                 preferences,
                 password_card,
             ]
@@ -535,6 +706,146 @@ pub fn view<'a>(
     )
     .height(Length::Fill)
     .into()
+}
+
+/// La messagerie d'envoi des factures.
+fn mail_card<'a>(c: &'static Colors, form: &'a ProfileForm) -> Element<'a, ProfileMessage> {
+    let input =
+        |field: Field, label: &'a str, placeholder: &'a str| -> Element<'a, ProfileMessage> {
+            column![
+                text(label).size(13).font(SEMIBOLD).color(c.text),
+                text_input(placeholder, form.value(field))
+                    .secure(field.is_secret())
+                    .on_input(move |v| ProfileMessage::Changed(field, v))
+                    .padding([10, 12])
+                    .style(style::input(c)),
+            ]
+            .spacing(6)
+            .width(Length::Fill)
+            .into()
+        };
+    let m = &form.draft.profile.mail;
+    let provider = mail::provider_for(&m.from_address);
+
+    let mut col = column![
+        text("Vos factures partent de votre propre adresse : vos patients peuvent vous répondre directement.")
+            .size(12)
+            .color(c.muted),
+        row![
+            input(Field::MailAddress, "Adresse d'envoi", "prenom.nom@exemple.fr"),
+            input(Field::MailName, "Nom affiché", ""),
+        ]
+        .spacing(16),
+        row![
+            input(Field::MailHost, "Serveur d'envoi (SMTP)", "smtp.exemple.fr"),
+            container(input(Field::MailPort, "Port", "465")).width(110),
+            column![
+                text("Sécurité").size(13).font(SEMIBOLD).color(c.text),
+                pick_list(&Security::ALL[..], Some(m.security), ProfileMessage::MailSecurity)
+                    .padding([10, 12])
+                    .style(style::dropdown(c))
+                    .menu_style(style::dropdown_menu(c)),
+            ]
+            .spacing(6),
+        ]
+        .spacing(16),
+        row![
+            input(Field::MailUsername, "Identifiant", ""),
+            input(
+                Field::MailPassword,
+                "Mot de passe d'application",
+                if form.mail_password_known { "Enregistré dans le trousseau" } else { "" },
+            ),
+        ]
+        .spacing(16),
+    ]
+    .spacing(16);
+
+    let mut help = String::from(
+        "Le mot de passe est rangé dans le trousseau sécurisé de votre ordinateur, jamais dans la base Osteo ni dans les sauvegardes.",
+    );
+    if let Some(p) = provider {
+        help.push_str(&format!(" {} : serveur réglé automatiquement.", p.name));
+        if let Some(url) = p.help {
+            help.push_str(&format!(" Créez un mot de passe d'application sur {url}"));
+        }
+    }
+    col = col.push(text(help).size(12).color(c.muted));
+
+    col = col.push(
+        column![
+            text("Objet de l'e-mail")
+                .size(13)
+                .font(SEMIBOLD)
+                .color(c.text),
+            text_input("", &m.subject_template)
+                .on_input(|v| ProfileMessage::Changed(Field::MailSubject, v))
+                .padding([10, 12])
+                .style(style::input(c)),
+            text("Message").size(13).font(SEMIBOLD).color(c.text),
+            text_editor(&form.mail_body)
+                .on_action(ProfileMessage::MailBody)
+                .min_height(120)
+                .padding(10)
+                .style(style::editor(c)),
+            row![
+                text("Champs : {prénom} {nom} {numéro} {date} {montant} {praticien} {document}")
+                    .size(12)
+                    .color(c.muted)
+                    .width(Length::Fill),
+                button(text("Rétablir le message par défaut").size(13))
+                    .padding([6, 10])
+                    .style(style::secondary_button(c))
+                    .on_press(ProfileMessage::MailResetTemplate),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6),
+    );
+
+    let configured = form.saved_mail_configured();
+    let mut actions = row![].spacing(8).align_y(Alignment::Center);
+    let note: Element<'a, ProfileMessage> = match (&form.mail_note, form.mail_busy, m.verified_at) {
+        (_, true, _) => text("Envoi de l'e-mail d'essai…")
+            .size(13)
+            .color(c.muted)
+            .into(),
+        (Some((true, message)), _, _) => {
+            text(message.as_str()).size(13).color(c.accent_text).into()
+        }
+        (Some((false, message)), _, _) => text(message.as_str()).size(13).color(c.danger).into(),
+        (None, _, Some(at)) => text(format!("✓ Vérifiée le {}", at.format("%d/%m/%Y")))
+            .size(13)
+            .color(c.accent_text)
+            .into(),
+        _ => space().into(),
+    };
+    actions = actions
+        .push(container(note).width(Length::Fill))
+        .push(
+            button(text("Envoyer un e-mail d'essai").size(13))
+                .padding([8, 12])
+                .style(style::secondary_button(c))
+                .on_press_maybe(
+                    (configured && !form.mail_busy).then_some(ProfileMessage::MailTest),
+                ),
+        )
+        .push(
+            button(text("Déconnecter").size(13))
+                .padding([8, 12])
+                .style(style::secondary_button(c))
+                .on_press_maybe(configured.then_some(ProfileMessage::MailForget)),
+        );
+    col = col.push(actions);
+
+    card(
+        c,
+        form,
+        Some(Section::Mail),
+        "E-mail d'envoi des factures",
+        col,
+    )
 }
 
 fn rates_card<'a>(c: &'static Colors, form: &'a ProfileForm) -> Element<'a, ProfileMessage> {

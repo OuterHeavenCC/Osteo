@@ -186,6 +186,34 @@ pub fn list_item(
     }
 }
 
+/// Bouton « réussi » (texte d'accent sur fond d'accent pâle, la paire du
+/// menu actif) : par exemple « Envoyée le 27/11 ».
+pub fn success_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: Some(c.accent_soft.into()),
+        text_color: c.accent_text,
+        border: outline(
+            c,
+            if is_hovered(status) {
+                c.accent_text
+            } else {
+                c.accent_soft
+            },
+        ),
+        shadow: button_shadow(c, status),
+        ..Default::default()
+    }
+}
+
+/// Le voile derrière une fenêtre modale : la page s'assombrit (aucun texte
+/// n'est posé directement dessus).
+pub fn backdrop(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Color { a: 0.45, ..c.text }.into()),
+        ..Default::default()
+    }
+}
+
 /// Bouton d'alerte (texte rouge sur fond rouge pâle) : survolé ou actif,
 /// il prend une bordure rouge ; le fond ne change pas, pour rester lisible.
 pub fn alert_button(

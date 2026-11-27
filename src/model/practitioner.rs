@@ -62,6 +62,9 @@ pub struct Profile {
 
     /// Reprise de la numérotation après un import (voir `InvoiceResume`).
     pub invoice_resume: Option<InvoiceResume>,
+
+    /// Messagerie d'envoi des factures (le mot de passe est dans le trousseau).
+    pub mail: crate::mail::MailSettings,
 }
 
 /// Après l'import d'une base d'un autre logiciel : pendant l'année `year`,
@@ -90,6 +93,7 @@ impl Default for Profile {
             theme: "clair".into(),
             default_cabinet: None,
             invoice_resume: None,
+            mail: crate::mail::MailSettings::default(),
         }
     }
 }
