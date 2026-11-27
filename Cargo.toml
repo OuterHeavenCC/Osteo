@@ -1,0 +1,24 @@
+[package]
+name = "osteo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "7.0.0"
+iced = { version = "0.14", features = ["smol"] }
+open = "5.4.5"
+rfd = "0.18"
+rusqlite = { version = "0.43", features = ["backup", "bundled", "chrono"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+typst = "0.15.1"
+typst-as-lib = "0.18"
+typst-pdf = "0.15.1"
+
+# Exécutable de production : plus petit et un peu plus rapide.
+# (Compilation plus longue : réservé à `cargo build --release`.)
+[profile.release]
+strip = true        # retire les symboles de débogage
+lto = "thin"        # optimise à travers les dépendances
+codegen-units = 1   # meilleure optimisation globale

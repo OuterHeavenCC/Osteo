@@ -1,0 +1,198 @@
+//! Requêtes sur la table `consultations`.
+//!
+//! Les onze colonnes de texte libre suivent l'enum `TextField` : plutôt que
+//! de les écrire à la main dans chaque requête, on génère le SQL en
+//! parcourant `TextField::ALL`. Ajouter un champ = une variante + une colonne.
+
+use std::collections::HashMap;
+
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use rusqlite::types::Value;
+use rusqlite::{Row, params, params_from_iter};
+
+use super::{Db, Result};
+use crate::model::consultation::{Consultation, Kind, Status, TextField};
+
+const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
+/// Colonnes communes, avant les textes libres.
+const BASE_COLUMNS: [&str; 5] = ["patient_id", "date", "kind", "status", "reason"];
+
+/// Nom de la colonne SQL d'un champ texte.
+fn column(field: TextField) -> &'static str {
+    match field {
+        TextField::Anamnesis => "anamnesis",
+        TextField::GeneralState => "general_state",
+        TextField::Orl => "orl",
+        TextField::Visceral => "visceral",
+        TextField::CardioPulmo => "cardio_pulmo",
+        TextField::UroGyneco => "uro_gyneco",
+        TextField::Periphery => "periphery",
+        TextField::Examination => "examination",
+        TextField::Diagnosis => "diagnosis",
+        TextField::Treatment => "treatment",
+        TextField::Conclusion => "conclusion",
+    }
+}
+
+/// Toutes les colonnes écrites, dans l'ordre de `values`.
+fn columns() -> Vec<&'static str> {
+    BASE_COLUMNS.into_iter().chain(TextField::ALL.map(column)).collect()
+}
+
+/// Les valeurs à écrire, dans l'ordre de `columns`.
+///
+/// `Value` est le type « valeur SQL quelconque » de rusqlite : un `Vec<Value>`
+/// peut mélanger entiers et textes.
+fn values(c: &Consultation) -> Vec<Value> {
+    let mut values = vec![
+        Value::Integer(c.patient_id),
+        Value::Text(c.date.format(DATE_FORMAT).to_string()),
+        Value::Text(c.kind.code().to_string()),
+        Value::Text(c.status.code().to_string()),
+        Value::Text(c.reason.clone()),
+    ];
+    values.extend(TextField::ALL.map(|f| Value::Text(c.text(f).to_string())));
+    values
+}
+
+fn from_row(row: &Row) -> rusqlite::Result<Consultation> {
+    let kind: String = row.get("kind")?;
+    let status: String = row.get("status")?;
+
+    let mut c = Consultation::new(row.get("patient_id")?);
+    c.id = Some(row.get("id")?);
+    c.date = row.get("date")?;
+    // Les contraintes CHECK de la table garantissent des codes valides ;
+    // `unwrap_or` reste une sécurité si la base a été modifiée à la main.
+    c.kind = Kind::from_code(&kind).unwrap_or(Kind::Normal);
+    c.status = Status::from_code(&status).unwrap_or(Status::InProgress);
+    c.reason = row.get("reason")?;
+    for field in TextField::ALL {
+        c.set_text(field, row.get(column(field))?);
+    }
+    Ok(c)
+}
+
+impl Db {
+    /// Les consultations d'un patient, de la plus récente à la plus ancienne.
+    pub fn consultations_of(&self, patient_id: i64) -> Result<Vec<Consultation>> {
+        let sql = format!(
+            "SELECT id, {} FROM consultations WHERE patient_id = ?1
+             ORDER BY date DESC, id DESC",
+            columns().join(", ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_map([patient_id], from_row)?.collect()
+    }
+
+    pub fn insert_consultation(&self, c: &Consultation) -> Result<i64> {
+        let columns = columns();
+        // « ?1, ?2, … ?16 »
+        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "INSERT INTO consultations ({}) VALUES ({})",
+            columns.join(", "),
+            placeholders.join(", ")
+        );
+        self.conn.execute(&sql, params_from_iter(values(c)))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_consultation(&self, c: &Consultation) -> Result<()> {
+        let id = c.id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let columns = columns();
+        let n = columns.len();
+        // « patient_id = ?1, date = ?2, … »
+        let assignments: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{col} = ?{}", i + 1))
+            .collect();
+        let sql = format!(
+            "UPDATE consultations SET {}, updated_at = ?{} WHERE id = ?{}",
+            assignments.join(", "),
+            n + 1,
+            n + 2
+        );
+
+        let mut values = values(c);
+        values.push(Value::Text(Local::now().naive_local().format(DATE_FORMAT).to_string()));
+        values.push(Value::Integer(id));
+        self.conn.execute(&sql, params_from_iter(values))?;
+        Ok(())
+    }
+
+    pub fn delete_consultation(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM consultations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Date de la dernière consultation de chaque patient (pour la liste).
+    pub fn last_visits(&self) -> Result<HashMap<i64, NaiveDate>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT patient_id, MAX(date) FROM consultations GROUP BY patient_id")?;
+        stmt.query_map([], |row| {
+            let date: NaiveDateTime = row.get(1)?;
+            Ok((row.get(0)?, date.date()))
+        })?
+        // Un itérateur de paires (clé, valeur) se collecte en HashMap.
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Patient;
+
+    fn base_avec_patient() -> (Db, i64) {
+        let db = Db::open_in_memory().unwrap();
+        let p = Patient::new("Martin", "Léa", NaiveDate::from_ymd_opt(1992, 3, 12).unwrap());
+        let id = db.insert_patient(&p).unwrap();
+        (db, id)
+    }
+
+    #[test]
+    fn cycle_complet() {
+        let (db, patient_id) = base_avec_patient();
+        let mut c = Consultation::new(patient_id);
+        c.reason = "Lombalgie aiguë".into();
+        c.set_text(TextField::Anamnesis, "Depuis 4 jours".into());
+
+        let id = db.insert_consultation(&c).unwrap();
+        c.id = Some(id);
+        assert_eq!(db.consultations_of(patient_id).unwrap(), vec![c.clone()]);
+
+        c.status = Status::Closed;
+        c.set_text(TextField::Treatment, "Techniques fonctionnelles".into());
+        db.update_consultation(&c).unwrap();
+        assert_eq!(db.consultations_of(patient_id).unwrap()[0], c);
+
+        assert_eq!(db.last_visits().unwrap().get(&patient_id), Some(&c.date.date()));
+
+        db.delete_consultation(id).unwrap();
+        assert!(db.consultations_of(patient_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn plus_recente_en_premier() {
+        let (db, patient_id) = base_avec_patient();
+        let mut ancienne = Consultation::new(patient_id);
+        ancienne.date = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        db.insert_consultation(&ancienne).unwrap();
+        db.insert_consultation(&Consultation::new(patient_id)).unwrap();
+
+        let liste = db.consultations_of(patient_id).unwrap();
+        assert!(liste[0].date > liste[1].date);
+    }
+
+    #[test]
+    fn impossible_de_supprimer_un_patient_avec_consultations() {
+        let (db, patient_id) = base_avec_patient();
+        db.insert_consultation(&Consultation::new(patient_id)).unwrap();
+        let resultat = db.conn.execute("DELETE FROM patients WHERE id = ?1", [patient_id]);
+        assert!(resultat.is_err(), "la clé étrangère doit protéger l'historique");
+    }
+}

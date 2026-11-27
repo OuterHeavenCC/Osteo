@@ -1,0 +1,300 @@
+//! L'éditeur d'une consultation, avec enregistrement automatique.
+//!
+//! Les textes longs utilisent le widget `text_editor` d'Iced, dont le
+//! contenu (`text_editor::Content`) vit dans notre état : c'est lui qui
+//! retient le texte, le curseur et la sélection.
+//!
+//! On ne touche pas la base à chaque frappe : l'éditeur se marque « modifié »
+//! (`dirty`), et l'application l'enregistre toutes les deux secondes, ainsi
+//! qu'à chaque changement de patient, d'onglet ou à la fermeture.
+
+use chrono::{Local, NaiveTime};
+use iced::widget::{
+    Column, Row, button, column, container, row, space, text, text_editor, text_input,
+};
+use iced::{Alignment, Element, Length};
+
+use super::style;
+use crate::model::consultation::{Consultation, Kind, Status, TextField};
+use crate::theme::{BOLD, Colors, SEMIBOLD};
+
+#[derive(Debug, Clone)]
+pub enum EditorMessage {
+    ReasonChanged(String),
+    KindPicked(Kind),
+    Edit(TextField, text_editor::Action),
+    ToggleSpheres,
+    Close,
+    Reopen,
+}
+
+pub struct ConsultationEditor {
+    /// Dernières valeurs connues (date, type, statut, motif).
+    consultation: Consultation,
+    /// Un contenu d'éditeur par champ, dans l'ordre de `TextField::ALL`.
+    contents: Vec<text_editor::Content>,
+    show_spheres: bool,
+    /// Des modifications attendent d'être enregistrées.
+    pub dirty: bool,
+    last_saved: Option<NaiveTime>,
+}
+
+impl ConsultationEditor {
+    pub fn open(consultation: Consultation) -> Self {
+        let contents = TextField::ALL
+            .iter()
+            .map(|&field| text_editor::Content::with_text(consultation.text(field)))
+            .collect();
+        // On déplie les sphères d'office si l'une d'elles est déjà remplie.
+        let show_spheres = TextField::SPHERES
+            .iter()
+            .any(|&f| !consultation.text(f).is_empty());
+        Self { consultation, contents, show_spheres, dirty: false, last_saved: None }
+    }
+
+    pub fn id(&self) -> Option<i64> {
+        self.consultation.id
+    }
+
+    /// La consultation telle qu'elle est à l'écran, prête à enregistrer.
+    pub fn consultation(&self) -> Consultation {
+        let mut c = self.consultation.clone();
+        for (field, content) in TextField::ALL.iter().zip(&self.contents) {
+            c.set_text(*field, content.text());
+        }
+        c
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.dirty = false;
+        self.last_saved = Some(Local::now().time());
+    }
+
+    pub fn update(&mut self, message: EditorMessage) {
+        let closed = self.consultation.is_closed();
+        match message {
+            EditorMessage::ReasonChanged(reason) if !closed => {
+                self.consultation.reason = reason;
+                self.dirty = true;
+            }
+            EditorMessage::KindPicked(kind) if !closed => {
+                self.consultation.kind = kind;
+                self.dirty = true;
+            }
+            EditorMessage::Edit(field, action) => {
+                // Une consultation clôturée reste lisible et sélectionnable
+                // (copier un passage), mais on refuse les modifications.
+                if closed && action.is_edit() {
+                    return;
+                }
+                if action.is_edit() {
+                    self.dirty = true;
+                }
+                self.contents[field as usize].perform(action);
+            }
+            EditorMessage::ToggleSpheres => self.show_spheres = !self.show_spheres,
+            EditorMessage::Close => {
+                self.consultation.status = Status::Closed;
+                self.dirty = true;
+            }
+            EditorMessage::Reopen => {
+                self.consultation.status = Status::InProgress;
+                self.dirty = true;
+            }
+            // Les gardes `if !closed` ci-dessus laissent passer ces cas.
+            EditorMessage::ReasonChanged(_) | EditorMessage::KindPicked(_) => {}
+        }
+    }
+}
+
+// ───────────────────────────── Affichage ─────────────────────────────
+
+pub fn view<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'a, EditorMessage> {
+    let consultation = &editor.consultation;
+    let closed = consultation.is_closed();
+
+    let kinds = Row::with_children(Kind::ALL.into_iter().map(|kind| {
+        button(text(kind.label()).size(13))
+            .padding([6, 10])
+            .style(style::choice(c, consultation.kind == kind))
+            .on_press_maybe((!closed).then_some(EditorMessage::KindPicked(kind)))
+            .into()
+    }))
+    .spacing(6);
+
+    let header = row![
+        column![
+            text(format!(
+                "CONSULTATION DU {}",
+                consultation.date.format("%d/%m/%Y · %H:%M")
+            ))
+            .size(12)
+            .font(SEMIBOLD)
+            .color(c.muted),
+            text_input("Motif de consultation (ex. lombalgie aiguë)", &consultation.reason)
+                .on_input_maybe((!closed).then_some(EditorMessage::ReasonChanged))
+                .size(18)
+                .padding([8, 10])
+                .style(style::input(c)),
+        ]
+        .spacing(6)
+        .width(Length::Fill),
+        kinds,
+    ]
+    .spacing(16)
+    .align_y(Alignment::End);
+
+    let field = |f: TextField| field(c, editor, f, closed);
+
+    let mut body = column![
+        header,
+        field(TextField::Anamnesis),
+        row![field(TextField::Examination), field(TextField::Treatment)].spacing(16),
+        field(TextField::Diagnosis),
+        field(TextField::Conclusion),
+        button(
+            text(if editor.show_spheres {
+                "▾ Questionnaire des sphères"
+            } else {
+                "▸ Questionnaire des sphères"
+            })
+            .font(SEMIBOLD)
+            .color(c.accent_text),
+        )
+        .padding(0)
+        .style(style::tab(c, true))
+        .on_press(EditorMessage::ToggleSpheres),
+    ]
+    .spacing(18);
+
+    if editor.show_spheres {
+        // Les six sphères, deux par ligne.
+        let rows = TextField::SPHERES.chunks(2).map(|pair| {
+            Row::with_children(pair.iter().map(|&f| field(f))).spacing(16).into()
+        });
+        body = body.push(Column::with_children(rows).spacing(16));
+    }
+
+    container(column![body, footer(c, editor)].spacing(22))
+        .padding([20, 22])
+        .width(Length::Fill)
+        .style(style::card(c))
+        .into()
+}
+
+/// Un champ texte multi-ligne avec son libellé.
+fn field<'a>(
+    c: &'static Colors,
+    editor: &'a ConsultationEditor,
+    field: TextField,
+    closed: bool,
+) -> Element<'a, EditorMessage> {
+    let placeholder = if closed { "—" } else { "…" };
+    column![
+        text(field.label()).size(13).font(SEMIBOLD).color(c.text),
+        text_editor(&editor.contents[field as usize])
+            .placeholder(placeholder)
+            .on_action(move |action| EditorMessage::Edit(field, action))
+            .min_height(72)
+            .padding(10)
+            .style(style::editor(c)),
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .into()
+}
+
+fn footer<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'a, EditorMessage> {
+    let status = match (editor.dirty, editor.last_saved) {
+        (true, _) => "Modifications en cours…".to_string(),
+        (false, Some(time)) => format!("✓ Enregistré à {}", time.format("%H:%M:%S")),
+        (false, None) => "✓ Enregistré".to_string(),
+    };
+
+    let action = if editor.consultation.is_closed() {
+        row![
+            text("Consultation clôturée").font(SEMIBOLD).color(c.muted),
+            button(text("Rouvrir").font(SEMIBOLD))
+                .padding([10, 16])
+                .style(style::secondary_button(c))
+                .on_press(EditorMessage::Reopen),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            button(text("Clôturer la consultation").font(SEMIBOLD))
+                .padding([10, 18])
+                .style(style::primary_button(c))
+                .on_press(EditorMessage::Close),
+        ]
+    };
+
+    row![text(status).size(13).color(c.muted), space::horizontal(), action]
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// La colonne chronologique des consultations du patient.
+pub fn timeline<'a, M: Clone + 'a>(
+    c: &'static Colors,
+    consultations: &'a [Consultation],
+    open: Option<i64>,
+    on_new: M,
+    on_select: impl Fn(i64) -> M,
+) -> Element<'a, M> {
+    let items = consultations.iter().filter_map(|consultation| {
+        // `?` dans une closure de `filter_map` : saute les entrées sans id.
+        let id = consultation.id?;
+        let reason = if consultation.reason.trim().is_empty() {
+            "Sans motif".to_string()
+        } else {
+            consultation.reason.clone()
+        };
+        let mut line = row![text(consultation.date.format("%d/%m/%Y").to_string()).font(SEMIBOLD).color(c.text)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if !consultation.is_closed() {
+            line = line.push(
+                container(text("En cours").size(11).font(SEMIBOLD).color(c.accent_text))
+                    .padding([2, 6])
+                    .style(style::tag(c.accent_soft)),
+            );
+        }
+        Some(
+            button(column![line, text(reason).size(13).color(c.muted)].spacing(2))
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(style::list_item(c, open == Some(id)))
+                .on_press(on_select(id))
+                .into(),
+        )
+    });
+
+    column![
+        button(text("+ Nouvelle consultation").font(SEMIBOLD))
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(style::primary_button(c))
+            .on_press(on_new),
+        Column::with_children(items).spacing(4),
+    ]
+    .spacing(14)
+    .width(230)
+    .into()
+}
+
+/// Rien à afficher : aucune consultation pour ce patient.
+pub fn empty<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
+    container(
+        column![
+            text("Aucune consultation").size(16).font(BOLD).color(c.text),
+            text("Créez la première avec « Nouvelle consultation ».").color(c.muted),
+        ]
+        .spacing(6),
+    )
+    .padding([20, 22])
+    .width(Length::Fill)
+    .style(style::card(c))
+    .into()
+}

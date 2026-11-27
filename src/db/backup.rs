@@ -1,0 +1,246 @@
+//! Copie et restauration de la base.
+//!
+//! Une sauvegarde est simplement une copie complète de la base SQLite, en
+//! un seul fichier. On la produit avec `VACUUM INTO`, qui écrit une copie
+//! cohérente et compacte même pendant que l'application tourne.
+
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags};
+
+use super::{Db, migrations};
+
+/// Ce que contient une sauvegarde, pour la montrer avant de restaurer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupInfo {
+    pub version: i64,
+    pub patients: i64,
+    pub consultations: i64,
+    pub invoices: i64,
+}
+
+/// Les erreurs possibles, avec un message compréhensible pour l'utilisateur.
+///
+/// Un `enum` d'erreurs maison plutôt qu'une simple `String` : le code
+/// appelant (et les tests) peut distinguer les cas avec un `match`.
+#[derive(Debug)]
+pub enum BackupError {
+    NotABackup,
+    TooRecent(i64),
+    Corrupted(String),
+    Io(String),
+    Sql(rusqlite::Error),
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackupError::NotABackup => write!(f, "ce fichier n'est pas une sauvegarde Osteo"),
+            BackupError::TooRecent(v) => write!(
+                f,
+                "cette sauvegarde vient d'une version plus récente d'Osteo (schéma {v}) : mettez le logiciel à jour"
+            ),
+            BackupError::Corrupted(detail) => write!(f, "la sauvegarde est endommagée ({detail})"),
+            BackupError::Io(detail) => write!(f, "{detail}"),
+            BackupError::Sql(e) => write!(f, "erreur de base de données : {e}"),
+        }
+    }
+}
+
+/// Grâce à `From`, l'opérateur `?` convertit tout seul une erreur rusqlite
+/// en `BackupError`.
+impl From<rusqlite::Error> for BackupError {
+    fn from(e: rusqlite::Error) -> Self {
+        // SQLite répond « file is not a database » à l'ouverture d'un
+        // fichier qui n'en est pas une.
+        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) {
+            BackupError::NotABackup
+        } else {
+            BackupError::Sql(e)
+        }
+    }
+}
+
+/// Vérifie qu'un fichier est une sauvegarde lisible et résume son contenu.
+pub fn inspect_backup(path: &Path) -> Result<BackupInfo, BackupError> {
+    if !path.is_file() {
+        return Err(BackupError::Io(format!("fichier introuvable : {}", path.display())));
+    }
+    // Lecture seule : on ne touche surtout pas au fichier choisi.
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(BackupError::Corrupted(check));
+    }
+
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let has_patients: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'patients')",
+        [],
+        |r| r.get(0),
+    )?;
+    if version < 1 || !has_patients {
+        return Err(BackupError::NotABackup);
+    }
+    if version > migrations::current_version() {
+        return Err(BackupError::TooRecent(version));
+    }
+
+    let count = |table: &str| -> Result<i64, BackupError> {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(0); // table apparue dans une version ultérieure
+        }
+        Ok(conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+    };
+
+    Ok(BackupInfo {
+        version,
+        patients: count("patients")?,
+        consultations: count("consultations")?,
+        invoices: count("invoices")?,
+    })
+}
+
+impl Db {
+    /// Écrit une copie complète de la base dans `path`.
+    ///
+    /// On écrit d'abord dans un fichier temporaire, puis on le renomme : une
+    /// coupure de courant ne peut jamais laisser une sauvegarde à moitié écrite.
+    pub fn backup_to(&self, path: &Path) -> Result<(), BackupError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| BackupError::Io(format!("création du dossier {} : {e}", dir.display())))?;
+        }
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp); // VACUUM INTO refuse un fichier existant
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| BackupError::Io(format!("chemin non pris en charge : {}", tmp.display())))?;
+
+        self.conn.execute("VACUUM INTO ?1", [tmp_str])?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| BackupError::Io(format!("écriture de {} : {e}", path.display())))?;
+        Ok(())
+    }
+
+    /// Remplace tout le contenu de la base par celui d'une sauvegarde.
+    ///
+    /// On utilise l'API « backup » de SQLite à l'envers : les pages de la
+    /// sauvegarde sont recopiées dans notre connexion, qui reste ouverte.
+    /// Une sauvegarde plus ancienne est ensuite mise à niveau (migrations).
+    pub fn restore_from(&mut self, path: &Path) -> Result<BackupInfo, BackupError> {
+        let info = inspect_backup(path)?;
+        let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Backup::new(&source, &mut self.conn)?.run_to_completion(256, Duration::ZERO, None)?;
+        migrations::run(&mut self.conn)?;
+        Ok(info)
+    }
+
+    /// Nombre de lignes modifiées depuis l'ouverture de la base : sert à
+    /// savoir s'il y a quelque chose de neuf à sauvegarder.
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Patient;
+    use chrono::NaiveDate;
+    use std::path::PathBuf;
+
+    /// Un dossier temporaire propre à chaque test.
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("osteo-backup-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn db_with(names: &[&str]) -> Db {
+        let db = Db::open_in_memory().unwrap();
+        for name in names {
+            let p = Patient::new(name, "Test", NaiveDate::from_ymd_opt(1990, 1, 1).unwrap());
+            db.insert_patient(&p).unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn sauvegarde_puis_restauration() {
+        let dir = tmp_dir("aller-retour");
+        let file = dir.join("copie.osteo");
+        let source = db_with(&["Martin", "Bernard"]);
+        source.backup_to(&file).unwrap();
+
+        let info = inspect_backup(&file).unwrap();
+        assert_eq!(info.patients, 2);
+        assert_eq!(info.version, migrations::current_version());
+
+        let mut other = db_with(&["Autre"]);
+        other.restore_from(&file).unwrap();
+        let names: Vec<String> = other.patients().unwrap().into_iter().map(|p| p.family_name).collect();
+        assert_eq!(names, vec!["Bernard", "Martin"], "le contenu a été remplacé");
+    }
+
+    #[test]
+    fn un_fichier_quelconque_est_refuse() {
+        let dir = tmp_dir("faux");
+        let file = dir.join("notes.osteo");
+        std::fs::write(&file, "ceci n'est pas une base de données, juste du texte assez long").unwrap();
+        assert!(matches!(inspect_backup(&file), Err(BackupError::NotABackup)));
+    }
+
+    #[test]
+    fn une_base_sqlite_etrangere_est_refusee() {
+        let dir = tmp_dir("etrangere");
+        let file = dir.join("autre.db");
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch("CREATE TABLE recettes (nom TEXT);").unwrap();
+        drop(conn);
+        assert!(matches!(inspect_backup(&file), Err(BackupError::NotABackup)));
+    }
+
+    #[test]
+    fn une_sauvegarde_trop_recente_est_refusee() {
+        let dir = tmp_dir("recente");
+        let file = dir.join("futur.osteo");
+        db_with(&["Martin"]).backup_to(&file).unwrap();
+        Connection::open(&file).unwrap().pragma_update(None, "user_version", 999).unwrap();
+        assert!(matches!(inspect_backup(&file), Err(BackupError::TooRecent(999))));
+    }
+
+    #[test]
+    fn une_ancienne_sauvegarde_est_mise_a_niveau() {
+        let dir = tmp_dir("ancienne");
+        let file = dir.join("v1.osteo");
+        // Une base telle qu'elle était après la toute première version.
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(migrations::MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO patients (family_name, first_name, birth_date, created_at)
+             VALUES ('Martin', 'Léa', '1992-03-12', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut db = db_with(&[]);
+        let info = db.restore_from(&file).unwrap();
+        assert_eq!(info.version, 1);
+        assert_eq!(db.patients().unwrap().len(), 1);
+        // Les tables des versions suivantes existent maintenant.
+        assert!(db.invoices().unwrap().is_empty());
+    }
+}

@@ -1,0 +1,296 @@
+use chrono::{Datelike, Local, NaiveDate};
+
+/// Sexe du patient, tel qu'enregistré en base (`'F'` ou `'M'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sex {
+    Female,
+    Male,
+}
+
+impl Sex {
+    pub const ALL: [Sex; 2] = [Sex::Female, Sex::Male];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Sex::Female => "F",
+            Sex::Male => "M",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "F" => Some(Sex::Female),
+            "M" => Some(Sex::Male),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sex::Female => "Femme",
+            Sex::Male => "Homme",
+        }
+    }
+}
+
+/// Latéralité (`'L'` gaucher, `'R'` droitier), comme dans LibreOsteo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Laterality {
+    Left,
+    Right,
+}
+
+impl Laterality {
+    pub const ALL: [Laterality; 2] = [Laterality::Right, Laterality::Left];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Laterality::Left => "L",
+            Laterality::Right => "R",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "L" => Some(Laterality::Left),
+            "R" => Some(Laterality::Right),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Laterality::Left => "Gaucher",
+            Laterality::Right => "Droitier",
+        }
+    }
+}
+
+/// Les rubriques d'antécédents, modifiables dans l'onglet du même nom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryField {
+    CurrentTreatment,
+    Surgical,
+    Medical,
+    Family,
+    Trauma,
+    Reports,
+}
+
+impl HistoryField {
+    pub const ALL: [HistoryField; 6] = [
+        HistoryField::CurrentTreatment,
+        HistoryField::Surgical,
+        HistoryField::Medical,
+        HistoryField::Family,
+        HistoryField::Trauma,
+        HistoryField::Reports,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryField::CurrentTreatment => "Traitement en cours",
+            HistoryField::Surgical => "Chirurgicaux",
+            HistoryField::Medical => "Médicaux",
+            HistoryField::Family => "Familiaux",
+            HistoryField::Trauma => "Traumatiques",
+            HistoryField::Reports => "Comptes rendus médicaux",
+        }
+    }
+}
+
+/// Un patient.
+///
+/// Les champs texte facultatifs sont des `String` vides plutôt que des
+/// `Option<String>` : un champ de formulaire vide, c'est simplement "".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Patient {
+    /// `None` tant que le patient n'a pas été enregistré en base.
+    pub id: Option<i64>,
+    pub family_name: String,
+    /// Nom de naissance, s'il diffère du nom d'usage.
+    pub birth_name: String,
+    pub first_name: String,
+    pub birth_date: NaiveDate,
+    pub sex: Option<Sex>,
+    pub laterality: Option<Laterality>,
+
+    pub mobile_phone: String,
+    pub phone: String,
+    pub email: String,
+    pub address_street: String,
+    pub address_complement: String,
+    pub address_zipcode: String,
+    pub address_city: String,
+
+    pub job: String,
+    pub hobbies: String,
+    pub smoker: bool,
+    /// Information à afficher en évidence (allergie, contre-indication…).
+    pub important_info: String,
+
+    // Antécédents : édités dans l'onglet du même nom (étape suivante).
+    pub current_treatment: String,
+    pub surgical_history: String,
+    pub medical_history: String,
+    pub family_history: String,
+    pub trauma_history: String,
+    pub medical_reports: String,
+
+    /// Date du recueil du consentement (RGPD).
+    pub consent_date: Option<NaiveDate>,
+    pub created_at: NaiveDate,
+}
+
+impl Patient {
+    /// Un patient vierge, prêt à être rempli par le formulaire.
+    pub fn new(family_name: &str, first_name: &str, birth_date: NaiveDate) -> Self {
+        Self {
+            id: None,
+            family_name: family_name.to_string(),
+            birth_name: String::new(),
+            first_name: first_name.to_string(),
+            birth_date,
+            sex: None,
+            laterality: None,
+            mobile_phone: String::new(),
+            phone: String::new(),
+            email: String::new(),
+            address_street: String::new(),
+            address_complement: String::new(),
+            address_zipcode: String::new(),
+            address_city: String::new(),
+            job: String::new(),
+            hobbies: String::new(),
+            smoker: false,
+            important_info: String::new(),
+            current_treatment: String::new(),
+            surgical_history: String::new(),
+            medical_history: String::new(),
+            family_history: String::new(),
+            trauma_history: String::new(),
+            medical_reports: String::new(),
+            consent_date: None,
+            created_at: Local::now().date_naive(),
+        }
+    }
+
+    pub fn history(&self, field: HistoryField) -> &str {
+        match field {
+            HistoryField::CurrentTreatment => &self.current_treatment,
+            HistoryField::Surgical => &self.surgical_history,
+            HistoryField::Medical => &self.medical_history,
+            HistoryField::Family => &self.family_history,
+            HistoryField::Trauma => &self.trauma_history,
+            HistoryField::Reports => &self.medical_reports,
+        }
+    }
+
+    pub fn history_mut(&mut self, field: HistoryField) -> &mut String {
+        match field {
+            HistoryField::CurrentTreatment => &mut self.current_treatment,
+            HistoryField::Surgical => &mut self.surgical_history,
+            HistoryField::Medical => &mut self.medical_history,
+            HistoryField::Family => &mut self.family_history,
+            HistoryField::Trauma => &mut self.trauma_history,
+            HistoryField::Reports => &mut self.medical_reports,
+        }
+    }
+
+    pub fn full_name(&self) -> String {
+        format!("{} {}", self.first_name, self.family_name)
+    }
+
+    /// « LM » pour Léa Martin.
+    pub fn initials(&self) -> String {
+        self.first_name
+            .chars()
+            .take(1)
+            .chain(self.family_name.chars().take(1))
+            .collect::<String>()
+            .to_uppercase()
+    }
+
+    /// Âge en années révolues à la date du jour.
+    pub fn age(&self) -> i32 {
+        age_on(self.birth_date, Local::now().date_naive())
+    }
+
+    /// Le patient correspond-il à la recherche ? (nom, prénom ou téléphone)
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        query.is_empty()
+            || self.full_name().to_lowercase().contains(&query)
+            || self.birth_name.to_lowercase().contains(&query)
+            || self.mobile_phone.replace(' ', "").contains(&query.replace(' ', ""))
+    }
+}
+
+/// Âge en années révolues à une date donnée (séparé pour être testable).
+fn age_on(birth: NaiveDate, today: NaiveDate) -> i32 {
+    let mut age = today.year() - birth.year();
+    // Anniversaire pas encore passé cette année ? On retire un an.
+    if (today.month(), today.day()) < (birth.month(), birth.day()) {
+        age -= 1;
+    }
+    age
+}
+
+/// Patients fictifs, proposés quand la base est vide.
+pub fn demo_patients() -> Vec<Patient> {
+    let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("date valide");
+    let p = |first: &str, family: &str, birth, sex, job: &str, city: &str| Patient {
+        sex: Some(sex),
+        job: job.to_string(),
+        address_city: city.to_string(),
+        mobile_phone: "06 12 34 56 78".to_string(),
+        ..Patient::new(family, first, birth)
+    };
+    use Sex::{Female as F, Male as M};
+
+    let mut lea = p("Léa", "Martin", date(1992, 3, 12), F, "Développeuse", "Lyon");
+    lea.important_info = "Allergie : ibuprofène".to_string();
+    lea.surgical_history = "Césarienne (2021)".to_string();
+    lea.medical_history = "Migraines".to_string();
+
+    vec![
+        lea,
+        p("Hugo", "Bernard", date(1974, 5, 2), M, "Menuisier", "Villeurbanne"),
+        p("Camille", "Petit", date(2018, 1, 30), F, "", "Lyon"),
+        p("Nathalie", "Roux", date(1965, 9, 8), F, "Retraitée", "Caluire"),
+        p("Thomas", "Girard", date(1999, 7, 21), M, "Cycliste", "Lyon"),
+        p("Inès", "Moreau", date(1981, 4, 17), F, "Infirmière", "Bron"),
+        p("Julien", "Fournier", date(1987, 12, 3), M, "", "Lyon"),
+        p("Sophie", "Lambert", date(1956, 2, 25), F, "Retraitée", "Écully"),
+    ]
+}
+
+// Les tests vivent à côté du code qu'ils testent. `cargo test` les lance.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn age_avant_et_apres_anniversaire() {
+        assert_eq!(age_on(d(1992, 3, 12), d(2026, 3, 11)), 33);
+        assert_eq!(age_on(d(1992, 3, 12), d(2026, 3, 12)), 34);
+    }
+
+    #[test]
+    fn initiales() {
+        assert_eq!(Patient::new("martin", "léa", d(1992, 3, 12)).initials(), "LM");
+    }
+
+    #[test]
+    fn recherche_sans_casse_et_par_telephone() {
+        let mut p = Patient::new("Martin", "Léa", d(1992, 3, 12));
+        p.mobile_phone = "06 12 34 56 78".into();
+        assert!(p.matches("MART"));
+        assert!(p.matches("0612"));
+        assert!(!p.matches("Bernard"));
+    }
+}

@@ -1,0 +1,269 @@
+//! Le dossier du patient ouvert : en-tête, onglets, contenu.
+
+use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text};
+use iced::{Alignment, Color, Element, Font, Length};
+
+use super::billing::{self, Billing};
+use super::consultation_editor::{self, ConsultationEditor};
+use super::history_form::{self, HistoryForm};
+use super::{avatar, hline, style};
+use crate::app::Message;
+use crate::model::patient::HistoryField;
+use crate::model::{Consultation, Patient};
+use crate::theme::{BOLD, Colors, SEMIBOLD};
+
+/// Tout ce qu'il faut pour afficher le dossier ouvert.
+///
+/// Regrouper les paramètres dans une structure évite des fonctions à rallonge
+/// et rend les appels plus lisibles.
+pub struct Dossier<'a> {
+    pub patient: &'a Patient,
+    pub tab: Tab,
+    pub consultations: &'a [Consultation],
+    pub editor: Option<&'a ConsultationEditor>,
+    pub history_form: Option<&'a HistoryForm>,
+    /// Le panneau de facturation de la consultation ouverte.
+    pub billing: Option<Billing<'a>>,
+}
+
+/// Les onglets du dossier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Informations,
+    History,
+    Consultations,
+    Documents,
+    Invoices,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [
+        Tab::Informations,
+        Tab::History,
+        Tab::Consultations,
+        Tab::Documents,
+        Tab::Invoices,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Informations => "Informations",
+            Tab::History => "Antécédents",
+            Tab::Consultations => "Consultations",
+            Tab::Documents => "Documents",
+            Tab::Invoices => "Factures",
+        }
+    }
+}
+
+pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a, Message> {
+    // `let ... else` : si aucun patient n'est sélectionné, on sort tout de suite.
+    let Some(d) = dossier else {
+        return container(text("Sélectionnez un patient dans la liste.").color(c.muted))
+            .center(Length::Fill)
+            .style(style::filled(c.background))
+            .into();
+    };
+    let p = d.patient;
+
+    let body: Element<'a, Message> = match d.tab {
+        Tab::Informations => informations(c, p),
+        Tab::History => match d.history_form {
+            Some(form) => history_form::view(c, form).map(Message::History),
+            None => history(c, p),
+        },
+        Tab::Consultations => consultations(c, d.consultations, d.editor, d.billing),
+        other => text(format!("L'onglet « {} » arrivera bientôt.", other.label()))
+            .color(c.muted)
+            .into(),
+    };
+
+    column![
+        header(c, p, d.tab),
+        hline(c),
+        scrollable(container(body).padding([24, 32]).width(Length::Fill)).height(Length::Fill),
+    ]
+    .into()
+}
+
+fn consultations<'a>(
+    c: &'static Colors,
+    list: &'a [Consultation],
+    editor: Option<&'a ConsultationEditor>,
+    billing: Option<Billing<'a>>,
+) -> Element<'a, Message> {
+    let timeline = consultation_editor::timeline(
+        c,
+        list,
+        editor.and_then(|e| e.id()),
+        Message::NewConsultation,
+        Message::ConsultationSelected,
+    );
+    let mut main = column![match editor {
+        Some(editor) => consultation_editor::view(c, editor).map(Message::Editor),
+        None => consultation_editor::empty(c),
+    }]
+    .spacing(20);
+    if let Some(billing) = billing {
+        main = main.push(billing::view(c, billing).map(Message::Billing));
+    }
+    row![timeline, main].spacing(24).into()
+}
+
+fn header<'a>(c: &'static Colors, p: &'a Patient, current: Tab) -> Element<'a, Message> {
+    // Ligne d'infos : on n'affiche que les champs renseignés.
+    let infos = [
+        format!("{} ans · né(e) le {}", p.age(), p.birth_date.format("%d/%m/%Y")),
+        p.job.clone(),
+        p.mobile_phone.clone(),
+    ];
+    let infos = Row::with_children(
+        infos
+            .into_iter()
+            .filter(|info| !info.is_empty())
+            .map(|info| text(info).size(13).color(c.muted).into()),
+    )
+    .spacing(14);
+
+    let identity = row![
+        avatar(c, p.initials(), 52.0),
+        column![text(p.full_name()).size(22).font(BOLD).color(c.text), infos].spacing(4),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+
+    // À droite : la note importante en rouge, puis le bouton « Modifier ».
+    let mut actions = Row::new().spacing(8).align_y(Alignment::Center);
+    if !p.important_info.is_empty() {
+        actions = actions.push(
+            container(text(format!("⚠ {}", p.important_info)).size(12).font(SEMIBOLD).color(c.danger))
+                .padding([5, 10])
+                .style(style::danger_banner(c)),
+        );
+    }
+    let actions = actions.push(
+        button(text("Modifier").font(SEMIBOLD))
+            .padding([8, 14])
+            .style(style::secondary_button(c))
+            .on_press(Message::EditPatient),
+    );
+
+    let tabs = Row::with_children(Tab::ALL.into_iter().map(|tab| {
+        let active = tab == current;
+        let underline = if active { c.accent } else { Color::TRANSPARENT };
+        column![
+            button(text(tab.label()).font(if active { SEMIBOLD } else { Font::DEFAULT }))
+                .padding([10, 12])
+                .style(style::tab(c, active))
+                .on_press(Message::TabSelected(tab)),
+            container(space()).width(Length::Fill).height(2).style(style::filled(underline)),
+        ]
+        .width(Length::Shrink)
+        .into()
+    }))
+    .spacing(4);
+
+    container(
+        column![
+            row![identity, space::horizontal(), actions].align_y(Alignment::Center),
+            tabs
+        ]
+        .spacing(16),
+    )
+    .padding(iced::Padding { top: 22.0, right: 32.0, bottom: 0.0, left: 32.0 })
+    .width(Length::Fill)
+    .style(style::filled(c.surface))
+    .into()
+}
+
+fn informations<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> {
+    let address = [
+        p.address_street.as_str(),
+        p.address_complement.as_str(),
+        &format!("{} {}", p.address_zipcode, p.address_city),
+    ]
+    .iter()
+    .map(|s| s.trim())
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let identity = card(
+        c,
+        "Identité",
+        vec![
+            ("Nom de naissance", p.birth_name.clone()),
+            ("Sexe", p.sex.map(|s| s.label()).unwrap_or_default().to_string()),
+            ("Latéralité", p.laterality.map(|l| l.label()).unwrap_or_default().to_string()),
+            ("Dossier créé le", p.created_at.format("%d/%m/%Y").to_string()),
+        ],
+    );
+    let contact = card(
+        c,
+        "Contact",
+        vec![
+            ("Mobile", p.mobile_phone.clone()),
+            ("Fixe", p.phone.clone()),
+            ("E-mail", p.email.clone()),
+            ("Adresse", address),
+        ],
+    );
+    let life = card(
+        c,
+        "Mode de vie",
+        vec![
+            ("Profession", p.job.clone()),
+            ("Loisirs", p.hobbies.clone()),
+            ("Fumeur", if p.smoker { "Oui" } else { "Non" }.to_string()),
+        ],
+    );
+
+    column![row![identity, contact].spacing(20), life]
+        .spacing(20)
+        .max_width(1100)
+        .into()
+}
+
+fn history<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> {
+    column![
+        row![
+            space::horizontal(),
+            button(text("Modifier les antécédents").font(SEMIBOLD))
+                .padding([8, 14])
+                .style(style::secondary_button(c))
+                .on_press(Message::EditHistory),
+        ],
+        card(
+            c,
+            "Antécédents",
+            HistoryField::ALL
+                .into_iter()
+                .map(|f| (f.label(), p.history(f).to_string()))
+                .collect(),
+        ),
+    ]
+    .spacing(12)
+    .max_width(1100)
+    .into()
+}
+
+/// Une carte « libellé : valeur », avec « — » pour les champs vides.
+fn card<'a>(c: &'static Colors, title: &'a str, rows: Vec<(&'a str, String)>) -> Element<'a, Message> {
+    let rows = Column::with_children(rows.into_iter().map(|(label, value)| {
+        let value = if value.trim().is_empty() { "—".to_string() } else { value };
+        row![
+            text(label).color(c.muted).width(170),
+            text(value).color(c.text).width(Length::Fill),
+        ]
+        .spacing(12)
+        .into()
+    }))
+    .spacing(10);
+
+    container(column![text(title).size(16).font(BOLD).color(c.text), rows].spacing(14))
+        .padding([18, 22])
+        .width(Length::Fill)
+        .style(style::card(c))
+        .into()
+}

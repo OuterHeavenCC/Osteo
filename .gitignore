@@ -1,0 +1,7 @@
+/target
+
+# Clone du projet LibreOsteo d'origine (dépôt git séparé), gardé comme référence.
+/Libreosteo/
+
+# Sortie par défaut du test d'aperçu de facture (`cargo test apercu_facture -- --ignored`).
+facture-exemple.pdf
