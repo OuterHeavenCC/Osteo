@@ -482,6 +482,15 @@ impl Osteo {
             }
             Message::PatientListScrolled(scroll) => self.patient_scroll = scroll,
             Message::PatientSelected(id) => {
+                // Formulaire patient ouvert : on le quitte, en demandant
+                // d'abord confirmation si quelque chose a été saisi.
+                if let Some(form) = &mut self.form {
+                    if form.is_modified() {
+                        form.leaving_for = Some(id);
+                        return Task::none();
+                    }
+                    self.form = None;
+                }
                 if self.selected != Some(id) {
                     self.open_patient(id);
                 }
@@ -503,6 +512,14 @@ impl Osteo {
                 }
             }
             Message::Form(FormMessage::Cancel) => self.form = None,
+            Message::Form(FormMessage::Abandon) => {
+                let target = self.form.take().and_then(|f| f.leaving_for);
+                if let Some(id) = target
+                    && self.selected != Some(id)
+                {
+                    self.open_patient(id);
+                }
+            }
             Message::Form(FormMessage::Save) => self.save_form(),
             Message::Form(other) => {
                 if let Some(form) = &mut self.form {
@@ -3335,6 +3352,72 @@ mod tests {
         assert!(!app.consultation_deletable(), "facturée");
         let _ = app.update(Message::Editor(EditorMessage::Delete));
         assert_eq!(stored(&app).len(), count);
+    }
+
+    /// Un autre patient de la liste que celui qui est sélectionné.
+    fn other_patient(app: &Osteo) -> i64 {
+        app.patients
+            .iter()
+            .filter_map(|p| p.id)
+            .find(|&id| Some(id) != app.selected)
+            .unwrap()
+    }
+
+    #[test]
+    fn un_formulaire_vierge_se_quitte_en_cliquant_un_patient() {
+        let mut app = app();
+        let other = other_patient(&app);
+        let _ = app.update(Message::NewPatient);
+        let _ = app.update(Message::PatientSelected(other));
+        assert!(app.form.is_none(), "rien de saisi : pas de question");
+        assert_eq!(app.selected, Some(other));
+    }
+
+    #[test]
+    fn abandonner_la_saisie_demande_confirmation() {
+        use crate::ui::patient_form::Field;
+        let mut app = app();
+        let count = app.patients.len();
+        let other = other_patient(&app);
+        let _ = app.update(Message::NewPatient);
+        let _ = app.update(Message::Form(FormMessage::Changed(
+            Field::FamilyName,
+            "Nouveau".into(),
+        )));
+
+        // Premier clic : on demande, sans rien perdre.
+        let _ = app.update(Message::PatientSelected(other));
+        let form = app.form.as_ref().expect("le formulaire reste ouvert");
+        assert_eq!(form.leaving_for, Some(other));
+        let _ = app.update(Message::Form(FormMessage::KeepEditing));
+        assert_eq!(app.form.as_ref().unwrap().leaving_for, None);
+        assert_ne!(app.selected, Some(other));
+
+        // Second essai, cette fois on abandonne.
+        let _ = app.update(Message::PatientSelected(other));
+        let _ = app.update(Message::Form(FormMessage::Abandon));
+        assert!(app.form.is_none());
+        assert_eq!(app.selected, Some(other));
+        assert_eq!(app.patients.len(), count, "rien n'a été enregistré");
+    }
+
+    #[test]
+    fn abandonner_une_modification_du_patient_affiche() {
+        use crate::ui::patient_form::Field;
+        let mut app = app();
+        let id = app.selected.unwrap();
+        let name = app.selected_patient().unwrap().family_name.clone();
+        let _ = app.update(Message::EditPatient);
+        let _ = app.update(Message::Form(FormMessage::Changed(
+            Field::FamilyName,
+            "Autre".into(),
+        )));
+        let _ = app.update(Message::PatientSelected(id));
+        assert!(app.form.is_some(), "confirmation demandée");
+        let _ = app.update(Message::Form(FormMessage::Abandon));
+        assert!(app.form.is_none());
+        assert_eq!(app.selected, Some(id));
+        assert_eq!(app.selected_patient().unwrap().family_name, name);
     }
 
     #[test]

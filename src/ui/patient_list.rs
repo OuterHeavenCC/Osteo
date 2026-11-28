@@ -57,8 +57,8 @@ pub struct PatientList<'a, 'b> {
     pub selected: Option<i64>,
     pub search: &'b str,
     pub last_visits: &'b HashMap<i64, NaiveDate>,
-    /// Pendant l'édition d'un formulaire, la liste est figée pour ne pas
-    /// perdre la saisie en cours par un clic malheureux.
+    /// Un formulaire patient est ouvert : « + » est désactivé. Les patients
+    /// restent cliquables (l'application demande confirmation si besoin).
     pub editing: bool,
     pub database_empty: bool,
     pub scroll: Scroll,
@@ -106,7 +106,7 @@ pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Me
         let rows = patients[first..last].iter().map(|p| {
             // `and_then` : seulement si le patient a un id ET une visite.
             let last_visit = p.id.and_then(|id| last_visits.get(&id).copied());
-            container(item(c, p, last_visit, selected == p.id, editing))
+            container(item(c, p, last_visit, selected == p.id))
                 .height(STRIDE)
                 .padding(Padding {
                     bottom: 2.0,
@@ -142,7 +142,6 @@ fn item<'a>(
     p: &Patient,
     last_visit: Option<NaiveDate>,
     selected: bool,
-    editing: bool,
 ) -> Element<'a, Message> {
     let meta = match last_visit {
         Some(date) => format!("{} ans · vu(e) le {}", p.age(), date.format("%d/%m/%y")),
@@ -166,10 +165,7 @@ fn item<'a>(
     .height(Length::Fill)
     .padding([10, 10])
     .style(style::list_item(c, selected))
-    .on_press_maybe(match (editing, p.id) {
-        (false, Some(id)) => Some(Message::PatientSelected(id)),
-        _ => None,
-    })
+    .on_press_maybe(p.id.map(Message::PatientSelected))
     .into()
 }
 

@@ -41,6 +41,10 @@ pub enum FormMessage {
     SmokerToggled(bool),
     Save,
     Cancel,
+    /// Réponses à « Abandonner la saisie ? » (clic sur un autre patient).
+    KeepEditing,
+    /// Traité par l'application, qui ouvre alors le patient cliqué.
+    Abandon,
 }
 
 pub struct PatientForm {
@@ -52,23 +56,43 @@ pub struct PatientForm {
     birth_date: String,
     /// Message d'erreur de validation, s'il y en a un.
     pub error: Option<String>,
+    /// Valeurs à l'ouverture : on compare pour savoir si l'on a saisi quelque
+    /// chose (et s'il faut demander confirmation avant de tout jeter).
+    original: (Patient, String),
+    /// Patient cliqué dans la liste pendant une saisie : on attend la réponse
+    /// à « Abandonner la saisie ? ».
+    pub leaving_for: Option<i64>,
 }
 
 impl PatientForm {
     pub fn new_patient() -> Self {
-        Self {
-            draft: Patient::new("", "", Local::now().date_naive()),
-            birth_date: String::new(),
-            error: None,
-        }
+        Self::with(
+            Patient::new("", "", Local::now().date_naive()),
+            String::new(),
+        )
     }
 
     pub fn edit(patient: &Patient) -> Self {
+        Self::with(
+            patient.clone(),
+            patient.birth_date.format("%d/%m/%Y").to_string(),
+        )
+    }
+
+    fn with(draft: Patient, birth_date: String) -> Self {
         Self {
-            draft: patient.clone(),
-            birth_date: patient.birth_date.format("%d/%m/%Y").to_string(),
+            original: (draft.clone(), birth_date.clone()),
+            draft,
+            birth_date,
             error: None,
+            leaving_for: None,
         }
+    }
+
+    /// Quelque chose a été saisi depuis l'ouverture du formulaire.
+    pub fn is_modified(&self) -> bool {
+        // On compare des tuples de références : pas besoin de cloner.
+        (&self.draft, &self.birth_date) != (&self.original.0, &self.original.1)
     }
 
     pub fn is_new(&self) -> bool {
@@ -140,7 +164,8 @@ impl PatientForm {
                 };
             }
             FormMessage::SmokerToggled(smoker) => self.draft.smoker = smoker,
-            FormMessage::Save | FormMessage::Cancel => {}
+            FormMessage::KeepEditing => self.leaving_for = None,
+            FormMessage::Save | FormMessage::Cancel | FormMessage::Abandon => {}
         }
     }
 
@@ -296,7 +321,22 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
     }
     let body = body.push(identity).push(contact).push(life);
 
-    let footer = container(
+    let actions = if form.leaving_for.is_some() {
+        row![
+            text("Abandonner la saisie ?")
+                .font(SEMIBOLD)
+                .color(c.danger),
+            space::horizontal(),
+            button(text("Continuer la saisie").font(SEMIBOLD))
+                .padding([10, 16])
+                .style(style::secondary_button(c))
+                .on_press(FormMessage::KeepEditing),
+            button(text("Abandonner").font(SEMIBOLD))
+                .padding([10, 16])
+                .style(style::alert_button(c, true))
+                .on_press(FormMessage::Abandon),
+        ]
+    } else {
         row![
             text("* champs obligatoires").size(13).color(c.muted),
             space::horizontal(),
@@ -309,12 +349,11 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
                 .style(style::primary_button(c))
                 .on_press(FormMessage::Save),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding([14, 32])
-    .width(Length::Fill)
-    .style(style::filled(c.surface));
+    };
+    let footer = container(actions.spacing(12).align_y(Alignment::Center))
+        .padding([14, 32])
+        .width(Length::Fill)
+        .style(style::filled(c.surface));
 
     column![
         scrollable(container(body).padding([24, 32]).max_width(900)).height(Length::Fill),
