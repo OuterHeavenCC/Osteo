@@ -28,6 +28,8 @@ pub struct Dossier<'a> {
     pub tab: Tab,
     pub consultations: &'a [Consultation],
     pub editor: Option<&'a ConsultationEditor>,
+    /// La consultation ouverte peut être supprimée (en cours, jamais facturée).
+    pub consultation_deletable: bool,
     pub history_form: Option<&'a HistoryForm>,
     /// Documents du patient, formulaire d'ajout ou de modification, et
     /// document dont on demande confirmation de la suppression.
@@ -104,7 +106,14 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
                 let id = consultation.practitioner_id.filter(|id| Some(*id) != me)?;
                 names.get(&id).cloned()
             };
-            consultations(c, d.consultations, d.editor, d.billing, author)
+            consultations(
+                c,
+                d.consultations,
+                d.editor,
+                d.consultation_deletable,
+                d.billing,
+                author,
+            )
         }
         Tab::Documents => documents(c, d.documents, d.document_form, d.confirm_delete_document),
         Tab::Invoices => patient_invoices(c, &d),
@@ -122,6 +131,7 @@ fn consultations<'a>(
     c: &'static Colors,
     list: &'a [Consultation],
     editor: Option<&'a ConsultationEditor>,
+    deletable: bool,
     billing: Option<Billing<'a>>,
     author: impl Fn(&Consultation) -> Option<String>,
 ) -> Element<'a, Message> {
@@ -134,7 +144,7 @@ fn consultations<'a>(
         author,
     );
     let mut main = column![match editor {
-        Some(editor) => consultation_editor::view(c, editor).map(Message::Editor),
+        Some(editor) => consultation_editor::view(c, editor, deletable).map(Message::Editor),
         None => consultation_editor::empty(c),
     }]
     .spacing(20);

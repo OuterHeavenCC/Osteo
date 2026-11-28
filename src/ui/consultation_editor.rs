@@ -26,6 +26,11 @@ pub enum EditorMessage {
     ToggleSpheres,
     Close,
     Reopen,
+    /// Suppression en deux temps : on demande, puis on confirme.
+    AskDelete,
+    AbortDelete,
+    /// Traité par l'application, qui seule peut toucher la base.
+    Delete,
 }
 
 pub struct ConsultationEditor {
@@ -37,6 +42,8 @@ pub struct ConsultationEditor {
     /// Des modifications attendent d'être enregistrées.
     pub dirty: bool,
     last_saved: Option<NaiveTime>,
+    /// La suppression a été demandée et attend confirmation.
+    confirm_delete: bool,
 }
 
 impl ConsultationEditor {
@@ -55,6 +62,7 @@ impl ConsultationEditor {
             show_spheres,
             dirty: false,
             last_saved: None,
+            confirm_delete: false,
         }
     }
 
@@ -101,12 +109,17 @@ impl ConsultationEditor {
             EditorMessage::ToggleSpheres => self.show_spheres = !self.show_spheres,
             EditorMessage::Close => {
                 self.consultation.status = Status::Closed;
+                self.confirm_delete = false;
                 self.dirty = true;
             }
             EditorMessage::Reopen => {
                 self.consultation.status = Status::InProgress;
                 self.dirty = true;
             }
+            // Seule une consultation en cours peut être supprimée.
+            EditorMessage::AskDelete => self.confirm_delete = !closed,
+            EditorMessage::AbortDelete => self.confirm_delete = false,
+            EditorMessage::Delete => {}
             // Les gardes `if !closed` ci-dessus laissent passer ces cas.
             EditorMessage::ReasonChanged(_) | EditorMessage::KindPicked(_) => {}
         }
@@ -115,7 +128,13 @@ impl ConsultationEditor {
 
 // ───────────────────────────── Affichage ─────────────────────────────
 
-pub fn view<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'a, EditorMessage> {
+/// `deletable` : la consultation est en cours et n'a jamais été facturée
+/// (une facture, même annulée, doit garder sa consultation).
+pub fn view<'a>(
+    c: &'static Colors,
+    editor: &'a ConsultationEditor,
+    deletable: bool,
+) -> Element<'a, EditorMessage> {
     let consultation = &editor.consultation;
     let closed = consultation.is_closed();
 
@@ -186,7 +205,7 @@ pub fn view<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'
         body = body.push(Column::with_children(rows).spacing(16));
     }
 
-    container(column![body, footer(c, editor)].spacing(22))
+    container(column![body, footer(c, editor, deletable)].spacing(22))
         .padding([20, 22])
         .width(Length::Fill)
         .style(style::card(c))
@@ -215,7 +234,11 @@ fn field<'a>(
     .into()
 }
 
-fn footer<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'a, EditorMessage> {
+fn footer<'a>(
+    c: &'static Colors,
+    editor: &'a ConsultationEditor,
+    deletable: bool,
+) -> Element<'a, EditorMessage> {
     let status = match (editor.dirty, editor.last_saved) {
         (true, _) => "Modifications en cours…".to_string(),
         (false, Some(time)) => format!("✓ Enregistré à {}", time.format("%H:%M:%S")),
@@ -232,13 +255,38 @@ fn footer<'a>(c: &'static Colors, editor: &'a ConsultationEditor) -> Element<'a,
         ]
         .spacing(12)
         .align_y(Alignment::Center)
-    } else {
+    } else if deletable && editor.confirm_delete {
         row![
+            text("Supprimer définitivement cette consultation ?")
+                .font(SEMIBOLD)
+                .color(c.danger),
+            button(text("Annuler").font(SEMIBOLD))
+                .padding([10, 16])
+                .style(style::secondary_button(c))
+                .on_press(EditorMessage::AbortDelete),
+            button(text("Supprimer").font(SEMIBOLD))
+                .padding([10, 16])
+                .style(style::alert_button(c, true))
+                .on_press(EditorMessage::Delete),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+    } else {
+        let mut actions = row![].spacing(12).align_y(Alignment::Center);
+        if deletable {
+            actions = actions.push(
+                button(text("Supprimer…").font(SEMIBOLD))
+                    .padding([10, 16])
+                    .style(style::alert_button(c, false))
+                    .on_press(EditorMessage::AskDelete),
+            );
+        }
+        actions.push(
             button(text("Clôturer la consultation").font(SEMIBOLD))
                 .padding([10, 18])
                 .style(style::primary_button(c))
                 .on_press(EditorMessage::Close),
-        ]
+        )
     };
 
     row![

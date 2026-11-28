@@ -590,6 +590,7 @@ impl Osteo {
                     self.open_consultation(id);
                 }
             }
+            Message::Editor(EditorMessage::Delete) => self.delete_open_consultation(),
             Message::Editor(message) => {
                 // Clôturer / rouvrir : on enregistre tout de suite.
                 let save_now = matches!(message, EditorMessage::Close | EditorMessage::Reopen);
@@ -1368,6 +1369,43 @@ impl Osteo {
         {
             self.consultations.retain(|c| c.id != Some(id));
             self.reload_last_visits();
+        }
+    }
+
+    /// La consultation ouverte peut être supprimée : elle est en cours et
+    /// aucune facture (même annulée) n'y renvoie. La base l'interdirait de
+    /// toute façon (`ON DELETE RESTRICT`), on évite juste de proposer le bouton.
+    fn consultation_deletable(&self) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let consultation = editor.consultation();
+        match consultation.id {
+            Some(id) => {
+                !consultation.is_closed()
+                    && !self.invoices.iter().any(|i| i.consultation_id == Some(id))
+            }
+            None => false,
+        }
+    }
+
+    /// Supprime la consultation ouverte, après confirmation dans l'éditeur.
+    fn delete_open_consultation(&mut self) {
+        if !self.consultation_deletable() {
+            return;
+        }
+        let Some(id) = self.editor.as_ref().and_then(|e| e.id()) else {
+            return;
+        };
+        match self.db.delete_consultation(id) {
+            Ok(()) => {
+                // On ferme sans enregistrer : la ligne n'existe plus.
+                self.editor = None;
+                self.invoice_draft = None;
+                self.consultations.retain(|c| c.id != Some(id));
+                self.reload_last_visits();
+            }
+            Err(e) => self.error = Some(format!("Suppression impossible : {e}")),
         }
     }
 
@@ -2758,6 +2796,7 @@ impl Osteo {
                     tab: self.tab,
                     consultations: &self.consultations,
                     editor: self.editor.as_ref(),
+                    consultation_deletable: self.consultation_deletable(),
                     history_form: self.history_form.as_ref(),
                     documents: &self.documents,
                     document_form: self.document_form.as_ref(),
@@ -3252,6 +3291,50 @@ mod tests {
             app.db.consultations_of(first).unwrap()[0].reason,
             "Cervicalgie"
         );
+    }
+
+    #[test]
+    fn supprimer_une_consultation_en_cours() {
+        let mut app = app();
+        let before = stored(&app).len();
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
+            "Lombalgie".into(),
+        )));
+        assert!(app.consultation_deletable());
+        // Demander puis renoncer ne supprime rien.
+        let _ = app.update(Message::Editor(EditorMessage::AskDelete));
+        let _ = app.update(Message::Editor(EditorMessage::AbortDelete));
+        assert!(app.editor.is_some());
+        let _ = app.update(Message::Editor(EditorMessage::AskDelete));
+        let _ = app.update(Message::Editor(EditorMessage::Delete));
+        assert!(app.editor.is_none(), "l'éditeur se ferme");
+        assert_eq!(stored(&app).len(), before, "la consultation a disparu");
+        assert_eq!(app.consultations.len(), before);
+    }
+
+    #[test]
+    fn une_consultation_cloturee_ou_facturee_ne_se_supprime_pas() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
+            "Cervicalgie".into(),
+        )));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        assert!(!app.consultation_deletable(), "clôturée");
+        let _ = app.update(Message::Editor(EditorMessage::Delete));
+        assert!(app.editor.is_some());
+
+        // Facturée puis rouverte : la facture garde sa consultation.
+        let _ = app.update(Message::Editor(EditorMessage::Reopen));
+        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let _ = app.update(Message::Editor(EditorMessage::Reopen));
+        let count = stored(&app).len();
+        assert!(!app.consultation_deletable(), "facturée");
+        let _ = app.update(Message::Editor(EditorMessage::Delete));
+        assert_eq!(stored(&app).len(), count);
     }
 
     #[test]
