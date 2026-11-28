@@ -11,6 +11,7 @@ use super::style;
 use crate::app::Message;
 use crate::invoicing::is_unpaid;
 use crate::model::Invoice;
+use crate::model::invoice::PaymentMethod;
 use crate::model::invoice_email::EmailStatus;
 use crate::theme::{Colors, SEMIBOLD};
 
@@ -62,6 +63,7 @@ pub fn view<'a>(
     i: &'a Invoice,
     email: EmailStatus,
     confirm_cancel: Option<i64>,
+    confirm_paid: Option<i64>,
     third: ThirdColumn,
 ) -> Element<'a, Message> {
     let Some(id) = i.id else {
@@ -94,11 +96,24 @@ pub fn view<'a>(
         Some(false) => send.style(style::alert_button(c, false)),
     });
     if is_unpaid(i) {
-        actions = actions.push(small_button(
-            c,
-            "Marquer payée",
-            Message::MarkInvoicePaid(id),
-        ));
+        // Encaissement en deux temps : on choisit comment le patient a payé.
+        actions = if confirm_paid == Some(id) {
+            let mut choice = actions.push(text("Réglée par :").size(13).color(c.text));
+            for method in PaymentMethod::ALL {
+                choice = choice.push(small_button(
+                    c,
+                    method.label(),
+                    Message::MarkInvoicePaid(id, method),
+                ));
+            }
+            choice.push(small_button(c, "Annuler", Message::AbortInvoicePayment))
+        } else {
+            actions.push(small_button(
+                c,
+                "Marquer payée",
+                Message::AskInvoicePayment(id),
+            ))
+        };
     }
     // `is_cancelled` couvre aussi les factures remplacées (ancien LibreOsteo).
     if !i.is_credit_note() && !i.is_cancelled() {

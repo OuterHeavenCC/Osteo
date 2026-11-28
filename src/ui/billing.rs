@@ -111,12 +111,17 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
                 text(format!("Facture n° {}", invoice.number()))
                     .font(SEMIBOLD)
                     .color(c.text),
-                text(format!(
-                    "{} · {} · {}",
-                    invoice.amount,
-                    invoice.payment_method.label(),
-                    invoice.status_label()
-                ))
+                // Le moyen de paiement n'a de sens qu'une fois la facture réglée.
+                text(if invoice.paid_on.is_some() {
+                    format!(
+                        "{} · {} · {}",
+                        invoice.amount,
+                        invoice.payment_method.label(),
+                        invoice.status_label()
+                    )
+                } else {
+                    format!("{} · {}", invoice.amount, invoice.status_label())
+                })
                 .size(13)
                 .color(c.muted),
             ]
@@ -228,19 +233,25 @@ fn draft_view<'a>(
             .spacing(6),
         ]
         .spacing(16),
-        column![
-            text("Moyen de paiement")
-                .size(13)
-                .font(SEMIBOLD)
-                .color(c.text),
-            methods
-        ]
-        .spacing(6),
         checkbox(draft.paid)
             .label("Réglée aujourd'hui")
             .on_toggle(BillingMessage::PaidToggled),
     ]
     .spacing(16);
+
+    // Non réglée : le moyen de paiement sera choisi à l'encaissement.
+    if draft.paid {
+        col = col.push(
+            column![
+                text("Moyen de paiement")
+                    .size(13)
+                    .font(SEMIBOLD)
+                    .color(c.text),
+                methods
+            ]
+            .spacing(6),
+        );
+    }
 
     if let Some(error) = &draft.error {
         col = col.push(text(error.as_str()).color(c.danger));

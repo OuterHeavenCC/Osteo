@@ -149,10 +149,8 @@ fn document(invoice: &Invoice, cancels: Option<String>, visuals: &Visuals) -> In
             invoice.payment_method.label().to_lowercase(),
             date.format("%d/%m/%Y")
         ),
-        (_, None) => format!(
-            "À régler ({}).",
-            invoice.payment_method.label().to_lowercase()
-        ),
+        // Pas encore réglée : on ne sait pas encore comment le patient paiera.
+        (_, None) => "À régler.".to_string(),
     };
     InvoiceDoc {
         title: match invoice.kind {
@@ -360,6 +358,17 @@ mod tests {
     fn genere_un_pdf() {
         let pdf = render(&sample_invoice(), None, &Visuals::default()).unwrap();
         assert!(pdf.starts_with(b"%PDF"), "le résultat doit être un PDF");
+    }
+
+    #[test]
+    fn une_facture_impayee_ne_montre_pas_de_moyen_de_paiement() {
+        let mut invoice = sample_invoice();
+        invoice.payment_method = PaymentMethod::Check;
+        invoice.paid_on = None;
+        assert_eq!(
+            document(&invoice, None, &Visuals::default()).payment,
+            "À régler."
+        );
     }
 
     #[test]

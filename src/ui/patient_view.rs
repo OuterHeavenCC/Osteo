@@ -46,6 +46,8 @@ pub struct Dossier<'a> {
     pub invoices: Vec<&'a Invoice>,
     pub email_statuses: &'a HashMap<i64, EmailStatus>,
     pub confirm_cancel: Option<i64>,
+    /// La facture dont on choisit le moyen de paiement (« Marquer payée »).
+    pub confirm_paid: Option<i64>,
     pub invoice_pager: &'a Pager,
 }
 
@@ -464,7 +466,14 @@ fn patient_invoices<'a>(c: &'static Colors, d: &Dossier<'a>) -> Element<'a, Mess
             i.id.and_then(|id| d.email_statuses.get(&id))
                 .cloned()
                 .unwrap_or_default();
-        invoice_row::view(c, i, status, d.confirm_cancel, ThirdColumn::Label)
+        invoice_row::view(
+            c,
+            i,
+            status,
+            d.confirm_cancel,
+            d.confirm_paid,
+            ThirdColumn::Label,
+        )
     });
     let list = column![
         invoice_row::header(c, ThirdColumn::Label),

@@ -31,7 +31,7 @@ use crate::mail::{self, Account, MailError, Mailer, OutgoingMail};
 use crate::model::consultation::{Kind, Visit};
 use crate::model::document::{self, Document, DocumentFile};
 use crate::model::image::{ImageFormat, StoredImage};
-use crate::model::invoice::{Issuer, PatientSnapshot, Snapshot};
+use crate::model::invoice::{Issuer, PatientSnapshot, PaymentMethod, Snapshot};
 use crate::model::invoice_email::{EmailStatus, InvoiceEmail};
 use crate::model::practitioner::Profile;
 use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
@@ -154,7 +154,10 @@ pub enum Message {
     },
     CsvSaveTo(Option<PathBuf>, bool),
     OpenInvoicePdf(i64),
-    MarkInvoicePaid(i64),
+    /// « Marquer payée » : propose les moyens de paiement.
+    AskInvoicePayment(i64),
+    MarkInvoicePaid(i64, PaymentMethod),
+    AbortInvoicePayment,
     AskCancelInvoice(i64),
     ConfirmCancelInvoice(i64),
     AbortCancelInvoice,
@@ -271,6 +274,8 @@ pub struct Osteo {
     /// Facture dont on demande confirmation de l'annulation (page « Factures »
     /// comme onglet patient : une seule à la fois).
     confirm_cancel: Option<i64>,
+    /// Facture dont on choisit le moyen de paiement avant de l'encaisser.
+    confirm_paid: Option<i64>,
     /// Pagination de la page « Factures » et de l'onglet « Factures » du
     /// patient. La taille choisie dure le temps de la session.
     invoice_pager: Pager,
@@ -374,6 +379,7 @@ impl Osteo {
             invoice_selection: Selection::new(Local::now().date_naive()),
             calendar: Calendar::new(Local::now().date_naive()),
             confirm_cancel: None,
+            confirm_paid: None,
             invoice_pager: Pager::default(),
             patient_invoice_pager: Pager::default(),
             last_backup: None,
@@ -435,6 +441,7 @@ impl Osteo {
             Message::Navigate(page) => {
                 self.save_editor();
                 self.confirm_cancel = None;
+                self.confirm_paid = None;
                 self.user_menu_open = false;
                 // On repart des données enregistrées, sauf s'il reste des
                 // modifications en attente : on ne les jette pas en silence.
@@ -485,6 +492,7 @@ impl Osteo {
                 self.document_form = None;
                 self.confirm_delete_document = None;
                 self.confirm_cancel = None;
+                self.confirm_paid = None;
                 self.tab = tab;
             }
 
@@ -729,17 +737,23 @@ impl Osteo {
             Message::CsvSaveTo(None, _) => {}
             Message::CsvSaveTo(Some(path), anonymized) => self.write_csv(path, anonymized),
             Message::OpenInvoicePdf(id) => self.open_invoice_pdf(id),
-            Message::MarkInvoicePaid(id) => {
-                let method = self.invoice(id).map(|i| i.payment_method);
-                if let Some(method) = method {
-                    let today = Local::now().date_naive();
-                    if let Err(e) = self.db.set_payment(id, method, Some(today)) {
-                        self.error = Some(format!("Enregistrement du règlement impossible : {e}"));
-                    }
-                    self.reload_invoices();
-                }
+            Message::AskInvoicePayment(id) => {
+                self.confirm_cancel = None;
+                self.confirm_paid = Some(id);
             }
-            Message::AskCancelInvoice(id) => self.confirm_cancel = Some(id),
+            Message::AbortInvoicePayment => self.confirm_paid = None,
+            Message::MarkInvoicePaid(id, method) => {
+                self.confirm_paid = None;
+                let today = Local::now().date_naive();
+                if let Err(e) = self.db.set_payment(id, method, Some(today)) {
+                    self.error = Some(format!("Enregistrement du règlement impossible : {e}"));
+                }
+                self.reload_invoices();
+            }
+            Message::AskCancelInvoice(id) => {
+                self.confirm_paid = None;
+                self.confirm_cancel = Some(id);
+            }
             Message::AbortCancelInvoice => self.confirm_cancel = None,
             Message::Pager(target, message) => match target {
                 PagerTarget::Invoices => self.invoice_pager.update(message),
@@ -1041,6 +1055,7 @@ impl Osteo {
         self.import = None;
         self.send_form = None;
         self.confirm_cancel = None;
+        self.confirm_paid = None;
         // La taille de page est gardée, la page revient à 1.
         self.invoice_pager.page = 0;
         self.patient_invoice_pager.page = 0;
@@ -1111,6 +1126,7 @@ impl Osteo {
         self.document_form = None;
         self.confirm_delete_document = None;
         self.confirm_cancel = None;
+        self.confirm_paid = None;
         // Nouveau patient : sa liste de factures repart de la page 1.
         self.patient_invoice_pager.page = 0;
         self.selected = Some(id);
@@ -1632,6 +1648,7 @@ impl Osteo {
 
     fn cancel_invoice(&mut self, id: i64) {
         self.confirm_cancel = None;
+        self.confirm_paid = None;
         match self.db.cancel_invoice(id, Local::now().naive_local()) {
             Ok(credit_note) => {
                 self.reload_invoices();
@@ -2642,6 +2659,7 @@ impl Osteo {
                 &self.calendar,
                 &self.email_statuses,
                 self.confirm_cancel,
+                self.confirm_paid,
                 &self.invoice_pager,
             ),
             Page::Settings if self.import.is_some() => match &self.import {
@@ -2750,6 +2768,7 @@ impl Osteo {
                     invoices: self.patient_invoices(),
                     email_statuses: &self.email_statuses,
                     confirm_cancel: self.confirm_cancel,
+                    confirm_paid: self.confirm_paid,
                     invoice_pager: &self.patient_invoice_pager,
                 }),
             ),
@@ -3371,8 +3390,22 @@ mod tests {
         let _ = app.update(Message::Billing(BillingMessage::Issue));
         let id = app.invoices[0].id.unwrap();
         assert!(app.invoices[0].paid_on.is_none());
-        let _ = app.update(Message::MarkInvoicePaid(id));
+        // « Marquer payée » demande d'abord comment le patient a payé.
+        let _ = app.update(Message::AskInvoicePayment(id));
+        assert_eq!(app.confirm_paid, Some(id));
+        assert!(
+            app.invoices[0].paid_on.is_none(),
+            "rien n'est encore encaissé"
+        );
+        let _ = app.update(Message::AbortInvoicePayment);
+        assert_eq!(app.confirm_paid, None);
+        assert!(app.invoices[0].paid_on.is_none());
+
+        let _ = app.update(Message::AskInvoicePayment(id));
+        let _ = app.update(Message::MarkInvoicePaid(id, PaymentMethod::Check));
         assert!(app.invoices[0].paid_on.is_some());
+        assert_eq!(app.invoices[0].payment_method, PaymentMethod::Check);
+        assert_eq!(app.confirm_paid, None);
     }
 
     #[test]
@@ -4688,7 +4721,8 @@ mod tests {
             app.reload_invoices();
             i.id.unwrap()
         });
-        let _ = app.update(Message::MarkInvoicePaid(id));
+        let _ = app.update(Message::AskInvoicePayment(id));
+        let _ = app.update(Message::MarkInvoicePaid(id, PaymentMethod::Cash));
         let paid = app
             .patient_invoices()
             .into_iter()

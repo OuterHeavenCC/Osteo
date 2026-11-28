@@ -20,6 +20,9 @@ pub use crate::invoicing::Filter;
 use crate::invoicing::{Pager, PagerTarget, PeriodKind, Selection, is_unpaid, total};
 use crate::ui::calendar::{self, Calendar};
 
+// Chaque argument est un morceau d'état distinct de l'application ; les
+// regrouper dans une structure n'apporterait rien ici.
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     c: &'static Colors,
     invoices: &'a [Invoice],
@@ -27,6 +30,7 @@ pub fn view<'a>(
     calendar: &Calendar,
     statuses: &HashMap<i64, EmailStatus>,
     confirm_cancel: Option<i64>,
+    confirm_paid: Option<i64>,
     pager: &Pager,
 ) -> Element<'a, Message> {
     let today = Local::now().date_naive();
@@ -99,7 +103,14 @@ pub fn view<'a>(
                 i.id.and_then(|id| statuses.get(&id))
                     .cloned()
                     .unwrap_or_default();
-            invoice_row::view(c, i, status, confirm_cancel, ThirdColumn::Patient)
+            invoice_row::view(
+                c,
+                i,
+                status,
+                confirm_cancel,
+                confirm_paid,
+                ThirdColumn::Patient,
+            )
         });
         column![
             invoice_row::header(c, ThirdColumn::Patient),
