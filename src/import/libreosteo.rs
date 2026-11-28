@@ -737,9 +737,9 @@ impl<'a> Reader<'a> {
             let mut c = Consultation::new(0);
             c.date = date;
             c.kind = match rec.int("type") {
-                Some(2) => Kind::Continuation,
+                // 4 = « Urgence » chez LibreOsteo, type que l'on ne propose plus.
+                Some(2 | 4) => Kind::Continuation,
                 Some(3) => Kind::Return,
-                Some(4) => Kind::Emergency,
                 _ => Kind::Normal,
             };
             c.status = if rec.int("status") == Some(0) {

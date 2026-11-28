@@ -6,28 +6,26 @@ pub enum Kind {
     Normal,
     Continuation,
     Return,
-    Emergency,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [
-        Kind::Normal,
-        Kind::Continuation,
-        Kind::Return,
-        Kind::Emergency,
-    ];
+    pub const ALL: [Kind; 3] = [Kind::Normal, Kind::Continuation, Kind::Return];
 
     pub fn code(self) -> &'static str {
         match self {
             Kind::Normal => "normal",
             Kind::Continuation => "continuation",
             Kind::Return => "return",
-            Kind::Emergency => "emergency",
         }
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.code() == code)
+        match code {
+            // L'ancien type « Urgence » n'est plus proposé : les consultations
+            // déjà enregistrées ainsi (souvent importées) se lisent en « Suivi ».
+            "emergency" => Some(Kind::Continuation),
+            _ => Self::ALL.into_iter().find(|k| k.code() == code),
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -35,7 +33,6 @@ impl Kind {
             Kind::Normal => "Première séance",
             Kind::Continuation => "Suivi",
             Kind::Return => "Retour",
-            Kind::Emergency => "Urgence",
         }
     }
 }
@@ -205,6 +202,12 @@ mod tests {
         for kind in Kind::ALL {
             assert_eq!(Kind::from_code(kind.code()), Some(kind));
         }
+    }
+
+    #[test]
+    fn l_ancienne_urgence_se_lit_en_suivi() {
+        assert!(!Kind::ALL.iter().any(|k| k.label() == "Urgence"));
+        assert_eq!(Kind::from_code("emergency"), Some(Kind::Continuation));
     }
 
     #[test]

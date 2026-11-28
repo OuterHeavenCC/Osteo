@@ -375,7 +375,7 @@ pub struct Stats {
     /// Jours où au moins une consultation a eu lieu.
     pub days_worked: usize,
     /// Par type de séance, dans l'ordre de `Kind::ALL`.
-    pub by_kind: [usize; 4],
+    pub by_kind: [usize; Kind::ALL.len()],
     pub chart: Vec<Bar>,
 
     // Patientèle
