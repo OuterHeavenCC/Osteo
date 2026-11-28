@@ -1398,7 +1398,35 @@ impl Osteo {
     fn update_dashboard(&mut self, message: DashboardMessage) -> Task<Message> {
         let d = &mut self.dashboard;
         match message {
-            DashboardMessage::Period(period) => d.period = period,
+            DashboardMessage::Period(period) => {
+                d.period = period;
+                // Nouvelle vue : on regarde la période en cours.
+                d.anchor = Local::now().date_naive();
+                // Une date choisie pour un mois ne désigne pas une année :
+                // on revient à la comparaison par défaut.
+                // En vue Année, « période précédente » n'est pas proposée (elle
+                // se confond avec « l'an dernier »).
+                if d.comparison.is_custom()
+                    || (period == stats::Period::Year
+                        && d.comparison == stats::Comparison::Previous)
+                {
+                    d.comparison = stats::Comparison::default();
+                }
+            }
+            DashboardMessage::Compare(comparison) => {
+                d.comparison = match comparison {
+                    // Premier choix « au choix » : la période d'avant, à
+                    // affiner dans la liste.
+                    stats::Comparison::Custom(_) if !d.comparison.is_custom() => {
+                        stats::Comparison::Custom(d.period.shift(d.anchor, -1))
+                    }
+                    stats::Comparison::Custom(_) => d.comparison,
+                    other => other,
+                }
+            }
+            DashboardMessage::CompareTo(choice) => {
+                d.comparison = stats::Comparison::Custom(choice.anchor);
+            }
             DashboardMessage::Previous => d.anchor = d.period.shift(d.anchor, -1),
             DashboardMessage::Next => d.anchor = d.period.shift(d.anchor, 1),
             DashboardMessage::Today => d.anchor = Local::now().date_naive(),
@@ -1459,11 +1487,14 @@ impl Osteo {
             d.period,
             d.anchor,
             today,
+            stats::compare_anchor(d.period, d.anchor, d.comparison),
             &self.visits,
             &self.invoices,
             &self.patients,
             self.settings.imported_at,
         );
+        let first = stats::first_activity(&self.visits, &self.invoices);
+        d.choices = stats::comparable_periods(d.period, first, today, d.anchor);
     }
 
     /// Les factures du praticien connecté.
@@ -3043,6 +3074,7 @@ mod tests {
         )));
         let _ = app.update(Message::Dashboard(DashboardMessage::Previous));
         assert_eq!(app.dashboard.stats.consultations, 0);
+        // « Cette année » ramène à l'année en cours.
         let _ = app.update(Message::Dashboard(DashboardMessage::Today));
         assert_eq!(app.dashboard.stats.consultations, 2);
 
@@ -4776,5 +4808,113 @@ mod tests {
         let _ = app.update(Message::Pager(PagerTarget::Invoices, PagerMessage::Goto(9)));
         let n = app.invoice_selection.apply(&app.invoices).len();
         assert!(app.invoice_pager.current(n) < app.invoice_pager.pages(n));
+    }
+
+    // ─────────────────────── Tableau de bord : comparaisons ───────────────────────
+
+    use crate::stats::Comparison;
+
+    /// Deux séances ce mois-ci, dont une facturée ; tableau de bord ouvert.
+    fn dashboard_with_activity() -> Osteo {
+        let mut app = app();
+        configure(&mut app);
+        let a = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(a));
+        bill_new_consultation(&mut app);
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::Navigate(Page::Dashboard));
+        app
+    }
+
+    #[test]
+    fn tableau_de_bord_comparaison() {
+        let mut app = dashboard_with_activity();
+        let today = Local::now().date_naive();
+        let dash = |message| Message::Dashboard(message);
+        assert_eq!(app.dashboard.period, stats::Period::Month);
+        assert_eq!(app.dashboard.comparison, Comparison::LastYear);
+        // Rien l'an dernier : comparaison à zéro, pas absente.
+        assert_eq!(app.dashboard.stats.compared_consultations, Some(0));
+
+        // Le mois dernier, comparé au mois en cours choisi dans la liste.
+        let _ = app.update(dash(DashboardMessage::Previous));
+        let _ = app.update(dash(DashboardMessage::Compare(Comparison::Custom(today))));
+        assert!(app.dashboard.comparison.is_custom());
+        let current = app
+            .dashboard
+            .choices
+            .iter()
+            .find(|c| {
+                stats::Period::Month
+                    .range(c.anchor)
+                    .is_some_and(|(s, e)| s <= today && today < e)
+            })
+            .cloned()
+            .expect("le mois en cours est proposé");
+        let _ = app.update(dash(DashboardMessage::CompareTo(current.clone())));
+        assert_eq!(app.dashboard.comparison, Comparison::Custom(current.anchor));
+        assert_eq!(app.dashboard.stats.compared_consultations, Some(2));
+        assert_eq!(
+            app.dashboard.stats.compared_revenue,
+            Some(app.invoices.iter().map(|i| i.amount).sum())
+        );
+
+        // Période précédente : le mois d'avant le mois affiché.
+        let _ = app.update(dash(DashboardMessage::Compare(Comparison::Previous)));
+        assert_eq!(app.dashboard.comparison, Comparison::Previous);
+        assert_eq!(app.dashboard.stats.compared_consultations, Some(0));
+
+        // « Mois dernier » n'existe pas en vue Année : on passe à « l'an dernier ».
+        let _ = app.update(dash(DashboardMessage::Period(stats::Period::Year)));
+        assert_eq!(app.dashboard.comparison, Comparison::LastYear);
+        let _ = app.update(dash(DashboardMessage::Period(stats::Period::Month)));
+
+        // Changer de vue : retour à la période en cours, « au choix » oublié.
+        let _ = app.update(dash(DashboardMessage::Compare(Comparison::Custom(today))));
+        let _ = app.update(dash(DashboardMessage::Period(stats::Period::Year)));
+        assert_eq!(app.dashboard.anchor, today);
+        assert_eq!(app.dashboard.comparison, Comparison::LastYear);
+        // Vue Jour : aucune comparaison.
+        let _ = app.update(dash(DashboardMessage::Period(stats::Period::Day)));
+        let s = &app.dashboard.stats;
+        assert_eq!(
+            (
+                s.compared_consultations,
+                s.compared_revenue,
+                s.compared_cashed
+            ),
+            (None, None, None)
+        );
+        assert!(app.dashboard.choices.is_empty());
+    }
+
+    #[test]
+    fn tableau_de_bord_navigation() {
+        let mut app = dashboard_with_activity();
+        let today = Local::now().date_naive();
+        let dash = |message| Message::Dashboard(message);
+        let month = stats::Period::Month;
+
+        // « ‹ » en vue Mois : le mois d'avant, comparé au même mois de l'an dernier.
+        let _ = app.update(dash(DashboardMessage::Previous));
+        let shown = month.range(app.dashboard.anchor).unwrap();
+        assert_eq!(shown, month.range(month.shift(today, -1)).unwrap());
+        assert_eq!(app.dashboard.stats.consultations, 0);
+        let compared =
+            stats::compare_anchor(month, app.dashboard.anchor, app.dashboard.comparison).unwrap();
+        assert_eq!(
+            month.range(compared).unwrap().0,
+            shown.0.checked_sub_months(chrono::Months::new(12)).unwrap(),
+            "la comparaison suit la période affichée"
+        );
+
+        // Depuis un jour passé, passer en vue Mois affiche le mois en cours.
+        let _ = app.update(dash(DashboardMessage::Period(stats::Period::Day)));
+        let _ = app.update(dash(DashboardMessage::Previous));
+        let _ = app.update(dash(DashboardMessage::Previous));
+        assert_ne!(app.dashboard.anchor, today);
+        let _ = app.update(dash(DashboardMessage::Period(month)));
+        assert_eq!(app.dashboard.anchor, today);
+        assert_eq!(app.dashboard.stats.consultations, 2);
     }
 }

@@ -154,17 +154,151 @@ impl Period {
             _ => start.year().to_string(),
         }
     }
+}
 
-    /// La période d'avant, pour comparer : « la veille », « le mois d'avant »…
-    pub fn previous_label(self) -> &'static str {
-        match self {
-            Period::Day => "la veille",
-            Period::Week => "la semaine d'avant",
-            Period::Month => "le mois d'avant",
-            Period::Year => "l'année d'avant",
-            Period::AllTime => "",
+/// À quoi comparer la période affichée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Comparison {
+    /// La même période un an plus tôt : neutralise les variations saisonnières.
+    #[default]
+    LastYear,
+    /// La période juste avant.
+    Previous,
+    /// Une période choisie : un jour quelconque de celle-ci.
+    Custom(NaiveDate),
+}
+
+impl Comparison {
+    /// Le libellé du bouton, selon la vue : « Mois dernier » dit mieux que
+    /// « Période précédente » ce qu'on compare.
+    pub fn label(self, period: Period) -> &'static str {
+        match (self, period) {
+            (Comparison::LastYear, Period::Week) => "Même semaine l'an dernier",
+            (Comparison::LastYear, Period::Month) => "Même mois l'an dernier",
+            (Comparison::LastYear, _) => "L'an dernier",
+            (Comparison::Previous, Period::Week) => "Semaine dernière",
+            (Comparison::Previous, Period::Month) => "Mois dernier",
+            (Comparison::Previous, _) => "Période précédente",
+            (Comparison::Custom(_), _) => "Période au choix",
         }
     }
+
+    /// Les choix proposés pour une vue. En vue Année, « l'année d'avant » et
+    /// « la même année l'an dernier » sont la même chose : un seul bouton.
+    pub fn choices(period: Period, custom: NaiveDate) -> Vec<Comparison> {
+        match period {
+            Period::Year => vec![Comparison::LastYear, Comparison::Custom(custom)],
+            _ => vec![
+                Comparison::LastYear,
+                Comparison::Previous,
+                Comparison::Custom(custom),
+            ],
+        }
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, Comparison::Custom(_))
+    }
+}
+
+/// Un jour de la période à laquelle comparer celle qui contient `anchor`.
+/// `None` en vue Jour et « depuis le début » : on n'y compare rien.
+pub fn compare_anchor(
+    period: Period,
+    anchor: NaiveDate,
+    comparison: Comparison,
+) -> Option<NaiveDate> {
+    if matches!(period, Period::Day | Period::AllTime) {
+        return None;
+    }
+    Some(match comparison {
+        Comparison::Previous => period.shift(anchor, -1),
+        Comparison::Custom(date) => date,
+        Comparison::LastYear if period == Period::Week => {
+            // Même numéro de semaine ISO, l'année d'avant (la 52 si la 53
+            // n'existe pas cette année-là).
+            let week = anchor.iso_week();
+            let monday = chrono::Weekday::Mon;
+            NaiveDate::from_isoywd_opt(week.year() - 1, week.week(), monday)
+                .or_else(|| NaiveDate::from_isoywd_opt(week.year() - 1, 52, monday))?
+        }
+        // `checked_sub_months` ramène un 29 février au 28.
+        Comparison::LastYear => anchor.checked_sub_months(Months::new(12))?,
+    })
+}
+
+/// Écart en pourcentage de `now` par rapport à `before`, arrondi à l'unité.
+/// Calcul en entiers (des centimes pour l'argent), sans flottant. `None` si
+/// la base est nulle : un pourcentage n'aurait pas de sens.
+pub fn delta_percent(now: i64, before: i64) -> Option<i64> {
+    if before == 0 {
+        return None;
+    }
+    // Diviser par la valeur absolue garde le bon signe même si la base est
+    // négative (plus d'avoirs que de factures).
+    let numerator = (now - before) * 100;
+    let base = before.abs();
+    let rounded = (numerator.abs() + base / 2) / base;
+    Some(if numerator < 0 { -rounded } else { rounded })
+}
+
+/// Une période proposée dans le menu « Période au choix ».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodChoice {
+    /// Premier jour de la période.
+    pub anchor: NaiveDate,
+    pub label: String,
+}
+
+/// `pick_list` affiche ses options avec `Display`.
+impl std::fmt::Display for PeriodChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Les périodes de même nature auxquelles comparer : de la période en cours
+/// à celle de la première activité, la plus récente d'abord, sans celle qui
+/// contient `shown` (comparer une période à elle-même n'apprend rien). Ni
+/// période future, ni période d'avant la première activité.
+pub fn comparable_periods(
+    period: Period,
+    first_activity: Option<NaiveDate>,
+    today: NaiveDate,
+    shown: NaiveDate,
+) -> Vec<PeriodChoice> {
+    if matches!(period, Period::Day | Period::AllTime) {
+        return Vec::new();
+    }
+    let (Some(current), Some(shown_start)) = (period.start(today), period.start(shown)) else {
+        return Vec::new();
+    };
+    let oldest = first_activity
+        .and_then(|d| period.start(d))
+        .unwrap_or(current);
+    let mut choices = Vec::new();
+    let mut start = current;
+    while start >= oldest {
+        if start != shown_start {
+            choices.push(PeriodChoice {
+                anchor: start,
+                label: period.title(start, today),
+            });
+        }
+        let before = period.shift(start, -1);
+        if before == start {
+            break; // Date minimale atteinte : on ne boucle pas indéfiniment.
+        }
+        start = before;
+    }
+    choices
+}
+
+/// Le jour de la toute première consultation ou facture.
+pub fn first_activity(visits: &[Visit], invoices: &[Invoice]) -> Option<NaiveDate> {
+    let visits = visits.iter().map(|v| v.date.date());
+    let invoices = invoices.iter().map(|i| i.date.date());
+    visits.chain(invoices).min()
 }
 
 /// « jeudi 27 novembre 2026 ».
@@ -235,8 +369,9 @@ pub struct Pending {
 pub struct Stats {
     // Activité
     pub consultations: usize,
-    /// Même chiffre sur la période précédente (`None` : « depuis le début »).
-    pub previous_consultations: Option<usize>,
+    /// Même chiffre sur la période de comparaison (`None` : pas de comparaison
+    /// pour cette vue ; `Some(0)` : la période comparée n'a aucune activité).
+    pub compared_consultations: Option<usize>,
     /// Jours où au moins une consultation a eu lieu.
     pub days_worked: usize,
     /// Par type de séance, dans l'ordre de `Kind::ALL`.
@@ -260,12 +395,12 @@ pub struct Stats {
     // Argent
     /// Chiffre d'affaires : factures moins avoirs datés de la période.
     pub revenue: Amount,
-    pub previous_revenue: Option<Amount>,
+    pub compared_revenue: Option<Amount>,
     /// Encaissé : factures réglées pendant la période.
     pub cashed: Amount,
+    pub compared_cashed: Option<Amount>,
     /// Factures émises pendant la période et toujours en vigueur.
     pub invoices: usize,
-    pub average_invoice: Option<Amount>,
     pub by_payment: Vec<Share>,
     pub by_rate: Vec<Share>,
 
@@ -304,12 +439,17 @@ pub fn fold(s: &str) -> String {
 
 /// Calcule les chiffres de la période qui contient `anchor`.
 ///
-/// `visits` et `invoices` sont ceux du praticien ; `patients`, tous les
+/// `compare_to` : un jour de la période à laquelle comparer (`None` : aucune
+/// comparaison). `visits` et `invoices` sont ceux du praticien ; `patients`, tous les
 /// patients (pour l'âge et le sexe).
+// Huit entrées, toutes indépendantes : les regrouper dans une structure
+// n'apporterait rien à cette fonction pure, appelée à un seul endroit.
+#[allow(clippy::too_many_arguments)]
 pub fn compute(
     period: Period,
     anchor: NaiveDate,
     today: NaiveDate,
+    compare_to: Option<NaiveDate>,
     visits: &[Visit],
     invoices: &[Invoice],
     patients: &[Patient],
@@ -318,7 +458,7 @@ pub fn compute(
     unbilled_since: Option<NaiveDateTime>,
 ) -> Stats {
     let range = period.range(anchor);
-    let previous = period.range(period.shift(anchor, -1));
+    let compared = compare_to.and_then(|a| period.range(a));
     let in_period: Vec<&Visit> = visits
         .iter()
         .filter(|v| within(range, v.date.date()))
@@ -326,7 +466,7 @@ pub fn compute(
 
     let mut stats = Stats {
         consultations: in_period.len(),
-        previous_consultations: previous.map(|p| {
+        compared_consultations: compared.map(|p| {
             visits
                 .iter()
                 .filter(|v| within(Some(p), v.date.date()))
@@ -352,7 +492,7 @@ pub fn compute(
         .iter()
         .filter(|v| v.reason.trim().is_empty())
         .count();
-    money(&mut stats, range, previous, invoices);
+    money(&mut stats, range, compared, invoices);
     stats
 }
 
@@ -468,7 +608,7 @@ fn sorted(mut shares: Vec<Share>) -> Vec<Share> {
 fn money(
     stats: &mut Stats,
     range: Option<(NaiveDate, NaiveDate)>,
-    previous: Option<(NaiveDate, NaiveDate)>,
+    compared: Option<(NaiveDate, NaiveDate)>,
     invoices: &[Invoice],
 ) {
     let revenue_in = |r| {
@@ -480,23 +620,22 @@ fn money(
             .sum()
     };
     stats.revenue = revenue_in(range);
-    stats.previous_revenue = previous.map(|p| revenue_in(Some(p)));
-    stats.cashed = invoices
-        .iter()
-        .filter(|i| is_current(i) && i.paid_on.is_some_and(|d| within(range, d)))
-        .map(|i| i.amount)
-        .sum();
+    stats.compared_revenue = compared.map(|p| revenue_in(Some(p)));
+    let cashed_in = |r| {
+        invoices
+            .iter()
+            .filter(|i| is_current(i) && i.paid_on.is_some_and(|d| within(r, d)))
+            .map(|i| i.amount)
+            .sum()
+    };
+    stats.cashed = cashed_in(range);
+    stats.compared_cashed = compared.map(|p| cashed_in(Some(p)));
 
     let issued: Vec<&Invoice> = invoices
         .iter()
         .filter(|i| is_current(i) && within(range, i.date.date()))
         .collect();
     stats.invoices = issued.len();
-    if !issued.is_empty() {
-        let total: Amount = issued.iter().map(|i| i.amount).sum();
-        // Division entière des centimes : l'arrondi se fait au centime.
-        stats.average_invoice = Some(Amount(total.cents() / issued.len() as i64));
-    }
 
     let mut payments: Vec<Share> = Vec::new();
     for method in PaymentMethod::ALL {
@@ -754,7 +893,7 @@ mod tests {
             visit(3, 3, today, "Cervicalgie"),
             visit(4, 3, today, ""),
         ];
-        let s = compute(Period::Day, today, today, &visits, &[], &[], None);
+        let s = compute(Period::Day, today, today, None, &visits, &[], &[], None);
         assert_eq!(s.reasons[0].label, "Lombalgie aiguë");
         assert_eq!(
             s.reasons[0].count, 3,
@@ -779,9 +918,19 @@ mod tests {
             visit(4, 3, d(2026, 11, 5), "Cervicalgie"),
             visit(5, 3, d(2026, 11, 5), "Cervicalgie"),
         ];
-        let s = compute(Period::Month, today, today, &visits, &[], &patients, None);
+        let october = Some(d(2026, 10, 1));
+        let s = compute(
+            Period::Month,
+            today,
+            today,
+            october,
+            &visits,
+            &[],
+            &patients,
+            None,
+        );
         assert_eq!(s.consultations, 4);
-        assert_eq!(s.previous_consultations, Some(1));
+        assert_eq!(s.compared_consultations, Some(1));
         assert_eq!(s.days_worked, 3);
         assert_eq!(s.patients_seen, 3);
         assert_eq!(s.new_patients, 2, "la patiente 1 venait déjà en octobre");
@@ -820,16 +969,25 @@ mod tests {
             invoice(4, 3, d(2026, 10, 1), 4000, false),
         ];
 
-        let s = compute(Period::Month, today, today, &visits, &invoices, &[], None);
+        let october = Some(d(2026, 10, 1));
+        let s = compute(
+            Period::Month,
+            today,
+            today,
+            october,
+            &visits,
+            &invoices,
+            &[],
+            None,
+        );
         assert_eq!(
             s.revenue,
             Amount(5000),
             "la facture annulée et son avoir s'annulent"
         );
-        assert_eq!(s.previous_revenue, Some(Amount(4000)));
+        assert_eq!(s.compared_revenue, Some(Amount(4000)));
         assert_eq!(s.cashed, Amount(5000));
         assert_eq!(s.invoices, 1);
-        assert_eq!(s.average_invoice, Some(Amount(5000)));
         assert_eq!(s.by_rate[0].count, 1);
         // À faire : la séance 1 n'a plus de facture en vigueur ; la facture
         // d'octobre (séance 3) reste à encaisser.
@@ -842,8 +1000,8 @@ mod tests {
     fn depuis_le_debut_une_barre_par_annee() {
         let today = d(2026, 11, 27);
         let visits = [visit(1, 1, d(2024, 5, 1), ""), visit(2, 1, today, "")];
-        let s = compute(Period::AllTime, today, today, &visits, &[], &[], None);
-        assert_eq!(s.previous_consultations, None);
+        let s = compute(Period::AllTime, today, today, None, &visits, &[], &[], None);
+        assert_eq!(s.compared_consultations, None);
         let labels: Vec<_> = s.chart.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(labels, ["2024", "2025", "2026"]);
     }
@@ -862,7 +1020,7 @@ mod tests {
             ..invoice(2, 1, today, 5500, true)
         };
         let invoices = [remplacee, remplacante];
-        let s = compute(Period::Month, today, today, &[], &invoices, &[], None);
+        let s = compute(Period::Month, today, today, None, &[], &invoices, &[], None);
         assert_eq!(
             s.revenue,
             Amount(5500),
@@ -876,12 +1034,205 @@ mod tests {
         let today = d(2026, 11, 27);
         let visits = [visit(1, 1, d(2020, 1, 1), "A"), visit(2, 1, today, "B")];
         let since = d(2026, 11, 1).and_hms_opt(0, 0, 0);
-        let s = compute(Period::Month, today, today, &visits, &[], &[], since);
+        let s = compute(Period::Month, today, today, None, &visits, &[], &[], since);
         assert_eq!(
             s.todo.unbilled, 1,
             "seule la séance faite après l'import compte"
         );
-        let s = compute(Period::Month, today, today, &visits, &[], &[], None);
+        let s = compute(Period::Month, today, today, None, &visits, &[], &[], None);
         assert_eq!(s.todo.unbilled, 2);
+    }
+
+    // ─────────────────────────── Comparaisons ───────────────────────────
+
+    #[test]
+    fn comparaison_meme_periode_l_an_dernier() {
+        let last_year = |period, anchor| compare_anchor(period, anchor, Comparison::LastYear);
+        let nov = last_year(Period::Month, d(2026, 11, 15)).unwrap();
+        assert_eq!(
+            Period::Month.range(nov),
+            Period::Month.range(d(2025, 11, 1))
+        );
+        let year = last_year(Period::Year, d(2026, 6, 1)).unwrap();
+        assert_eq!(year.year(), 2025);
+        // 29 février : ramené au 28 février de l'année d'avant.
+        let feb = last_year(Period::Month, d(2028, 2, 29)).unwrap();
+        assert_eq!(Period::Month.range(feb), Period::Month.range(d(2027, 2, 1)));
+    }
+
+    #[test]
+    fn comparaison_semaine_iso() {
+        let last_year =
+            |anchor| compare_anchor(Period::Week, anchor, Comparison::LastYear).unwrap();
+        // 2026 compte 53 semaines ISO, 2025 n'en a que 52.
+        let w53 = d(2026, 12, 28);
+        assert_eq!(w53.iso_week().week(), 53);
+        let before = last_year(w53);
+        assert_eq!(
+            (before.iso_week().year(), before.iso_week().week()),
+            (2025, 52)
+        );
+        // Semaine 10 de 2026 → semaine 10 de 2025, un lundi.
+        let w10 = NaiveDate::from_isoywd_opt(2026, 10, chrono::Weekday::Wed).unwrap();
+        let before = last_year(w10);
+        assert_eq!(
+            (before.iso_week().year(), before.iso_week().week()),
+            (2025, 10)
+        );
+    }
+
+    #[test]
+    fn comparaison_periode_precedente() {
+        let previous =
+            |period, anchor| compare_anchor(period, anchor, Comparison::Previous).unwrap();
+        assert_eq!(previous(Period::Month, d(2026, 11, 15)), d(2026, 10, 1));
+        assert_eq!(previous(Period::Week, d(2026, 11, 25)), d(2026, 11, 16));
+        assert_eq!(previous(Period::Year, d(2026, 11, 25)), d(2025, 1, 1));
+    }
+
+    #[test]
+    fn comparaison_au_choix() {
+        let chosen = d(2025, 3, 1);
+        assert_eq!(
+            compare_anchor(Period::Month, d(2026, 11, 15), Comparison::Custom(chosen)),
+            Some(chosen)
+        );
+    }
+
+    #[test]
+    fn comparaison_absente_en_jour_et_depuis_le_debut() {
+        for comparison in [
+            Comparison::LastYear,
+            Comparison::Previous,
+            Comparison::Custom(d(2025, 1, 1)),
+        ] {
+            assert_eq!(
+                compare_anchor(Period::Day, d(2026, 11, 15), comparison),
+                None
+            );
+            assert_eq!(
+                compare_anchor(Period::AllTime, d(2026, 11, 15), comparison),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn ecart_en_pourcentage_sans_flottant() {
+        assert_eq!(delta_percent(110, 100), Some(10));
+        assert_eq!(delta_percent(90, 100), Some(-10));
+        assert_eq!(delta_percent(1, 3), Some(-67));
+        assert_eq!(delta_percent(2, 3), Some(-33));
+        assert_eq!(delta_percent(5, 0), None);
+        assert_eq!(delta_percent(0, 0), None);
+        // Base négative (plus d'avoirs que de factures) : on remonte de 50 %.
+        assert_eq!(delta_percent(-50, -100), Some(50));
+    }
+
+    #[test]
+    fn periodes_comparables() {
+        let today = d(2026, 11, 28);
+        let choices = comparable_periods(Period::Month, Some(d(2025, 3, 12)), today, today);
+        let anchors: Vec<NaiveDate> = choices.iter().map(|c| c.anchor).collect();
+        assert_eq!(
+            anchors.first(),
+            Some(&d(2026, 10, 1)),
+            "sans le mois affiché"
+        );
+        assert_eq!(anchors.last(), Some(&d(2025, 3, 1)));
+        assert_eq!(
+            anchors.len(),
+            20,
+            "mars à décembre 2025, puis janvier à octobre 2026"
+        );
+        assert!(
+            choices
+                .iter()
+                .all(|c| c.label == Period::Month.title(c.anchor, today))
+        );
+        assert_eq!(choices[0].to_string(), "Octobre 2026");
+
+        // Mois affiché dans le passé : le mois en cours est proposé.
+        let choices = comparable_periods(Period::Month, Some(d(2026, 9, 1)), today, d(2026, 10, 5));
+        let anchors: Vec<NaiveDate> = choices.iter().map(|c| c.anchor).collect();
+        assert_eq!(anchors, [d(2026, 11, 1), d(2026, 9, 1)]);
+
+        // Aucune activité : seul le mois en cours existerait, et c'est celui affiché.
+        assert!(comparable_periods(Period::Month, None, today, today).is_empty());
+        assert!(comparable_periods(Period::Day, Some(d(2025, 1, 1)), today, today).is_empty());
+    }
+
+    #[test]
+    fn stats_comparees() {
+        let today = d(2026, 11, 27);
+        let visits = [visit(1, 1, d(2025, 11, 3), "A"), visit(2, 1, today, "B")];
+        let invoices = [
+            invoice(1, 1, d(2025, 11, 3), 4000, true),
+            invoice(2, 2, today, 6000, true),
+        ];
+        let last_year = Some(d(2025, 11, 1));
+        let s = compute(
+            Period::Month,
+            today,
+            today,
+            last_year,
+            &visits,
+            &invoices,
+            &[],
+            None,
+        );
+        assert_eq!(s.compared_consultations, Some(1));
+        assert_eq!(s.compared_revenue, Some(Amount(4000)));
+        assert_eq!(s.compared_cashed, Some(Amount(4000)));
+        let s = compute(
+            Period::Month,
+            today,
+            today,
+            None,
+            &visits,
+            &invoices,
+            &[],
+            None,
+        );
+        assert_eq!(
+            (
+                s.compared_consultations,
+                s.compared_revenue,
+                s.compared_cashed
+            ),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn premiere_activite() {
+        let visits = [visit(1, 1, d(2024, 5, 1), "")];
+        let invoices = [invoice(1, 1, d(2023, 1, 9), 4000, true)];
+        assert_eq!(first_activity(&visits, &invoices), Some(d(2023, 1, 9)));
+        assert_eq!(first_activity(&visits, &[]), Some(d(2024, 5, 1)));
+        assert_eq!(first_activity(&[], &[]), None);
+    }
+
+    #[test]
+    fn libelles_des_comparaisons() {
+        let labels = |period| -> Vec<&str> {
+            Comparison::choices(period, d(2025, 1, 1))
+                .into_iter()
+                .map(|c| c.label(period))
+                .collect()
+        };
+        assert_eq!(
+            labels(Period::Week),
+            [
+                "Même semaine l'an dernier",
+                "Semaine dernière",
+                "Période au choix"
+            ]
+        );
+        assert_eq!(
+            labels(Period::Month),
+            ["Même mois l'an dernier", "Mois dernier", "Période au choix"]
+        );
+        assert_eq!(labels(Period::Year), ["L'an dernier", "Période au choix"]);
     }
 }
