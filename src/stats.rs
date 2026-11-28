@@ -712,8 +712,12 @@ fn todo(
         list
     };
     let in_progress_list = list(&|v| !v.closed);
+    // Une séance volontairement non facturée (motif saisi) n'est pas un oubli.
     let unbilled_list = list(&|v| {
-        v.closed && !billed.contains(&v.id) && unbilled_since.is_none_or(|since| v.date >= since)
+        v.closed
+            && !v.not_billed
+            && !billed.contains(&v.id)
+            && unbilled_since.is_none_or(|since| v.date >= since)
     });
     ToDo {
         in_progress: in_progress_list.len(),
@@ -801,6 +805,7 @@ mod tests {
             kind: Kind::Normal,
             reason: reason.into(),
             closed: true,
+            not_billed: false,
         }
     }
 
@@ -1027,6 +1032,17 @@ mod tests {
             "la facture remplacée ne compte pas deux fois"
         );
         assert_eq!(s.invoices, 1);
+    }
+
+    #[test]
+    fn seance_non_facturee_hors_alerte() {
+        let today = d(2026, 11, 27);
+        let mut offerte = visit(1, 1, today, "A");
+        offerte.not_billed = true;
+        let visits = [offerte, visit(2, 1, today, "B")];
+        let s = compute(Period::Month, today, today, None, &visits, &[], &[], None);
+        assert_eq!(s.todo.unbilled, 1, "seul l'oubli est signalé");
+        assert_eq!(s.todo.unbilled_list[0].visit.id, 2);
     }
 
     #[test]

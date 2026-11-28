@@ -137,6 +137,10 @@ pub struct Consultation {
     pub status: Status,
     /// Motif de consultation (« Lombalgie aiguë »).
     pub reason: String,
+    /// Motif d'une séance volontairement non facturée. Vide : aucune
+    /// décision (facturée, ou pas encore décidé). Non vide seulement pour
+    /// une consultation clôturée sans facture en vigueur.
+    pub not_billed_reason: String,
     /// Les textes libres, rangés dans l'ordre de `TextField::ALL`.
     texts: [String; TextField::ALL.len()],
 }
@@ -158,6 +162,7 @@ impl Consultation {
             kind: Kind::Normal,
             status: Status::InProgress,
             reason: String::new(),
+            not_billed_reason: String::new(),
             texts: Default::default(),
         }
     }
@@ -191,6 +196,8 @@ pub struct Visit {
     pub kind: Kind,
     pub reason: String,
     pub closed: bool,
+    /// Clôturée volontairement sans facture : hors de l'alerte « sans facture ».
+    pub not_billed: bool,
 }
 
 #[cfg(test)]

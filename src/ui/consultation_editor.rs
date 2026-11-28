@@ -24,8 +24,13 @@ pub enum EditorMessage {
     KindPicked(Kind),
     Edit(TextField, text_editor::Action),
     ToggleSpheres,
+    /// Demande de clôture : l'application ouvre le formulaire de clôture
+    /// (facturée ou non) ; l'éditeur ne change rien lui-même.
     Close,
-    Reopen,
+    /// Mode édition d'une consultation clôturée (jamais enregistré : la
+    /// consultation reste clôturée).
+    StartEdit,
+    EndEdit,
     /// Suppression en deux temps : on demande, puis on confirme.
     AskDelete,
     AbortDelete,
@@ -44,6 +49,9 @@ pub struct ConsultationEditor {
     last_saved: Option<NaiveTime>,
     /// La suppression a été demandée et attend confirmation.
     confirm_delete: bool,
+    /// Consultation clôturée ouverte en modification (« Éditer la
+    /// consultation »). Repart à `false` à chaque ouverture.
+    editing: bool,
 }
 
 impl ConsultationEditor {
@@ -63,6 +71,7 @@ impl ConsultationEditor {
             dirty: false,
             last_saved: None,
             confirm_delete: false,
+            editing: false,
         }
     }
 
@@ -79,13 +88,47 @@ impl ConsultationEditor {
         c
     }
 
+    /// Lecture seule : clôturée, hors mode édition.
+    pub fn read_only(&self) -> bool {
+        self.consultation.is_closed() && !self.editing
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.consultation.is_closed()
+    }
+
+    pub fn not_billed_reason(&self) -> &str {
+        &self.consultation.not_billed_reason
+    }
+
+    #[cfg(test)]
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Clôture (après validation du formulaire de clôture).
+    pub fn mark_closed(&mut self) {
+        self.consultation.status = Status::Closed;
+        self.confirm_delete = false;
+        self.dirty = true;
+    }
+
+    /// Motif de non-facturation ("" pour l'effacer).
+    pub fn set_not_billed_reason(&mut self, reason: String) {
+        if self.consultation.not_billed_reason != reason {
+            self.consultation.not_billed_reason = reason;
+            self.dirty = true;
+        }
+    }
+
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.last_saved = Some(Local::now().time());
     }
 
     pub fn update(&mut self, message: EditorMessage) {
-        let closed = self.consultation.is_closed();
+        // « closed » : en lecture seule (le mode édition lève la restriction).
+        let closed = self.read_only();
         match message {
             EditorMessage::ReasonChanged(reason) if !closed => {
                 self.consultation.reason = reason;
@@ -107,17 +150,11 @@ impl ConsultationEditor {
                 self.contents[field as usize].perform(action);
             }
             EditorMessage::ToggleSpheres => self.show_spheres = !self.show_spheres,
-            EditorMessage::Close => {
-                self.consultation.status = Status::Closed;
-                self.confirm_delete = false;
-                self.dirty = true;
-            }
-            EditorMessage::Reopen => {
-                self.consultation.status = Status::InProgress;
-                self.dirty = true;
-            }
+            EditorMessage::Close => {}
+            EditorMessage::StartEdit => self.editing = self.consultation.is_closed(),
+            EditorMessage::EndEdit => self.editing = false,
             // Seule une consultation en cours peut être supprimée.
-            EditorMessage::AskDelete => self.confirm_delete = !closed,
+            EditorMessage::AskDelete => self.confirm_delete = !self.consultation.is_closed(),
             EditorMessage::AbortDelete => self.confirm_delete = false,
             EditorMessage::Delete => {}
             // Les gardes `if !closed` ci-dessus laissent passer ces cas.
@@ -129,14 +166,16 @@ impl ConsultationEditor {
 // ───────────────────────────── Affichage ─────────────────────────────
 
 /// `deletable` : la consultation est en cours et n'a jamais été facturée
-/// (une facture, même annulée, doit garder sa consultation).
+/// (une facture, même annulée, doit garder sa consultation). `closing` : le
+/// formulaire de clôture est déjà ouvert sous l'éditeur.
 pub fn view<'a>(
     c: &'static Colors,
     editor: &'a ConsultationEditor,
     deletable: bool,
+    closing: bool,
 ) -> Element<'a, EditorMessage> {
     let consultation = &editor.consultation;
-    let closed = consultation.is_closed();
+    let closed = editor.read_only();
 
     let kinds = Row::with_children(Kind::ALL.into_iter().map(|kind| {
         button(text(kind.label()).size(13))
@@ -205,7 +244,7 @@ pub fn view<'a>(
         body = body.push(Column::with_children(rows).spacing(16));
     }
 
-    container(column![body, footer(c, editor, deletable)].spacing(22))
+    container(column![body, footer(c, editor, deletable, closing)].spacing(22))
         .padding([20, 22])
         .width(Length::Fill)
         .style(style::card(c))
@@ -238,6 +277,7 @@ fn footer<'a>(
     c: &'static Colors,
     editor: &'a ConsultationEditor,
     deletable: bool,
+    closing: bool,
 ) -> Element<'a, EditorMessage> {
     let status = match (editor.dirty, editor.last_saved) {
         (true, _) => "Modifications en cours…".to_string(),
@@ -245,13 +285,23 @@ fn footer<'a>(
         (false, None) => "✓ Enregistré".to_string(),
     };
 
-    let action = if editor.consultation.is_closed() {
+    let action = if editor.editing {
+        row![
+            text("Édition en cours").font(SEMIBOLD).color(c.muted),
+            button(text("Fin de l'édition").font(SEMIBOLD))
+                .padding([10, 18])
+                .style(style::primary_button(c))
+                .on_press(EditorMessage::EndEdit),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+    } else if editor.consultation.is_closed() {
         row![
             text("Consultation clôturée").font(SEMIBOLD).color(c.muted),
-            button(text("Rouvrir").font(SEMIBOLD))
+            button(text("Éditer la consultation").font(SEMIBOLD))
                 .padding([10, 16])
                 .style(style::secondary_button(c))
-                .on_press(EditorMessage::Reopen),
+                .on_press(EditorMessage::StartEdit),
         ]
         .spacing(12)
         .align_y(Alignment::Center)
@@ -285,7 +335,8 @@ fn footer<'a>(
             button(text("Clôturer la consultation").font(SEMIBOLD))
                 .padding([10, 18])
                 .style(style::primary_button(c))
-                .on_press(EditorMessage::Close),
+                // Déjà ouvert : le formulaire est juste en dessous.
+                .on_press_maybe((!closing).then_some(EditorMessage::Close)),
         )
     };
 

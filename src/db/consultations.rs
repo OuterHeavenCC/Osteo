@@ -16,7 +16,7 @@ use crate::model::consultation::{Consultation, Kind, Status, TextField, Visit};
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Colonnes communes, avant les textes libres.
-const BASE_COLUMNS: [&str; 7] = [
+const BASE_COLUMNS: [&str; 8] = [
     "patient_id",
     "practitioner_id",
     "cabinet_id",
@@ -24,6 +24,7 @@ const BASE_COLUMNS: [&str; 7] = [
     "kind",
     "status",
     "reason",
+    "not_billed_reason",
 ];
 
 /// Nom de la colonne SQL d'un champ texte.
@@ -66,6 +67,7 @@ fn values(c: &Consultation) -> Vec<Value> {
         Value::Text(c.kind.code().to_string()),
         Value::Text(c.status.code().to_string()),
         Value::Text(c.reason.clone()),
+        Value::Text(c.not_billed_reason.clone()),
     ];
     values.extend(TextField::ALL.map(|f| Value::Text(c.text(f).to_string())));
     values
@@ -85,6 +87,7 @@ fn from_row(row: &Row) -> rusqlite::Result<Consultation> {
     c.kind = Kind::from_code(&kind).unwrap_or(Kind::Normal);
     c.status = Status::from_code(&status).unwrap_or(Status::InProgress);
     c.reason = row.get("reason")?;
+    c.not_billed_reason = row.get("not_billed_reason")?;
     for field in TextField::ALL {
         c.set_text(field, row.get(column(field))?);
     }
@@ -156,7 +159,9 @@ impl Db {
     /// Toutes les consultations d'un praticien, en résumé (tableau de bord).
     pub fn visits_of(&self, practitioner_id: i64) -> Result<Vec<Visit>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, patient_id, date, kind, reason, status FROM consultations
+            "SELECT id, patient_id, date, kind, reason, status,
+                    not_billed_reason <> '' AS not_billed
+             FROM consultations
              WHERE practitioner_id = ?1 ORDER BY date",
         )?;
         stmt.query_map([practitioner_id], |row| {
@@ -169,6 +174,7 @@ impl Db {
                 kind: Kind::from_code(&kind).unwrap_or(Kind::Normal),
                 reason: row.get("reason")?,
                 closed: Status::from_code(&status) == Some(Status::Closed),
+                not_billed: row.get("not_billed")?,
             })
         })?
         .collect()
@@ -257,5 +263,53 @@ mod tests {
             resultat.is_err(),
             "la clé étrangère doit protéger l'historique"
         );
+    }
+
+    #[test]
+    fn motif_de_non_facturation_aller_retour() {
+        let (db, patient_id) = base_avec_patient();
+        let mut c = Consultation::new(patient_id);
+        let id = db.insert_consultation(&c).unwrap();
+        c.id = Some(id);
+        assert!(
+            db.consultations_of(patient_id).unwrap()[0]
+                .not_billed_reason
+                .is_empty()
+        );
+
+        c.status = Status::Closed;
+        c.not_billed_reason = "Séance offerte".into();
+        db.update_consultation(&c).unwrap();
+        let stored = &db.consultations_of(patient_id).unwrap()[0];
+        assert_eq!(stored.not_billed_reason, "Séance offerte");
+
+        c.not_billed_reason.clear();
+        db.update_consultation(&c).unwrap();
+        assert!(
+            db.consultations_of(patient_id).unwrap()[0]
+                .not_billed_reason
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn visits_of_lit_non_facturee() {
+        const PRACTITIONER: i64 = 9;
+        let (db, patient_id) = base_avec_patient();
+        db.conn
+            .execute(
+                "INSERT INTO practitioners (id, family_name, profile, created_at) VALUES (9, 'Dupont', '{}', '')",
+                [],
+            )
+            .unwrap();
+        let mut c = Consultation::new(patient_id);
+        c.practitioner_id = Some(PRACTITIONER);
+        c.status = Status::Closed;
+        db.insert_consultation(&c).unwrap();
+        c.not_billed_reason = "Contrôle gratuit".into();
+        db.insert_consultation(&c).unwrap();
+        let visits = db.visits_of(PRACTITIONER).unwrap();
+        let flags: Vec<bool> = visits.iter().map(|v| v.not_billed).collect();
+        assert_eq!(flags, [false, true]);
     }
 }

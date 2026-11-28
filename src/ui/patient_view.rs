@@ -143,8 +143,12 @@ fn consultations<'a>(
         Message::ConsultationSelected,
         author,
     );
+    // Le formulaire de clôture est ouvert : « Clôturer » est déjà en cours.
+    let closing = matches!(billing, Some(Billing::Form { .. }));
     let mut main = column![match editor {
-        Some(editor) => consultation_editor::view(c, editor, deletable).map(Message::Editor),
+        Some(editor) => {
+            consultation_editor::view(c, editor, deletable, closing).map(Message::Editor)
+        }
         None => consultation_editor::empty(c),
     }]
     .spacing(20);

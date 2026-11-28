@@ -200,6 +200,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 
     CREATE INDEX invoice_emails_by_invoice ON invoice_emails (invoice_id, sent_at);
     "),
+    // 8 — Séances volontairement non facturées : le motif saisi à la clôture.
+    // Vide = aucune décision (facturée, ou pas encore décidé).
+    Sql("
+    ALTER TABLE consultations ADD COLUMN not_billed_reason TEXT NOT NULL DEFAULT '';
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -686,7 +691,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert!(version >= 7);
         let insert = |recipient: &str, ok: i64| {
             conn.execute(
                 "INSERT INTO invoice_emails (invoice_id, practitioner_id, sent_at, recipient, ok)
@@ -697,5 +702,30 @@ mod tests {
         assert!(insert("lea@example.fr", 1).is_ok());
         assert!(insert("sans-arobase", 1).is_err(), "adresse sans @");
         assert!(insert("lea@example.fr", 2).is_err(), "ok vaut 0 ou 1");
+    }
+
+    #[test]
+    fn migration_8_motif_vide() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_until(&mut conn, 7).unwrap();
+        conn.execute_batch(
+            "INSERT INTO patients (id, family_name, birth_date, created_at) VALUES (1, 'P', '2000-01-01', '');
+             INSERT INTO consultations (id, patient_id, date, kind, status, reason)
+             VALUES (1, 1, '2026-11-01 10:00:00', 'normal', 'closed', 'Lombalgie');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        let reason: String = conn
+            .query_row(
+                "SELECT not_billed_reason FROM consultations WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "", "une consultation existante n'a pas de motif");
     }
 }

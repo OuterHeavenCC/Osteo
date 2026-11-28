@@ -1,6 +1,13 @@
-//! Le panneau « Facturation » affiché sous la consultation ouverte.
+//! La carte « Facturation » affichée sous la consultation ouverte.
+//!
+//! La facturation se décide à la clôture : « Clôturer la consultation »
+//! ouvre un formulaire (`ClosingForm`) qui propose « Facturée » (le brouillon
+//! de facture) ou « Non facturée » (avec un motif obligatoire). Le même
+//! formulaire sert ensuite pour une consultation clôturée sans facture.
 
-use iced::widget::{Row, button, checkbox, column, container, row, space, text, text_input};
+use iced::widget::{
+    Column, Row, button, checkbox, column, container, row, space, text, text_editor, text_input,
+};
 use iced::{Alignment, Element, Length};
 
 use super::style;
@@ -12,19 +19,88 @@ use crate::theme::{BOLD, Colors, SEMIBOLD};
 
 #[derive(Debug, Clone)]
 pub enum BillingMessage {
-    /// Ouvre le brouillon de facture.
-    Start,
+    /// Ouvre le formulaire pour une consultation déjà clôturée sans facture.
+    Decide,
+    /// « Facturée » ou « Non facturée ».
+    Choice(Choice),
+    /// Édition du motif de non-facturation.
+    ReasonEdit(text_editor::Action),
     /// Applique un tarif prédéfini (position dans la liste des tarifs).
     RatePicked(usize),
     LabelChanged(String),
     AmountChanged(String),
     MethodPicked(PaymentMethod),
     PaidToggled(bool),
-    Issue,
+    /// Valide le choix en cours (émet la facture, ou enregistre le motif).
+    Confirm,
     Abort,
     OpenPdf(i64),
     /// Ouvre la page où compléter ce qui manque (profil ou cabinet).
     GoToSettings,
+}
+
+/// Pourquoi le formulaire est ouvert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingMode {
+    /// « Clôturer la consultation » : la validation clôture aussi.
+    Closing,
+    /// Consultation déjà clôturée, sans facture en vigueur.
+    Decide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Billed,
+    NotBilled,
+}
+
+/// Le formulaire de clôture (ou de décision après coup).
+///
+/// Les deux saisies vivent côte à côte : passer de « Facturée » à « Non
+/// facturée » et revenir ne perd rien.
+pub struct ClosingForm {
+    pub mode: ClosingMode,
+    pub choice: Choice,
+    pub draft: InvoiceDraft,
+    /// Motif de non-facturation (texte multi-ligne).
+    pub reason: text_editor::Content,
+    /// Erreur de validation ou d'émission à afficher.
+    pub error: Option<String>,
+}
+
+impl ClosingForm {
+    /// `reason` : motif déjà enregistré (pour le corriger), ou "".
+    pub fn new(mode: ClosingMode, profile: &Profile, reason: &str) -> Self {
+        Self {
+            mode,
+            choice: Choice::Billed,
+            draft: InvoiceDraft::new(profile),
+            reason: text_editor::Content::with_text(reason),
+            error: None,
+        }
+    }
+
+    pub fn update(&mut self, message: BillingMessage, rates: &[Rate]) {
+        match message {
+            BillingMessage::Choice(choice) => {
+                self.choice = choice;
+                self.error = None;
+            }
+            BillingMessage::ReasonEdit(action) => self.reason.perform(action),
+            other => self.draft.update(other, rates),
+        }
+    }
+
+    /// Le motif, sans espaces de début et de fin ; obligatoire.
+    pub fn reason(&self) -> Result<String, String> {
+        let reason = self.reason.text();
+        let reason = reason.trim();
+        if reason.is_empty() {
+            Err("Le motif de non-facturation est obligatoire.".into())
+        } else {
+            Ok(reason.to_string())
+        }
+    }
 }
 
 /// La facture en préparation (pas encore émise).
@@ -37,7 +113,6 @@ pub struct InvoiceDraft {
     pub method: PaymentMethod,
     /// Réglée tout de suite (cas le plus courant au cabinet).
     pub paid: bool,
-    pub error: Option<String>,
 }
 
 impl InvoiceDraft {
@@ -48,7 +123,6 @@ impl InvoiceDraft {
             amount: String::new(),
             method: PaymentMethod::Card,
             paid: true,
-            error: None,
         };
         draft.apply(&profile.default_rate());
         draft
@@ -92,19 +166,30 @@ impl InvoiceDraft {
     }
 }
 
-/// Ce que le panneau doit montrer.
+/// Ce que la carte doit montrer.
 pub enum Billing<'a> {
-    /// La consultation a déjà une facture en vigueur.
+    /// La consultation a une facture en vigueur.
     Invoiced(&'a Invoice),
-    /// Une facture est en préparation (avec les tarifs proposés).
-    Draft(&'a InvoiceDraft, &'a [Rate]),
-    /// Il manque des paramètres obligatoires pour facturer.
-    MissingSettings(Vec<&'static str>),
-    /// Rien encore : on propose de facturer.
-    Ready,
+    /// Clôturée volontairement sans facture, avec son motif.
+    NotBilled(&'a str),
+    /// Clôturée, ni facture en vigueur ni motif : à décider.
+    Undecided,
+    /// Le formulaire est ouvert. `missing` : paramètres manquants pour
+    /// facturer (vide si tout est prêt).
+    Form {
+        form: &'a ClosingForm,
+        rates: &'a [Rate],
+        missing: Vec<&'static str>,
+    },
 }
 
 pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, BillingMessage> {
+    let title = match &billing {
+        Billing::Form { form, .. } if form.mode == ClosingMode::Closing => {
+            "Clôture de la consultation"
+        }
+        _ => "Facturation",
+    };
     let content: Element<'a, BillingMessage> = match billing {
         Billing::Invoiced(invoice) => row![
             column![
@@ -135,7 +220,70 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
         .align_y(Alignment::Center)
         .into(),
 
-        Billing::MissingSettings(missing) => row![
+        Billing::NotBilled(reason) => row![
+            column![
+                text("Non facturée").font(SEMIBOLD).color(c.text),
+                text(reason).size(13).color(c.muted),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            button(text("Facturer…").font(SEMIBOLD))
+                .padding([8, 14])
+                .style(style::secondary_button(c))
+                .on_press(BillingMessage::Decide),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .into(),
+
+        Billing::Undecided => row![
+            text("Pas de facture.").color(c.muted),
+            space::horizontal(),
+            button(text("Facturer ou marquer non facturée…").font(SEMIBOLD))
+                .padding([10, 18])
+                .style(style::primary_button(c))
+                .on_press(BillingMessage::Decide),
+        ]
+        .align_y(Alignment::Center)
+        .into(),
+
+        Billing::Form {
+            form,
+            rates,
+            missing,
+        } => form_view(c, form, rates, missing),
+    };
+
+    container(column![text(title).size(16).font(BOLD).color(c.text), content].spacing(14))
+        .padding([18, 22])
+        .width(Length::Fill)
+        .style(style::card(c))
+        .into()
+}
+
+fn form_view<'a>(
+    c: &'static Colors,
+    form: &'a ClosingForm,
+    rates: &'a [Rate],
+    missing: Vec<&'static str>,
+) -> Element<'a, BillingMessage> {
+    let choices = Row::with_children([Choice::Billed, Choice::NotBilled].map(|choice| {
+        let label = match choice {
+            Choice::Billed => "Facturée",
+            Choice::NotBilled => "Non facturée",
+        };
+        button(text(label).font(SEMIBOLD))
+            .padding([8, 14])
+            .style(style::choice(c, form.choice == choice))
+            .on_press(BillingMessage::Choice(choice))
+            .into()
+    }))
+    .spacing(6);
+
+    // Facturer est impossible tant qu'il manque des paramètres.
+    let blocked = form.choice == Choice::Billed && !missing.is_empty();
+    let body: Element<'a, BillingMessage> = match form.choice {
+        Choice::Billed if blocked => row![
             text(format!(
                 "Pour facturer, complétez les paramètres : {}.",
                 missing.join(", ")
@@ -150,31 +298,60 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
         .spacing(16)
         .align_y(Alignment::Center)
         .into(),
-
-        Billing::Ready => row![
-            text("Pas encore facturée.").color(c.muted),
-            space::horizontal(),
-            button(text("Facturer…").font(SEMIBOLD))
-                .padding([10, 18])
-                .style(style::primary_button(c))
-                .on_press(BillingMessage::Start),
+        Choice::Billed => draft_view(c, &form.draft, rates),
+        Choice::NotBilled => column![
+            text("Motif de non-facturation *")
+                .size(13)
+                .font(SEMIBOLD)
+                .color(c.text),
+            text_editor(&form.reason)
+                .placeholder("Séance offerte, contrôle à 15 jours…")
+                .on_action(BillingMessage::ReasonEdit)
+                .min_height(72)
+                .padding(10)
+                .style(style::editor(c)),
         ]
-        .align_y(Alignment::Center)
+        .spacing(6)
         .into(),
-
-        Billing::Draft(draft, rates) => draft_view(c, draft, rates),
     };
 
-    container(
-        column![
-            text("Facturation").size(16).font(BOLD).color(c.text),
-            content
+    let (help, confirm) = match (form.choice, form.mode) {
+        (Choice::Billed, ClosingMode::Closing) => (
+            "La consultation sera clôturée. Une facture émise ne peut plus être modifiée, seulement annulée par un avoir.",
+            "Émettre et clôturer",
+        ),
+        (Choice::Billed, ClosingMode::Decide) => (
+            "Une facture émise ne peut plus être modifiée, seulement annulée par un avoir.",
+            "Émettre la facture",
+        ),
+        (Choice::NotBilled, ClosingMode::Closing) => (
+            "La consultation sera clôturée sans facture.",
+            "Clôturer sans facturer",
+        ),
+        (Choice::NotBilled, ClosingMode::Decide) => {
+            ("Aucune facture ne sera émise.", "Enregistrer")
+        }
+    };
+
+    let mut col = Column::new().spacing(16).push(choices).push(body);
+    if let Some(error) = &form.error {
+        col = col.push(text(error.as_str()).color(c.danger));
+    }
+    col.push(
+        row![
+            text(help).size(12).color(c.muted).width(Length::Fill),
+            button(text("Annuler").font(SEMIBOLD))
+                .padding([10, 16])
+                .style(style::secondary_button(c))
+                .on_press(BillingMessage::Abort),
+            button(text(confirm).font(SEMIBOLD))
+                .padding([10, 18])
+                .style(style::primary_button(c))
+                .on_press_maybe((!blocked).then_some(BillingMessage::Confirm)),
         ]
-        .spacing(14),
+        .spacing(12)
+        .align_y(Alignment::Center),
     )
-    .padding([18, 22])
-    .width(Length::Fill)
-    .style(style::card(c))
     .into()
 }
 
@@ -252,35 +429,13 @@ fn draft_view<'a>(
             .spacing(6),
         );
     }
-
-    if let Some(error) = &draft.error {
-        col = col.push(text(error.as_str()).color(c.danger));
-    }
-
-    col.push(
-        row![
-            text("La consultation sera clôturée. Une facture émise ne peut plus être modifiée, seulement annulée par un avoir.")
-                .size(12)
-                .color(c.muted)
-                .width(Length::Fill),
-            button(text("Annuler").font(SEMIBOLD))
-                .padding([10, 16])
-                .style(style::secondary_button(c))
-                .on_press(BillingMessage::Abort),
-            button(text("Émettre la facture").font(SEMIBOLD))
-                .padding([10, 18])
-                .style(style::primary_button(c))
-                .on_press(BillingMessage::Issue),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .into()
+    col.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::widget::text_editor::{Action, Edit};
 
     fn settings() -> Profile {
         Profile {
@@ -323,5 +478,29 @@ mod tests {
         let mut draft = InvoiceDraft::new(&s);
         draft.update(BillingMessage::LabelChanged("  ".into()), &s.rates);
         assert!(draft.label().is_err());
+    }
+
+    #[test]
+    fn le_formulaire_s_ouvre_sur_facturee() {
+        let form = ClosingForm::new(ClosingMode::Closing, &settings(), "");
+        assert_eq!(form.choice, Choice::Billed);
+        assert!(form.reason().is_err(), "motif vide");
+    }
+
+    #[test]
+    fn le_motif_est_obligatoire_et_nettoye() {
+        let s = settings();
+        let mut form = ClosingForm::new(ClosingMode::Closing, &s, "   ");
+        assert_eq!(
+            form.reason().unwrap_err(),
+            "Le motif de non-facturation est obligatoire."
+        );
+        form.update(
+            BillingMessage::ReasonEdit(Action::Edit(Edit::Paste(std::sync::Arc::new(
+                " Séance offerte ".into(),
+            )))),
+            &s.rates,
+        );
+        assert_eq!(form.reason().unwrap(), "Séance offerte");
     }
 }

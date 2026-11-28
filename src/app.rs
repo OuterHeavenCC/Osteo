@@ -40,7 +40,7 @@ use crate::stats;
 use crate::theme::ThemeName;
 use crate::ui;
 use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
-use crate::ui::billing::{Billing, BillingMessage, InvoiceDraft};
+use crate::ui::billing::{Billing, BillingMessage, Choice, ClosingForm, ClosingMode};
 use crate::ui::calendar::{Calendar, CalendarMessage};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::dashboard::{Dashboard, DashboardMessage};
@@ -265,8 +265,9 @@ pub struct Osteo {
     settings_form: Option<SettingsForm>,
     /// Factures et avoirs **du praticien connecté**, du plus récent au plus ancien.
     invoices: Vec<Invoice>,
-    /// Facture en préparation pour la consultation ouverte.
-    invoice_draft: Option<InvoiceDraft>,
+    /// Formulaire de clôture ou de facturation de la consultation ouverte
+    /// (« Facturée » avec le brouillon de facture, ou « Non facturée »).
+    closing: Option<ClosingForm>,
     /// Période et filtres de la page Factures.
     invoice_selection: Selection,
     /// Calendrier de la période personnalisée.
@@ -375,7 +376,7 @@ impl Osteo {
             profile_form: None,
             settings_form: None,
             invoices: Vec::new(),
-            invoice_draft: None,
+            closing: None,
             invoice_selection: Selection::new(Local::now().date_naive()),
             calendar: Calendar::new(Local::now().date_naive()),
             confirm_cancel: None,
@@ -608,9 +609,20 @@ impl Osteo {
                 }
             }
             Message::Editor(EditorMessage::Delete) => self.delete_open_consultation(),
+            // « Clôturer la consultation » : on ouvre le formulaire de
+            // clôture, rien n'est enregistré avant sa validation.
+            Message::Editor(EditorMessage::Close) => {
+                let in_progress = self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| !e.consultation().is_closed());
+                if in_progress && let Some(p) = self.practitioner() {
+                    self.closing = Some(ClosingForm::new(ClosingMode::Closing, &p.profile, ""));
+                }
+            }
             Message::Editor(message) => {
-                // Clôturer / rouvrir : on enregistre tout de suite.
-                let save_now = matches!(message, EditorMessage::Close | EditorMessage::Reopen);
+                // Fin de l'édition : on enregistre tout de suite.
+                let save_now = matches!(message, EditorMessage::EndEdit);
                 if let Some(editor) = &mut self.editor {
                     editor.update(message);
                 }
@@ -1069,7 +1081,7 @@ impl Osteo {
         self.confirm_delete_document = None;
         self.profile_form = None;
         self.settings_form = None;
-        self.invoice_draft = None;
+        self.closing = None;
         self.import = None;
         self.send_form = None;
         self.confirm_cancel = None;
@@ -1371,7 +1383,7 @@ impl Osteo {
     /// Enregistre puis ferme l'éditeur. Une consultation restée vide (ouverte
     /// par erreur) est supprimée pour ne pas encombrer l'historique.
     fn close_editor(&mut self) {
-        self.invoice_draft = None;
+        self.closing = None;
         self.save_editor();
         let Some(editor) = self.editor.take() else {
             return;
@@ -1418,7 +1430,7 @@ impl Osteo {
             Ok(()) => {
                 // On ferme sans enregistrer : la ligne n'existe plus.
                 self.editor = None;
-                self.invoice_draft = None;
+                self.closing = None;
                 self.consultations.retain(|c| c.id != Some(id));
                 self.reload_last_visits();
             }
@@ -1430,13 +1442,32 @@ impl Osteo {
 
     fn update_billing(&mut self, message: BillingMessage) -> Task<Message> {
         match message {
-            BillingMessage::Start => {
-                if let Some(p) = self.practitioner() {
-                    self.invoice_draft = Some(InvoiceDraft::new(&p.profile));
+            BillingMessage::Decide => {
+                // Seulement pour une consultation clôturée sans facture en
+                // vigueur : une facture émise ne se défait que par un avoir.
+                let Some(consultation) = self.editor.as_ref().map(|e| e.consultation()) else {
+                    return Task::none();
+                };
+                let invoiced = consultation
+                    .id
+                    .is_some_and(|id| self.active_invoice(id).is_some());
+                if consultation.is_closed()
+                    && !invoiced
+                    && let Some(p) = self.practitioner()
+                {
+                    self.closing = Some(ClosingForm::new(
+                        ClosingMode::Decide,
+                        &p.profile,
+                        &consultation.not_billed_reason,
+                    ));
                 }
             }
-            BillingMessage::Abort => self.invoice_draft = None,
-            BillingMessage::Issue => self.issue_invoice(),
+            BillingMessage::Abort => self.closing = None,
+            BillingMessage::Confirm => match self.closing.as_ref().map(|f| f.choice) {
+                Some(Choice::Billed) => self.issue_invoice(),
+                Some(Choice::NotBilled) => self.confirm_not_billed(),
+                None => {}
+            },
             BillingMessage::OpenPdf(id) => self.open_invoice_pdf(id),
             BillingMessage::GoToSettings => {
                 // Il manque une information du profil ? On ouvre le profil ;
@@ -1458,8 +1489,8 @@ impl Osteo {
                     .practitioner()
                     .map(|p| p.profile.rates.clone())
                     .unwrap_or_default();
-                if let Some(draft) = &mut self.invoice_draft {
-                    draft.update(other, &rates);
+                if let Some(form) = &mut self.closing {
+                    form.update(other, &rates);
                 }
             }
         }
@@ -1611,7 +1642,40 @@ impl Osteo {
         })
     }
 
-    /// Émet la facture de la consultation ouverte (et la clôture au passage).
+    /// « Non facturée » : enregistre le motif (et clôture si l'on clôturait).
+    fn confirm_not_billed(&mut self) {
+        let Some(form) = &mut self.closing else {
+            return;
+        };
+        let reason = match form.reason() {
+            Ok(reason) => reason,
+            Err(message) => {
+                form.error = Some(message);
+                return;
+            }
+        };
+        let mode = form.mode;
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if let Some(id) = editor.id()
+            && self
+                .invoices
+                .iter()
+                .any(|i| i.consultation_id == Some(id) && !i.is_credit_note() && !i.is_cancelled())
+        {
+            return; // facturée : il faut d'abord un avoir
+        }
+        editor.set_not_billed_reason(reason);
+        if mode == ClosingMode::Closing {
+            editor.mark_closed();
+        }
+        self.save_editor();
+        self.closing = None;
+    }
+
+    /// Émet la facture de la consultation ouverte, puis la clôture si l'on
+    /// clôturait. En cas d'erreur, la consultation reste telle quelle.
     fn issue_invoice(&mut self) {
         let Some(practitioner) = self.practitioner().cloned() else {
             return;
@@ -1626,31 +1690,29 @@ impl Osteo {
         if !issuer.missing_for_invoicing().is_empty() {
             return; // l'interface ne propose pas de facturer dans ce cas
         }
-        let Some(draft) = &mut self.invoice_draft else {
+        let Some(form) = &mut self.closing else {
             return;
         };
+        let draft = &form.draft;
         // `and_then` enchaîne les deux vérifications : la première erreur gagne.
         let checked = draft.label().and_then(|label| Ok((label, draft.amount()?)));
         let (label, amount) = match checked {
             Ok(values) => values,
             Err(message) => {
-                draft.error = Some(message);
+                form.error = Some(message);
                 return;
             }
         };
         let (method, paid, rate) = (draft.method, draft.paid, draft.rate.clone());
+        let mode = form.mode;
         // `.cloned()` : on copie le patient pour ne plus emprunter `self`.
         let Some(patient) = self.selected_patient().cloned() else {
             return;
         };
         let Some(patient_id) = patient.id else { return };
 
-        // Une consultation facturée est clôturée.
-        if let Some(editor) = &mut self.editor
-            && !editor.consultation().is_closed()
-        {
-            editor.update(EditorMessage::Close);
-        }
+        // On enregistre la saisie, sans clôturer : la clôture n'a lieu
+        // qu'une fois la facture émise.
         self.save_editor();
         let Some(consultation) = self.editor.as_ref().map(|e| e.consultation()) else {
             return;
@@ -1689,13 +1751,21 @@ impl Osteo {
             db::Numbering::from(&practitioner.profile),
         ) {
             Ok(invoice) => {
-                self.invoice_draft = None;
+                self.closing = None;
+                // Facturée : plus de motif de non-facturation, et clôturée.
+                if let Some(editor) = &mut self.editor {
+                    editor.set_not_billed_reason(String::new());
+                    if mode == ClosingMode::Closing {
+                        editor.mark_closed();
+                    }
+                }
+                self.save_editor();
                 self.reload_invoices();
                 self.export_pdf(&invoice, None, "Facture");
             }
             Err(e) => {
-                if let Some(draft) = &mut self.invoice_draft {
-                    draft.error = Some(format!("Émission impossible : {e}"));
+                if let Some(form) = &mut self.closing {
+                    form.error = Some(format!("Émission impossible : {e}"));
                 }
             }
         }
@@ -2858,16 +2928,23 @@ impl Osteo {
         Some(
             if let Some(invoice) = self.active_invoice(consultation_id) {
                 Billing::Invoiced(invoice)
-            } else if let Some(draft) = &self.invoice_draft {
-                Billing::Draft(draft, &self.practitioner()?.profile.rates)
-            } else {
-                let (issuer, _) = self.issuer_for(Some(&editor.consultation()))?;
-                let missing = issuer.missing_for_invoicing();
-                if missing.is_empty() {
-                    Billing::Ready
-                } else {
-                    Billing::MissingSettings(missing)
+            } else if let Some(form) = &self.closing {
+                let missing = self
+                    .issuer_for(Some(&editor.consultation()))
+                    .map(|(issuer, _)| issuer.missing_for_invoicing())
+                    .unwrap_or_default();
+                Billing::Form {
+                    form,
+                    rates: &self.practitioner()?.profile.rates,
+                    missing,
                 }
+            } else if !editor.is_closed() {
+                // En cours : la facturation se décide à la clôture.
+                return None;
+            } else if !editor.not_billed_reason().is_empty() {
+                Billing::NotBilled(editor.not_billed_reason())
+            } else {
+                Billing::Undecided
             },
         )
     }
@@ -2896,7 +2973,7 @@ fn read_at_most(path: &std::path::Path, limit: usize) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::model::Amount;
-    use crate::model::consultation::TextField;
+    use crate::model::consultation::{Status, TextField};
     use crate::model::image::TINY_PNG;
     use crate::ui::auth::{CabinetChoice, SetupField};
     use crate::ui::profile_view::{Field as ProfileField, RateField};
@@ -2986,14 +3063,31 @@ mod tests {
         app.db.consultations_of(app.selected.unwrap()).unwrap()
     }
 
+    /// Clôture la consultation ouverte en « Non facturée » avec ce motif.
+    fn close_not_billed(app: &mut Osteo, reason: &str) {
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        type_reason(app, reason);
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+    }
+
+    /// Choisit « Non facturée » et tape le motif dans le formulaire ouvert.
+    fn type_reason(app: &mut Osteo, reason: &str) {
+        let _ = app.update(Message::Billing(BillingMessage::Choice(Choice::NotBilled)));
+        for ch in reason.chars() {
+            let _ = app.update(Message::Billing(BillingMessage::ReasonEdit(Action::Edit(
+                Edit::Insert(ch),
+            ))));
+        }
+    }
+
     /// Ouvre une consultation et la facture.
     fn bill_new_consultation(app: &mut Osteo) {
         let _ = app.update(Message::NewConsultation);
         let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
             "Lombalgie".into(),
         )));
-        let _ = app.update(Message::Billing(BillingMessage::Start));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
     }
 
     // ─────────────── Premier démarrage, connexion, cabinets ───────────────
@@ -3338,16 +3432,16 @@ mod tests {
         let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
             "Cervicalgie".into(),
         )));
-        let _ = app.update(Message::Editor(EditorMessage::Close));
+        close_not_billed(&mut app, "Séance offerte");
         assert!(!app.consultation_deletable(), "clôturée");
         let _ = app.update(Message::Editor(EditorMessage::Delete));
         assert!(app.editor.is_some());
+        let _ = app.update(Message::Editor(EditorMessage::StartEdit));
+        assert!(!app.consultation_deletable(), "en édition");
 
-        // Facturée puis rouverte : la facture garde sa consultation.
-        let _ = app.update(Message::Editor(EditorMessage::Reopen));
-        let _ = app.update(Message::Billing(BillingMessage::Start));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
-        let _ = app.update(Message::Editor(EditorMessage::Reopen));
+        // Facturée puis éditée : la facture garde sa consultation.
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::Editor(EditorMessage::StartEdit));
         let count = stored(&app).len();
         assert!(!app.consultation_deletable(), "facturée");
         let _ = app.update(Message::Editor(EditorMessage::Delete));
@@ -3456,7 +3550,7 @@ mod tests {
         let mut app = app();
         let _ = app.update(Message::NewConsultation);
         type_text(&mut app, TextField::Conclusion, "OK");
-        let _ = app.update(Message::Editor(EditorMessage::Close));
+        close_not_billed(&mut app, "Séance offerte");
         assert!(stored(&app)[0].is_closed());
         type_text(&mut app, TextField::Conclusion, " modifié");
         let _ = app.update(Message::Autosave);
@@ -3480,7 +3574,14 @@ mod tests {
     fn facturer_sans_profil_complet_est_impossible() {
         let mut app = app();
         let _ = app.update(Message::NewConsultation);
-        assert!(matches!(app.billing(), Some(Billing::MissingSettings(_))));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        assert!(matches!(
+            app.billing(),
+            Some(Billing::Form { missing, .. }) if !missing.is_empty()
+        ));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert!(app.invoices.is_empty());
+        assert!(!stored(&app)[0].is_closed());
     }
 
     #[test]
@@ -3514,13 +3615,17 @@ mod tests {
         let mut app = app();
         configure(&mut app);
         let _ = app.update(Message::NewConsultation);
-        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
         let _ = app.update(Message::Billing(BillingMessage::AmountChanged(
             "abc".into(),
         )));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
         assert!(app.invoices.is_empty());
-        assert!(app.invoice_draft.as_ref().unwrap().error.is_some());
+        assert!(app.closing.as_ref().unwrap().error.is_some());
+        assert!(
+            !stored(&app)[0].is_closed(),
+            "une erreur laisse la consultation en cours"
+        );
     }
 
     #[test]
@@ -3533,11 +3638,11 @@ mod tests {
         let _ = app.update(Message::ConfirmCancelInvoice(first));
         assert_eq!(app.invoices.len(), 2, "un avoir a été émis");
         assert!(
-            matches!(app.billing(), Some(Billing::Ready)),
+            matches!(app.billing(), Some(Billing::Undecided)),
             "on peut refacturer"
         );
-        let _ = app.update(Message::Billing(BillingMessage::Start));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let _ = app.update(Message::Billing(BillingMessage::Decide));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
         let numbers: Vec<i64> = app.invoices.iter().map(|i| i.sequence).collect();
         assert_eq!(
             numbers,
@@ -3551,9 +3656,9 @@ mod tests {
         let mut app = app();
         configure(&mut app);
         let _ = app.update(Message::NewConsultation);
-        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
         let _ = app.update(Message::Billing(BillingMessage::PaidToggled(false)));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
         let id = app.invoices[0].id.unwrap();
         assert!(app.invoices[0].paid_on.is_none());
         // « Marquer payée » demande d'abord comment le patient a payé.
@@ -3604,12 +3709,238 @@ mod tests {
 
         let _ = app.update(Message::Navigate(Page::Patients));
         let _ = app.update(Message::NewConsultation);
-        let _ = app.update(Message::Billing(BillingMessage::Start));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
         let _ = app.update(Message::Billing(BillingMessage::RatePicked(1)));
-        let _ = app.update(Message::Billing(BillingMessage::Issue));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
         let invoice = &app.invoices[0];
         assert_eq!(invoice.amount, Amount(5000));
         assert_eq!(invoice.snapshot.rate.as_deref(), Some("Be Good Fitness"));
+    }
+
+    // ─────────────── Clôture : facturée ou non, mode édition ───────────────
+
+    /// Nombre de séances signalées « clôturées sans facture ».
+    fn unbilled(app: &mut Osteo) -> usize {
+        app.refresh_dashboard();
+        app.dashboard.stats.todo.unbilled
+    }
+
+    #[test]
+    fn cloture_ouvre_le_panneau_sans_cloturer() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        assert!(app.billing().is_none(), "pas de carte avant la clôture");
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let form = app.closing.as_ref().expect("le formulaire s'ouvre");
+        assert_eq!(form.mode, ClosingMode::Closing);
+        assert_eq!(form.choice, Choice::Billed);
+        assert!(!stored(&app)[0].is_closed(), "rien n'est encore clôturé");
+        let _ = app.update(Message::Billing(BillingMessage::Abort));
+        assert!(app.closing.is_none());
+        assert!(app.invoices.is_empty());
+        assert!(!stored(&app)[0].is_closed());
+    }
+
+    #[test]
+    fn cloture_en_facturee() {
+        let mut app = app();
+        configure(&mut app);
+        bill_new_consultation(&mut app);
+        assert!(app.closing.is_none());
+        assert_eq!(app.invoices.len(), 1);
+        let c = &stored(&app)[0];
+        assert!(c.is_closed());
+        assert!(c.not_billed_reason.is_empty());
+    }
+
+    #[test]
+    fn cloture_quitter_abandonne_le_panneau() {
+        let mut app = app();
+        configure(&mut app);
+        let first = app.selected.unwrap();
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
+            "Dorsalgie".into(),
+        )));
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let other = other_patient(&app);
+        let _ = app.update(Message::PatientSelected(other));
+        assert!(app.closing.is_none());
+        assert!(app.invoices.is_empty());
+        let c = &app.db.consultations_of(first).unwrap()[0];
+        assert!(!c.is_closed(), "toujours en cours");
+        assert_eq!(c.reason, "Dorsalgie", "la saisie est enregistrée");
+    }
+
+    #[test]
+    fn cloture_en_non_facturee() {
+        let mut app = app();
+        configure(&mut app);
+        let before = unbilled(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        close_not_billed(&mut app, "  Séance offerte (contrôle)  ");
+        assert!(
+            app.closing.is_none(),
+            "{:?}",
+            app.closing.as_ref().map(|f| f.error.clone())
+        );
+        let c = &stored(&app)[0];
+        assert!(c.is_closed());
+        assert_eq!(c.not_billed_reason, "Séance offerte (contrôle)");
+        assert!(app.invoices.is_empty());
+        assert!(matches!(
+            app.billing(),
+            Some(Billing::NotBilled("Séance offerte (contrôle)"))
+        ));
+        assert_eq!(unbilled(&mut app), before, "pas dans l'alerte");
+    }
+
+    #[test]
+    fn cloture_motif_obligatoire() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        for reason in ["", "   "] {
+            close_not_billed(&mut app, reason);
+            assert_eq!(
+                app.closing.as_ref().unwrap().error.as_deref(),
+                Some("Le motif de non-facturation est obligatoire.")
+            );
+            assert!(!stored(&app)[0].is_closed());
+            let _ = app.update(Message::Billing(BillingMessage::Abort));
+        }
+    }
+
+    #[test]
+    fn cloture_changer_de_choix_garde_la_saisie() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::AmountChanged("45".into())));
+        type_reason(&mut app, "Offerte");
+        let _ = app.update(Message::Billing(BillingMessage::Choice(Choice::Billed)));
+        let form = app.closing.as_ref().unwrap();
+        assert_eq!(form.draft.amount, "45");
+        assert_eq!(form.reason().unwrap(), "Offerte");
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert_eq!(app.invoices[0].amount, Amount(4500));
+    }
+
+    #[test]
+    fn cloture_profil_incomplet_non_facturee_possible() {
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        close_not_billed(&mut app, "Séance offerte");
+        assert!(stored(&app)[0].is_closed());
+        assert!(app.invoices.is_empty());
+    }
+
+    #[test]
+    fn facturer_une_seance_non_facturee() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        close_not_billed(&mut app, "Offerte");
+        let _ = app.update(Message::Billing(BillingMessage::Decide));
+        let form = app.closing.as_ref().unwrap();
+        assert_eq!(form.mode, ClosingMode::Decide);
+        assert_eq!(form.reason().unwrap(), "Offerte", "motif pré-rempli");
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert_eq!(app.invoices.len(), 1);
+        let c = &stored(&app)[0];
+        assert!(c.is_closed());
+        assert!(c.not_billed_reason.is_empty(), "le motif est retiré");
+        assert!(matches!(app.billing(), Some(Billing::Invoiced(_))));
+    }
+
+    #[test]
+    fn ancienne_seance_sans_facture() {
+        let mut app = app();
+        configure(&mut app);
+        let patient = app.selected.unwrap();
+        let _ = app.update(Message::NewConsultation);
+        // Clôturée avant cette fonctionnalité : ni facture, ni motif.
+        let mut c = stored(&app)[0].clone();
+        c.status = Status::Closed;
+        app.db.update_consultation(&c).unwrap();
+        app.editor = None;
+        app.open_patient(patient);
+        app.open_consultation(c.id.unwrap());
+        let before = unbilled(&mut app);
+        assert!(matches!(app.billing(), Some(Billing::Undecided)));
+
+        let _ = app.update(Message::Billing(BillingMessage::Decide));
+        type_reason(&mut app, "Contrôle gratuit");
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert_eq!(stored(&app)[0].not_billed_reason, "Contrôle gratuit");
+        assert_eq!(unbilled(&mut app), before - 1, "sort de l'alerte");
+    }
+
+    #[test]
+    fn facturee_ne_passe_pas_non_facturee() {
+        let mut app = app();
+        configure(&mut app);
+        bill_new_consultation(&mut app);
+        let _ = app.update(Message::Billing(BillingMessage::Decide));
+        assert!(app.closing.is_none(), "une facture en vigueur bloque");
+        let id = app.invoices[0].id.unwrap();
+        let _ = app.update(Message::ConfirmCancelInvoice(id));
+        assert!(matches!(app.billing(), Some(Billing::Undecided)));
+        let _ = app.update(Message::Billing(BillingMessage::Decide));
+        type_reason(&mut app, "Erreur de facturation");
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert_eq!(stored(&app)[0].not_billed_reason, "Erreur de facturation");
+    }
+
+    #[test]
+    fn mode_edition() {
+        let mut app = app();
+        configure(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Treatment, "HVLA");
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        let invoice = app.invoices[0].clone();
+
+        let _ = app.update(Message::Editor(EditorMessage::StartEdit));
+        assert!(app.editor.as_ref().unwrap().is_editing());
+        type_text(&mut app, TextField::Treatment, " L5");
+        let _ = app.update(Message::Autosave);
+        let c = &stored(&app)[0];
+        assert_eq!(c.text(TextField::Treatment), "HVLA L5");
+        assert!(c.is_closed(), "l'édition ne rouvre pas");
+        assert!(!app.consultation_deletable());
+
+        let _ = app.update(Message::Editor(EditorMessage::EndEdit));
+        type_text(&mut app, TextField::Treatment, " !");
+        let _ = app.update(Message::Autosave);
+        assert_eq!(stored(&app)[0].text(TextField::Treatment), "HVLA L5");
+        assert_eq!(app.invoices[0], invoice, "la facture est intacte");
+    }
+
+    #[test]
+    fn quitter_termine_l_edition() {
+        let mut app = app();
+        let patient = app.selected.unwrap();
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Conclusion, "OK");
+        close_not_billed(&mut app, "Offerte");
+        let id = stored(&app)[0].id.unwrap();
+        let _ = app.update(Message::Editor(EditorMessage::StartEdit));
+        type_text(&mut app, TextField::Conclusion, " revu");
+
+        let other = other_patient(&app);
+        let _ = app.update(Message::PatientSelected(other));
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::ConsultationSelected(id));
+        let editor = app.editor.as_ref().unwrap();
+        assert!(!editor.is_editing(), "le mode édition est terminé");
+        assert!(editor.read_only());
+        let c = &stored(&app)[0];
+        assert_eq!(c.text(TextField::Conclusion), "OK revu");
+        assert!(c.is_closed());
     }
 
     // ───────────────────── Tampon et signature ─────────────────────
