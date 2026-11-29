@@ -7,7 +7,7 @@ edition = "2024"
 argon2 = "0.6.0"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0.0"
-iced = { version = "0.14", features = ["advanced", "image", "smol"] }
+iced = { version = "0.14", features = ["advanced", "image", "smol", "svg"] }
 # Trousseau du système (mot de passe de la messagerie). Sous Linux : Secret
 # Service en Rust pur (zbus), sans bibliothèque système.
 keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{Column, button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use super::style;
@@ -71,6 +71,7 @@ pub fn view<'a>(
     form: &'a DeleteForm,
     names: &HashMap<i64, String>,
     current: Option<i64>,
+    window_height: f32,
 ) -> Element<'a, DeleteMessage> {
     let s = &form.summary;
     let line = |t: String| text(t).size(14).color(c.text);
@@ -167,27 +168,21 @@ pub fn view<'a>(
                 .style(style::danger_banner(c)),
         );
     }
-    col = col.push(
-        row![
-            space::horizontal(),
-            button(text("Annuler").font(SEMIBOLD))
-                .padding([10, 16])
-                .style(style::secondary_button(c))
-                .on_press(DeleteMessage::Close),
-            button(text("Supprimer définitivement").font(SEMIBOLD))
-                .padding([10, 18])
-                .style(style::alert_button(c, true))
-                .on_press_maybe(form.can_confirm().then_some(DeleteMessage::Confirm)),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    );
+    let actions = row![
+        space::horizontal(),
+        button(text("Annuler").font(SEMIBOLD))
+            .padding([10, 16])
+            .style(style::secondary_button(c))
+            .on_press(DeleteMessage::Close),
+        button(text("Supprimer définitivement").font(SEMIBOLD))
+            .padding([10, 18])
+            .style(style::alert_button(c, true))
+            .on_press_maybe(form.can_confirm().then_some(DeleteMessage::Confirm)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
 
-    container(scrollable(col.padding(4)))
-        .padding([22, 26])
-        .max_width(640)
-        .style(style::card(c))
-        .into()
+    super::modal(c, col, actions, 640.0, window_height)
 }
 
 #[cfg(test)]

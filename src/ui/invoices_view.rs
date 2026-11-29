@@ -10,6 +10,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use super::invoice_row::{self, ActionsPlacement, ThirdColumn};
+use super::layout::{Content, Layout, WidthClass};
 use super::style;
 use crate::app::Message;
 use crate::model::invoice_email::EmailStatus;
@@ -65,8 +66,16 @@ pub fn view<'a>(
     pager: &Pager,
     owners: Vec<OwnerChoice>,
     owner: Option<i64>,
+    layout: Layout,
 ) -> Element<'a, Message> {
     let today = Local::now().date_naive();
+    // Les boutons restent au bout de la ligne, sauf en fenêtre étroite où
+    // la ligne n'a plus la place : ils passent alors dessous.
+    let placement = if layout.width == WidthClass::Narrow {
+        ActionsPlacement::Below
+    } else {
+        ActionsPlacement::Inline
+    };
     let filter = selection.filter;
     let shown: Vec<&Invoice> = selection.apply(invoices);
     let period_total = total(&shown);
@@ -145,11 +154,11 @@ pub fn view<'a>(
                 confirm_cancel,
                 confirm_paid,
                 ThirdColumn::Patient,
-                ActionsPlacement::Inline,
+                placement,
             )
         });
         column![
-            invoice_row::header(c, ThirdColumn::Patient, ActionsPlacement::Inline),
+            invoice_row::header(c, ThirdColumn::Patient, placement),
             super::hline(c),
             Column::with_children(rows).spacing(2),
             super::pager::view(c, pager, n, PagerTarget::Invoices),
@@ -171,7 +180,7 @@ pub fn view<'a>(
                     .style(style::card(c)),
             ]
             .spacing(20)
-            .max_width(1200),
+            .max_width(layout.content_max_width(Content::ListPage)),
         )
         .padding([24, 32]),
     )

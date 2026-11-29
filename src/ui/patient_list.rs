@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 
-use super::{avatar, style};
+use super::{avatar, layout, style};
 use crate::app::Message;
 use crate::model::Patient;
 use crate::theme::{BOLD, Colors, SEMIBOLD};
@@ -62,6 +62,8 @@ pub struct PatientList<'a, 'b> {
     pub editing: bool,
     pub database_empty: bool,
     pub scroll: Scroll,
+    /// Fenêtre étroite, liste seule à l'écran : elle prend toute la largeur.
+    pub full_width: bool,
 }
 
 pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Message> {
@@ -74,6 +76,7 @@ pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Me
         editing,
         database_empty,
         scroll,
+        full_width,
     } = list;
     let header = row![
         text("Patients").size(16).font(BOLD).color(c.text),
@@ -131,7 +134,11 @@ pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Me
             }))
             .height(Length::Fill),
     ])
-    .width(300)
+    .width(if full_width {
+        Length::Fill
+    } else {
+        Length::Fixed(layout::PATIENT_LIST)
+    })
     .height(Length::Fill)
     .style(style::filled(c.surface_alt))
     .into()

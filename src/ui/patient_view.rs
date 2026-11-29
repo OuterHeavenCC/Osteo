@@ -10,6 +10,7 @@ use super::consultation_editor::{self, ConsultationEditor};
 use super::document_form::{self, DocumentForm};
 use super::history_form::{self, HistoryForm};
 use super::invoice_row::{self, ActionsPlacement, ThirdColumn};
+use super::layout::{self, Layout, PatientsMode, SessionsMode};
 use super::{avatar, hline, style};
 use crate::app::Message;
 use crate::invoicing::{Pager, PagerTarget, total};
@@ -54,10 +55,13 @@ pub struct Dossier<'a> {
     /// Largeur mesurée du dossier : renseignée seulement pour l'onglet
     /// « Factures », qui place les boutons selon la place disponible.
     pub width: Option<f32>,
+    /// La disposition de l'écran (séances, champs, largeurs maximales, et
+    /// bouton « ‹ Patients » en fenêtre étroite).
+    pub layout: Layout,
 }
 
 // Marges horizontales du corps du dossier et des cartes de factures.
-const BODY_PADDING_X: f32 = 32.0;
+pub(crate) const BODY_PADDING_X: f32 = 32.0;
 const CARD_PADDING_X: f32 = 22.0;
 
 /// Ce qu'il faut retirer à la largeur du dossier pour obtenir celle d'une
@@ -104,12 +108,15 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
             .into();
     };
     let p = d.patient;
+    // Largeur maximale des onglets de fiche (pas des consultations ni des
+    // factures, qui prennent la place dont elles ont besoin).
+    let max_width = d.layout.content_max_width(layout::Content::Dossier);
 
     let body: Element<'a, Message> = match d.tab {
-        Tab::Informations => informations(c, p),
+        Tab::Informations => informations(c, p, max_width),
         Tab::History => match d.history_form {
             Some(form) => history_form::view(c, form).map(Message::History),
-            None => history(c, p),
+            None => history(c, p, max_width),
         },
         Tab::Consultations => {
             let (names, me) = (d.practitioner_names, d.current_practitioner);
@@ -124,14 +131,21 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
                 d.consultation_deletable,
                 d.billing,
                 author,
+                d.layout,
             )
         }
-        Tab::Documents => documents(c, d.documents, d.document_form, d.confirm_delete_document),
+        Tab::Documents => documents(
+            c,
+            d.documents,
+            d.document_form,
+            d.confirm_delete_document,
+            max_width,
+        ),
         Tab::Invoices => patient_invoices(c, &d),
     };
 
     column![
-        header(c, p, d.tab),
+        header(c, p, d.tab, d.layout.patients == PatientsMode::Exclusive),
         hline(c),
         scrollable(
             container(body)
@@ -150,31 +164,86 @@ fn consultations<'a>(
     deletable: bool,
     billing: Option<Billing<'a>>,
     author: impl Fn(&Consultation) -> Option<String>,
+    layout: Layout,
 ) -> Element<'a, Message> {
-    let timeline = consultation_editor::timeline(
-        c,
-        list,
-        editor.and_then(|e| e.id()),
-        Message::NewConsultation,
-        Message::ConsultationSelected,
-        author,
-    );
+    let open = editor.and_then(|e| e.id());
     // Le formulaire de clôture est ouvert : « Clôturer » est déjà en cours.
     let closing = matches!(billing, Some(Billing::Form { .. }));
     let mut main = column![match editor {
-        Some(editor) => {
-            consultation_editor::view(c, editor, deletable, closing).map(Message::Editor)
-        }
+        Some(editor) => consultation_editor::view(
+            c,
+            editor,
+            deletable,
+            closing,
+            layout.fields,
+            layout.editor_width,
+        )
+        .map(Message::Editor),
         None => consultation_editor::empty(c),
     }]
     .spacing(20);
     if let Some(billing) = billing {
         main = main.push(billing::view(c, billing).map(Message::Billing));
     }
-    row![timeline, main].spacing(24).into()
+    // Assez de place : les séances en colonne, à gauche de l'éditeur ;
+    // sinon, repliées en barre au-dessus, et l'éditeur garde la largeur.
+    // La forme de l'arbre ne change pas d'un cas à l'autre (un emplacement
+    // vide remplace la partie absente) : Iced garde ainsi l'état des champs,
+    // dont le focus, quand la fenêtre change de taille.
+    let (bar, timeline): (Element<'a, Message>, Element<'a, Message>) = match layout.sessions {
+        SessionsMode::Column => (
+            space().height(0).into(),
+            consultation_editor::timeline(
+                c,
+                list,
+                open,
+                Message::NewConsultation,
+                Message::ConsultationSelected,
+                author,
+            ),
+        ),
+        SessionsMode::Folded => (
+            consultation_editor::sessions_bar(
+                c,
+                list,
+                open,
+                Message::NewConsultation,
+                Message::ConsultationSelected,
+                author,
+            ),
+            space().width(0).into(),
+        ),
+    };
+    let spacing = match layout.sessions {
+        SessionsMode::Column => layout::SESSIONS_SPACING,
+        SessionsMode::Folded => 0.0,
+    };
+    let gap = if layout.sessions == SessionsMode::Folded {
+        20.0
+    } else {
+        0.0
+    };
+    column![bar, row![timeline, main].spacing(spacing)]
+        .spacing(gap)
+        .into()
 }
 
-fn header<'a>(c: &'static Colors, p: &'a Patient, current: Tab) -> Element<'a, Message> {
+/// « ‹ Patients » : en fenêtre étroite, revient à la liste des patients.
+pub fn back_to_list<'a>(c: &'static Colors) -> Element<'a, Message> {
+    button(text("‹ Patients").font(SEMIBOLD))
+        .padding([6, 12])
+        .style(style::secondary_button(c))
+        .on_press(Message::ShowPatientList)
+        .into()
+}
+
+/// `back` : afficher « ‹ Patients » au-dessus (fenêtre étroite).
+fn header<'a>(
+    c: &'static Colors,
+    p: &'a Patient,
+    current: Tab,
+    back: bool,
+) -> Element<'a, Message> {
     // Ligne d'infos : on n'affiche que les champs renseignés.
     let infos = [
         format!(
@@ -249,25 +318,29 @@ fn header<'a>(c: &'static Colors, p: &'a Patient, current: Tab) -> Element<'a, M
     }))
     .spacing(4);
 
-    container(
-        column![
-            row![identity, space::horizontal(), actions].align_y(Alignment::Center),
-            tabs
-        ]
-        .spacing(16),
-    )
-    .padding(iced::Padding {
-        top: 22.0,
-        right: 32.0,
-        bottom: 0.0,
-        left: 32.0,
-    })
-    .width(Length::Fill)
-    .style(style::filled(c.surface))
-    .into()
+    let mut top = Column::new().spacing(16);
+    if back {
+        // Fenêtre étroite : « ‹ Patients » en tête, et les boutons sous le
+        // nom plutôt qu'à côté, faute de place.
+        top = top
+            .push(back_to_list(c))
+            .push(column![identity, actions].spacing(12));
+    } else {
+        top = top.push(row![identity, space::horizontal(), actions].align_y(Alignment::Center));
+    }
+    container(top.push(tabs))
+        .padding(iced::Padding {
+            top: 22.0,
+            right: 32.0,
+            bottom: 0.0,
+            left: 32.0,
+        })
+        .width(Length::Fill)
+        .style(style::filled(c.surface))
+        .into()
 }
 
-fn informations<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> {
+fn informations<'a>(c: &'static Colors, p: &'a Patient, max_width: f32) -> Element<'a, Message> {
     let address = [
         p.address_street.as_str(),
         p.address_complement.as_str(),
@@ -323,11 +396,11 @@ fn informations<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> 
 
     column![row![identity, contact].spacing(20), life]
         .spacing(20)
-        .max_width(1100)
+        .max_width(max_width)
         .into()
 }
 
-fn history<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> {
+fn history<'a>(c: &'static Colors, p: &'a Patient, max_width: f32) -> Element<'a, Message> {
     column![
         row![
             space::horizontal(),
@@ -346,7 +419,7 @@ fn history<'a>(c: &'static Colors, p: &'a Patient) -> Element<'a, Message> {
         ),
     ]
     .spacing(12)
-    .max_width(1100)
+    .max_width(max_width)
     .into()
 }
 
@@ -356,6 +429,7 @@ fn documents<'a>(
     list: &'a [Document],
     form: Option<&'a DocumentForm>,
     confirm_delete: Option<i64>,
+    max_width: f32,
 ) -> Element<'a, Message> {
     if let Some(form) = form {
         return document_form::view(c, form).map(Message::Document);
@@ -390,7 +464,7 @@ fn documents<'a>(
     container(column![header, body].spacing(16))
         .padding([18, 22])
         .width(Length::Fill)
-        .max_width(1100)
+        .max_width(max_width)
         .style(style::card(c))
         .into()
 }

@@ -99,6 +99,11 @@ impl PatientForm {
         self.draft.id.is_none()
     }
 
+    /// Le patient modifié (`None` pour une création).
+    pub fn patient_id(&self) -> Option<i64> {
+        self.draft.id
+    }
+
     /// Accès en écriture au texte d'un champ.
     ///
     /// Renvoyer `&mut String` permet à l'appelant de modifier directement le
@@ -356,7 +361,12 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
         .style(style::filled(c.surface));
 
     column![
-        scrollable(container(body).padding([24, 32]).max_width(900)).height(Length::Fill),
+        scrollable(
+            container(body)
+                .padding([24, 32])
+                .max_width(super::layout::FORM_MAX)
+        )
+        .height(Length::Fill),
         super::hline(c),
         footer,
     ]

@@ -328,6 +328,9 @@ mod tests {
                 (c.danger, c.danger_soft, "alerte"),
                 (c.danger, c.surface, "erreur sur carte"),
                 (c.text, c.chip, "pastille"),
+                // Bulle du menu réduit ; les icônes du menu reprennent les
+                // couleurs de texte de `nav_item` (paires déjà listées).
+                (c.text, c.surface, "bulle d'aide"),
             ];
             for (fg, bg, usage) in pairs {
                 let ratio = contrast(fg, bg);

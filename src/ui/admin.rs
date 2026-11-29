@@ -4,7 +4,7 @@
 //! fenêtres de confirmation. Tout est traité par l'application, qui vérifie
 //! que le praticien connecté est administrateur.
 
-use iced::widget::{Column, button, column, container, row, scrollable, space, text};
+use iced::widget::{Column, button, container, row, space, text};
 use iced::{Alignment, Element, Length};
 
 use super::style;
@@ -124,7 +124,12 @@ fn content(form: &AdminForm) -> (String, Vec<String>, &'static str) {
     }
 }
 
-pub fn view<'a>(c: &'static Colors, form: &'a AdminForm) -> Element<'a, AdminMessage> {
+/// `window_height` : hauteur de la fenêtre (le contenu défile au besoin).
+pub fn view<'a>(
+    c: &'static Colors,
+    form: &'a AdminForm,
+    window_height: f32,
+) -> Element<'a, AdminMessage> {
     let (title, lines, confirm) = content(form);
     let error = match form {
         AdminForm::Retire { error, .. } | AdminForm::DeleteCabinet { error, .. } => error,
@@ -144,27 +149,21 @@ pub fn view<'a>(c: &'static Colors, form: &'a AdminForm) -> Element<'a, AdminMes
                 .style(style::danger_banner(c)),
         );
     }
-    col = col.push(
-        row![
-            space::horizontal(),
-            button(text("Annuler").font(SEMIBOLD))
-                .padding([10, 16])
-                .style(style::secondary_button(c))
-                .on_press(AdminMessage::Abort),
-            button(text(confirm).font(SEMIBOLD))
-                .padding([10, 18])
-                .style(style::alert_button(c, true))
-                .on_press(AdminMessage::Confirm),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    );
+    let actions = row![
+        space::horizontal(),
+        button(text("Annuler").font(SEMIBOLD))
+            .padding([10, 16])
+            .style(style::secondary_button(c))
+            .on_press(AdminMessage::Abort),
+        button(text(confirm).font(SEMIBOLD))
+            .padding([10, 18])
+            .style(style::alert_button(c, true))
+            .on_press(AdminMessage::Confirm),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
 
-    container(scrollable(column![col].padding(4)))
-        .padding([22, 26])
-        .max_width(600)
-        .style(style::card(c))
-        .into()
+    super::modal(c, col, actions, 600.0, window_height)
 }
 
 #[cfg(test)]

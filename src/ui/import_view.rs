@@ -81,7 +81,7 @@ pub fn view<'a>(c: &'static Colors, screen: &'a ImportScreen) -> Element<'a, Imp
                     .style(style::card(c)),
             ]
             .spacing(20)
-            .max_width(900),
+            .max_width(super::layout::FORM_MAX),
         )
         .padding([24, 32]),
     )

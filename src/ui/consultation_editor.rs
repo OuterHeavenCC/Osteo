@@ -10,10 +10,11 @@
 
 use chrono::{Local, NaiveTime};
 use iced::widget::{
-    Column, Row, button, column, container, row, space, text, text_editor, text_input,
+    Column, Row, button, column, container, pick_list, row, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
 
+use super::layout::{self, FieldsMode};
 use super::style;
 use crate::model::consultation::{Consultation, Kind, Status, TextField};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
@@ -52,6 +53,10 @@ pub struct ConsultationEditor {
     /// Consultation clôturée ouverte en modification (« Éditer la
     /// consultation »). Repart à `false` à chaque ouverture.
     editing: bool,
+    /// Le dernier champ de texte où l'on a cliqué ou écrit : quand la
+    /// disposition change, Iced reconstruit les champs déplacés et leur
+    /// focus est perdu ; l'application le leur rend grâce à ce repère.
+    pub last_field: Option<TextField>,
 }
 
 impl ConsultationEditor {
@@ -72,6 +77,7 @@ impl ConsultationEditor {
             last_saved: None,
             confirm_delete: false,
             editing: false,
+            last_field: None,
         }
     }
 
@@ -131,6 +137,7 @@ impl ConsultationEditor {
         let closed = self.read_only();
         match message {
             EditorMessage::ReasonChanged(reason) if !closed => {
+                self.last_field = None;
                 self.consultation.reason = reason;
                 self.dirty = true;
             }
@@ -139,6 +146,7 @@ impl ConsultationEditor {
                 self.dirty = true;
             }
             EditorMessage::Edit(field, action) => {
+                self.last_field = Some(field);
                 // Une consultation clôturée reste lisible et sélectionnable
                 // (copier un passage), mais on refuse les modifications.
                 if closed && action.is_edit() {
@@ -168,11 +176,15 @@ impl ConsultationEditor {
 /// `deletable` : la consultation est en cours et n'a jamais été facturée
 /// (une facture, même annulée, doit garder sa consultation). `closing` : le
 /// formulaire de clôture est déjà ouvert sous l'éditeur.
+/// `fields` : rangement des champs selon la largeur de l'éditeur, et
+/// `max_width` : sa largeur maximale (`Layout::editor_width`).
 pub fn view<'a>(
     c: &'static Colors,
     editor: &'a ConsultationEditor,
     deletable: bool,
     closing: bool,
+    fields: FieldsMode,
+    max_width: f32,
 ) -> Element<'a, EditorMessage> {
     let consultation = &editor.consultation;
     let closed = editor.read_only();
@@ -213,12 +225,40 @@ pub fn view<'a>(
 
     let field = |f: TextField| field(c, editor, f, closed);
 
-    let mut body = column![
-        header,
-        field(TextField::Anamnesis),
-        row![field(TextField::Examination), field(TextField::Treatment)].spacing(16),
-        field(TextField::Diagnosis),
-        field(TextField::Conclusion),
+    // Les champs vont toujours par lignes (jamais en colonnes
+    // indépendantes) : l'ordre de Tab suit ainsi l'ordre de lecture.
+    use TextField::{Anamnesis, Conclusion, Diagnosis, Examination, Treatment};
+    let rows: &[&[TextField]] = match fields {
+        FieldsMode::Single => &[
+            &[Anamnesis],
+            &[Examination],
+            &[Treatment],
+            &[Diagnosis],
+            &[Conclusion],
+        ],
+        FieldsMode::Paired => &[
+            &[Anamnesis],
+            &[Examination, Treatment],
+            &[Diagnosis],
+            &[Conclusion],
+        ],
+        FieldsMode::TwoColumns => &[
+            &[Anamnesis, Examination],
+            &[Treatment, Diagnosis],
+            &[Conclusion],
+        ],
+    };
+    let line = |fs: &[TextField]| -> Element<'a, EditorMessage> {
+        Row::with_children(fs.iter().map(|&f| field(f)))
+            .spacing(16)
+            .into()
+    };
+
+    let mut body = Column::new().spacing(18).push(header);
+    for fs in rows {
+        body = body.push(line(fs));
+    }
+    let mut body = body.push(
         button(
             text(if editor.show_spheres {
                 "▾ Questionnaire des sphères"
@@ -231,24 +271,26 @@ pub fn view<'a>(
         .padding(0)
         .style(style::tab(c, true))
         .on_press(EditorMessage::ToggleSpheres),
-    ]
-    .spacing(18);
+    );
 
     if editor.show_spheres {
-        // Les six sphères, deux par ligne.
-        let rows = TextField::SPHERES.chunks(2).map(|pair| {
-            Row::with_children(pair.iter().map(|&f| field(f)))
-                .spacing(16)
-                .into()
-        });
+        // Les six sphères : deux par ligne, une seule si l'éditeur est étroit.
+        let per_row = if fields == FieldsMode::Single { 1 } else { 2 };
+        let rows = TextField::SPHERES.chunks(per_row).map(line);
         body = body.push(Column::with_children(rows).spacing(16));
     }
 
     container(column![body, footer(c, editor, deletable, closing)].spacing(22))
         .padding([20, 22])
         .width(Length::Fill)
+        .max_width(max_width)
         .style(style::card(c))
         .into()
+}
+
+/// L'identifiant du champ, pour lui rendre le focus (`operation::focus`).
+pub fn field_id(field: TextField) -> iced::widget::Id {
+    iced::widget::Id::from(format!("consultation-{}", field.label()))
 }
 
 /// Un champ texte multi-ligne avec son libellé.
@@ -263,6 +305,7 @@ fn field<'a>(
         text(field.label()).size(13).font(SEMIBOLD).color(c.text),
         text_editor(&editor.contents[field as usize])
             .placeholder(placeholder)
+            .id(field_id(field))
             .on_action(move |action| EditorMessage::Edit(field, action))
             .min_height(72)
             .padding(10)
@@ -410,7 +453,79 @@ pub fn timeline<'a, M: Clone + 'a>(
         Column::with_children(items).spacing(4),
     ]
     .spacing(14)
-    .width(230)
+    .width(layout::SESSIONS_COLUMN)
+    .into()
+}
+
+/// Une séance du sélecteur des séances repliées.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionChoice {
+    pub id: i64,
+    label: String,
+}
+
+impl std::fmt::Display for SessionChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Les séances repliées (fenêtre trop étroite pour la colonne) : un menu
+/// des séances et « + Nouvelle consultation », au-dessus de l'éditeur. Mêmes
+/// informations et mêmes messages que `timeline`.
+pub fn sessions_bar<'a, M: Clone + 'a>(
+    c: &'static Colors,
+    consultations: &'a [Consultation],
+    open: Option<i64>,
+    on_new: M,
+    on_select: impl Fn(i64) -> M + 'a,
+    author: impl Fn(&Consultation) -> Option<String>,
+) -> Element<'a, M> {
+    let choices: Vec<SessionChoice> = consultations
+        .iter()
+        .filter_map(|consultation| {
+            let id = consultation.id?;
+            let mut label = format!(
+                "{} · {}",
+                consultation.date.format("%d/%m/%Y"),
+                if consultation.reason.trim().is_empty() {
+                    "Sans motif"
+                } else {
+                    consultation.reason.trim()
+                }
+            );
+            if !consultation.is_closed() {
+                label.push_str(" · En cours");
+            }
+            if let Some(name) = author(consultation) {
+                label.push_str(&format!(" · par {name}"));
+            }
+            Some(SessionChoice { id, label })
+        })
+        .collect();
+    let current = choices.iter().find(|s| Some(s.id) == open).cloned();
+    let count = choices.len();
+
+    row![
+        pick_list(choices, current, move |s: SessionChoice| on_select(s.id))
+            .placeholder("Choisir une séance")
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(style::dropdown(c))
+            .menu_style(style::dropdown_menu(c)),
+        text(match count {
+            0 | 1 => format!("{count} séance"),
+            n => format!("{n} séances"),
+        })
+        .size(13)
+        .color(c.muted),
+        button(text("+ Nouvelle consultation").font(SEMIBOLD))
+            .padding([10, 14])
+            .style(style::primary_button(c))
+            .on_press(on_new),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
     .into()
 }
 

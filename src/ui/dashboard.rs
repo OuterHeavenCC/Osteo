@@ -90,6 +90,8 @@ pub fn view<'a>(
     d: &'a Dashboard,
     today: NaiveDate,
     width: f32,
+    // Largeur maximale de la page (`Layout::content_max_width`).
+    max_width: f32,
 ) -> Element<'a, DashboardMessage> {
     let s = &d.stats;
     // Largeur utile, une fois retirées les marges de la page.
@@ -103,10 +105,11 @@ pub fn view<'a>(
     };
     let two_columns = inner >= 820.0;
 
-    let mut page = Column::new()
-        .spacing(20)
-        .max_width(1200)
-        .push(header(c, d, today, two_columns));
+    let mut page =
+        Column::new()
+            .spacing(20)
+            .max_width(max_width)
+            .push(header(c, d, today, two_columns));
     if let Some(bar) = comparison_bar(c, d, today) {
         page = page.push(bar);
     }

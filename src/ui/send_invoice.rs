@@ -2,8 +2,7 @@
 //! message pré-remplis, modifiables avant l'envoi.
 
 use iced::widget::{
-    Column, button, checkbox, column, container, row, scrollable, space, text, text_editor,
-    text_input,
+    Column, button, checkbox, column, container, row, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
 
@@ -70,7 +69,12 @@ impl SendForm {
     }
 }
 
-pub fn view<'a>(c: &'static Colors, form: &'a SendForm) -> Element<'a, SendMessage> {
+/// `window_height` : hauteur de la fenêtre (le contenu défile au besoin).
+pub fn view<'a>(
+    c: &'static Colors,
+    form: &'a SendForm,
+    window_height: f32,
+) -> Element<'a, SendMessage> {
     let label = |t: &'a str| text(t).size(13).font(SEMIBOLD).color(c.text);
     let mut col = column![text(form.title.as_str()).size(18).font(BOLD).color(c.text)].spacing(12);
     if form.cancelled {
@@ -180,26 +184,19 @@ pub fn view<'a>(c: &'static Colors, form: &'a SendForm) -> Element<'a, SendMessa
     } else {
         "Envoyer"
     };
-    col = col.push(
-        row![
-            space::horizontal(),
-            button(text("Annuler").font(SEMIBOLD))
-                .padding([8, 16])
-                .style(style::secondary_button(c))
-                .on_press(SendMessage::Close),
-            button(text(send_label).font(SEMIBOLD))
-                .padding([8, 16])
-                .style(style::primary_button(c))
-                .on_press_maybe(form.can_send().then_some(SendMessage::Send)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    );
+    let actions = row![
+        space::horizontal(),
+        button(text("Annuler").font(SEMIBOLD))
+            .padding([8, 16])
+            .style(style::secondary_button(c))
+            .on_press(SendMessage::Close),
+        button(text(send_label).font(SEMIBOLD))
+            .padding([8, 16])
+            .style(style::primary_button(c))
+            .on_press_maybe(form.can_send().then_some(SendMessage::Send)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
 
-    container(scrollable(col.padding([4, 4])))
-        .padding([20, 24])
-        .width(620)
-        .max_height(720)
-        .style(style::card(c))
-        .into()
+    super::modal(c, col, actions, 620.0, window_height)
 }

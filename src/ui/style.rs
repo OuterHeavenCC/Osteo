@@ -59,6 +59,19 @@ pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Bulle d'aide (libellé d'une icône du menu réduit).
+pub fn tooltip(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(c.surface.into()),
+        text_color: Some(c.text),
+        border: Border::default()
+            .rounded(c.shape.radius_small)
+            .width(c.shape.border_width)
+            .color(c.border),
+        ..Default::default()
+    }
+}
+
 /// Bandeau ou pastille d'alerte (fond rouge pâle).
 pub fn danger_banner(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {

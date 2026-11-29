@@ -50,6 +50,7 @@ use crate::ui::delete_patient::{DeleteForm, DeleteMessage};
 use crate::ui::document_form::{DocumentForm, DocumentMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
 use crate::ui::import_view::{ImportMessage, ImportScreen};
+use crate::ui::layout::Layout;
 use crate::ui::patient_form::{FormMessage, PatientForm};
 use crate::ui::patient_view::{Dossier, Tab};
 use crate::ui::profile_view::{
@@ -61,6 +62,7 @@ use crate::ui::settings_view::{
 };
 use crate::ui::sidebar::UserBlock;
 use crate::ui::toast::{ToastKind, Toasts};
+use crate::window_state::{self, WindowState};
 
 /// Délai entre deux enregistrements automatiques d'une consultation.
 const AUTOSAVE_EVERY: Duration = Duration::from_secs(2);
@@ -86,6 +88,17 @@ impl Page {
         Page::Templates,
         Page::Settings,
     ];
+
+    /// L'icône de la page dans le menu latéral.
+    pub fn icon(self) -> ui::Icon {
+        match self {
+            Page::Dashboard => ui::Icon::Dashboard,
+            Page::Patients => ui::Icon::Patients,
+            Page::Invoices => ui::Icon::Invoices,
+            Page::Templates => ui::Icon::Templates,
+            Page::Settings | Page::Profile => ui::Icon::Settings,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -115,6 +128,8 @@ pub enum Message {
     /// La liste des patients a défilé.
     PatientListScrolled(ui::patient_list::Scroll),
     PatientSelected(i64),
+    /// « ‹ Patients » (fenêtre étroite) : revenir à la liste des patients.
+    ShowPatientList,
     TabSelected(Tab),
     NewPatient,
     EditPatient,
@@ -184,6 +199,14 @@ pub enum Message {
     ToastTick(Instant),
     /// L'utilisateur ferme la fenêtre.
     CloseRequested,
+    /// La fenêtre a changé de taille (pixels logiques).
+    WindowResized(iced::Size),
+    /// Taille de l'écran, demandée au démarrage.
+    MonitorSize(iced::window::Id, Option<iced::Size>),
+    /// Dernière étape de la fermeture : la fenêtre était-elle maximisée ?
+    Quit {
+        maximized: bool,
+    },
     /// Tab / Maj+Tab : champ de saisie suivant ou précédent.
     FocusNext,
     FocusPrevious,
@@ -218,6 +241,8 @@ pub struct Dirs {
     /// Copies des documents patients, écrites pour être ouvertes par les
     /// applications du système (lecteur PDF, visionneuse d'images).
     pub documents: PathBuf,
+    /// Taille de la fenêtre retenue (`fenetre.json`, à côté de la base).
+    pub window_state: PathBuf,
 }
 
 /// L'écran affiché.
@@ -333,29 +358,48 @@ pub struct Osteo {
     /// Notifications affichées en haut à droite (informations et erreurs).
     /// On n'y ajoute que par `notify` et `notify_error`.
     toasts: Toasts,
+    /// Taille de la fenêtre, d'où se déduit la disposition (`Osteo::layout`).
+    window_size: iced::Size,
+    /// La taille retenue, lue au démarrage et réécrite à la fermeture.
+    window_state: WindowState,
+    /// Fenêtre étroite : la liste des patients est affichée à la place du
+    /// dossier ouvert (« ‹ Patients »). Sans effet quand les deux tiennent.
+    patient_list_requested: bool,
 }
 
 impl Osteo {
-    pub fn new() -> Self {
+    /// L'application, et la tâche lancée au démarrage (vérifier que la
+    /// fenêtre retenue tient dans l'écran).
+    pub fn new() -> (Self, Task<Message>) {
         // Sans base de données, l'application ne peut rien faire : on
         // s'arrête avec un message explicite.
         let db = Db::open_default().unwrap_or_else(|e| {
             panic!("Impossible d'ouvrir la base {:?} : {e}", db::default_path())
         });
-        Self::with_db(
+        let app = Self::with_db(
             db,
             Dirs {
                 invoices: pdf::default_dir(),
                 backups: backup::default_dir(),
                 documents: std::env::temp_dir().join("osteo-documents"),
+                window_state: window_state::path_next_to(&db::default_path()),
             },
-        )
+        );
+        // `then` enchaîne une tâche qui dépend du résultat de la première.
+        let check_screen = iced::window::latest().then(|id| match id {
+            Some(id) => {
+                iced::window::monitor_size(id).map(move |screen| Message::MonitorSize(id, screen))
+            }
+            None => Task::none(),
+        });
+        (app, check_screen)
     }
 
     /// Construit l'application sur une base donnée (une base en mémoire
     /// pour les tests, par exemple).
     fn with_db(db: Db, dirs: Dirs) -> Self {
         let settings = db.settings().unwrap_or_default();
+        let window_state = WindowState::load(&dirs.window_state);
         #[cfg(test)]
         let fake_mailer = Arc::new(mail::FakeMailer::default());
         #[cfg(test)]
@@ -388,6 +432,9 @@ impl Osteo {
             last_visits: HashMap::new(),
             search: String::new(),
             patient_scroll: ui::patient_list::Scroll::default(),
+            window_size: iced::Size::new(window_state.width, window_state.height),
+            window_state,
+            patient_list_requested: false,
             selected: None,
             tab: Tab::default(),
             consultations: Vec::new(),
@@ -456,6 +503,7 @@ impl Osteo {
             Subscription::none()
         };
         let close = iced::window::close_requests().map(|_| Message::CloseRequested);
+        let resize = iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
         let tab = iced::event::listen_with(ui::focus::key_to_message);
         // La minuterie des notifications ne tourne que s'il y a une
         // information à faire disparaître (les erreurs restent).
@@ -464,7 +512,7 @@ impl Osteo {
         } else {
             Subscription::none()
         };
-        Subscription::batch([autosave, close, tab, toasts])
+        Subscription::batch([autosave, close, resize, tab, toasts])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -482,6 +530,7 @@ impl Osteo {
 
             Message::Navigate(page) => {
                 self.save_editor();
+                self.patient_list_requested = false;
                 self.confirm_cancel = None;
                 self.confirm_paid = None;
                 self.user_menu_open = false;
@@ -515,6 +564,11 @@ impl Osteo {
             Message::Dashboard(message) => return self.update_dashboard(message),
             Message::SearchChanged(query) => {
                 self.search = query;
+                // On écrit ailleurs que dans la consultation : plus de champ
+                // à refocaliser au redimensionnement.
+                if let Some(editor) = &mut self.editor {
+                    editor.last_field = None;
+                }
                 // Nouvelle recherche : on repart du haut de la liste.
                 self.patient_scroll.offset = 0.0;
                 return iced::widget::operation::snap_to(
@@ -523,10 +577,30 @@ impl Osteo {
                 );
             }
             Message::PatientListScrolled(scroll) => self.patient_scroll = scroll,
+            Message::ShowPatientList => {
+                // Comme tout départ de la consultation affichée.
+                self.save_editor();
+                self.patient_list_requested = true;
+                // La liste est reconstruite : on la remet où elle était.
+                return iced::widget::operation::scroll_to(
+                    ui::patient_list::LIST_ID,
+                    iced::widget::operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(self.patient_scroll.offset),
+                    },
+                );
+            }
             Message::PatientSelected(id) => {
+                // En fenêtre étroite, choisir un patient ramène au dossier.
+                self.patient_list_requested = false;
                 // Formulaire patient ouvert : on le quitte, en demandant
                 // d'abord confirmation si quelque chose a été saisi.
                 if let Some(form) = &mut self.form {
+                    // Le patient en cours de modification : on retrouve
+                    // simplement sa saisie, sans rien demander.
+                    if form.is_modified() && form.patient_id() == Some(id) {
+                        return Task::none();
+                    }
                     if form.is_modified() {
                         form.leaving_for = Some(id);
                         return Task::none();
@@ -547,7 +621,10 @@ impl Osteo {
                 self.tab = tab;
             }
 
-            Message::NewPatient => self.form = Some(PatientForm::new_patient()),
+            Message::NewPatient => {
+                self.patient_list_requested = false;
+                self.form = Some(PatientForm::new_patient());
+            }
             Message::EditPatient => {
                 if let Some(patient) = self.selected_patient() {
                     self.form = Some(PatientForm::edit(patient));
@@ -874,6 +951,51 @@ impl Osteo {
             Message::MailTested(result) => self.mail_tested(result),
             Message::FocusNext => return ui::focus::cycle(true),
             Message::FocusPrevious => return ui::focus::cycle(false),
+            Message::WindowResized(size) => {
+                let before = self.layout();
+                self.window_size = size;
+                let after = self.layout();
+                let rearranged = (before.patients, before.sessions, before.fields)
+                    != (after.patients, after.sessions, after.fields);
+                // Les champs déplacés par la nouvelle disposition sont
+                // reconstruits par Iced, sans focus : on le rend au champ
+                // de la consultation où l'on écrivait.
+                if rearranged
+                    && self.page == Page::Patients
+                    && self.tab == Tab::Consultations
+                    && self.form.is_none()
+                    && !self.patient_list_requested
+                    && let Some(field) = self.editor.as_ref().and_then(|e| e.last_field)
+                {
+                    return iced::widget::operation::focus(ui::consultation_editor::field_id(
+                        field,
+                    ));
+                }
+            }
+            Message::MonitorSize(id, Some(screen)) => {
+                // Taille retenue sur un écran plus grand (écran externe
+                // débranché) : on la ramène à 90 % de l'écran actuel.
+                let size = self.window_size;
+                if size.width > screen.width || size.height > screen.height {
+                    let fitted = iced::Size::new(
+                        size.width.min(screen.width * 0.9),
+                        size.height.min(screen.height * 0.9),
+                    );
+                    self.window_size = fitted;
+                    return iced::window::resize(id, fitted);
+                }
+            }
+            Message::MonitorSize(_, None) => {}
+            Message::Quit { maximized } => {
+                let size = self.window_size;
+                self.window_state
+                    .remember(size.width, size.height, maximized);
+                if let Err(e) = self.window_state.save(&self.dirs.window_state) {
+                    // Plus d'interface pour l'afficher : on l'écrit dans le terminal.
+                    eprintln!("Impossible de retenir la taille de la fenêtre : {e}");
+                }
+                return iced::exit();
+            }
             Message::CloseRequested => {
                 // Dernière chance d'enregistrer avant de quitter.
                 self.close_editor();
@@ -884,7 +1006,14 @@ impl Osteo {
                     // Plus d'interface pour l'afficher : on l'écrit dans le terminal.
                     eprintln!("Sauvegarde de fermeture impossible : {e}");
                 }
-                return iced::exit();
+                // Reste à noter la taille de la fenêtre : il faut d'abord
+                // savoir si elle est maximisée (une tâche), puis `Quit`.
+                return iced::window::latest().then(|id| match id {
+                    Some(id) => {
+                        iced::window::is_maximized(id).map(|maximized| Message::Quit { maximized })
+                    }
+                    None => Task::done(Message::Quit { maximized: false }),
+                });
             }
         }
         Task::none()
@@ -1181,6 +1310,7 @@ impl Osteo {
         self.session = None;
         self.invoices.clear();
         self.user_menu_open = false;
+        self.patient_list_requested = false;
         self.toasts.clear();
         self.reload_people();
         self.show_login();
@@ -3207,9 +3337,12 @@ impl Osteo {
                 // Les fenêtres (envoi, suppression) s'ouvrent par-dessus la
                 // page, sur un voile.
                 let modal: Option<Element<'_, Message>> = if let Some(form) = &self.send_form {
-                    Some(ui::send_invoice::view(colors, form).map(Message::SendForm))
+                    Some(
+                        ui::send_invoice::view(colors, form, self.window_size.height)
+                            .map(Message::SendForm),
+                    )
                 } else if let Some(form) = &self.admin_form {
-                    Some(ui::admin::view(colors, form).map(Message::Admin))
+                    Some(ui::admin::view(colors, form, self.window_size.height).map(Message::Admin))
                 } else {
                     self.delete_form.as_ref().map(|form| {
                         ui::delete_patient::view(
@@ -3217,6 +3350,7 @@ impl Osteo {
                             form,
                             &self.practitioner_names,
                             self.practitioner_id(),
+                            self.window_size.height,
                         )
                         .map(Message::DeletePatient)
                     })
@@ -3227,6 +3361,7 @@ impl Osteo {
                         iced::widget::opaque(
                             container(modal)
                                 .center(Length::Fill)
+                                .padding(ui::MODAL_MARGIN)
                                 .style(ui::style::backdrop(colors))
                         ),
                     ]
@@ -3245,16 +3380,24 @@ impl Osteo {
         .into()
     }
 
+    /// La disposition de l'écran, déduite de la taille de la fenêtre.
+    fn layout(&self) -> Layout {
+        Layout::for_window(self.window_size)
+    }
+
     fn main_view(&self) -> Element<'_, Message> {
         let colors = self.theme.colors();
 
         let content: Element<'_, Message> = match self.page {
             Page::Dashboard => {
                 let today = Local::now().date_naive();
+                let max_width = self
+                    .layout()
+                    .content_max_width(ui::layout::Content::ListPage);
                 // `responsive` donne la largeur disponible : la page choisit
                 // son nombre de colonnes en fonction.
                 iced::widget::responsive(move |size| {
-                    ui::dashboard::view(colors, &self.dashboard, today, size.width)
+                    ui::dashboard::view(colors, &self.dashboard, today, size.width, max_width)
                         .map(Message::Dashboard)
                 })
                 .into()
@@ -3271,6 +3414,7 @@ impl Osteo {
                 &self.invoice_pager,
                 ui::invoices_view::owner_choices(&self.retired_owners),
                 self.invoice_owner,
+                self.layout(),
             ),
             Page::Settings if self.import.is_some() => match &self.import {
                 Some(screen) => ui::import_view::view(colors, screen).map(Message::Import),
@@ -3320,7 +3464,7 @@ impl Osteo {
         };
 
         row![
-            ui::sidebar::view(colors, self.page, self.user_block()),
+            ui::sidebar::view(colors, self.page, self.user_block(), self.layout().sidebar),
             ui::vline(colors),
             content
         ]
@@ -3359,23 +3503,13 @@ impl Osteo {
     fn patients_view(&self) -> Element<'_, Message> {
         let colors = self.theme.colors();
         let visible = self.visible_patients();
+        // Fenêtre étroite : la liste *ou* le dossier, jamais les deux.
+        let exclusive = self.layout().patients == ui::layout::PatientsMode::Exclusive;
+        let nothing_open = self.selected.is_none() && self.form.is_none();
+        let show_list = !exclusive || nothing_open || self.patient_list_requested;
+        let show_main = !exclusive || !show_list;
 
-        // Le formulaire remplace le dossier quand il est ouvert.
-        // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
-        // formulaire dans un `Message` de l'application.
-        let main: Element<'_, Message> = match &self.form {
-            Some(form) => ui::patient_form::view(colors, form).map(Message::Form),
-            // L'onglet « Factures » a besoin de la largeur disponible pour
-            // placer les boutons : `responsive` la lui donne, et le recalcule
-            // à chaque redimensionnement.
-            None if self.tab == Tab::Invoices => iced::widget::responsive(move |size| {
-                ui::patient_view::view(colors, self.dossier(Some(size.width)))
-            })
-            .into(),
-            None => ui::patient_view::view(colors, self.dossier(None)),
-        };
-
-        row![
+        let list = show_list.then(|| {
             ui::patient_list::view(
                 colors,
                 ui::patient_list::PatientList {
@@ -3386,14 +3520,67 @@ impl Osteo {
                     editing: self.form.is_some(),
                     database_empty: self.patients.is_empty(),
                     scroll: self.patient_scroll,
+                    full_width: exclusive,
                 },
-            ),
-            ui::vline(colors),
-            container(main)
+            )
+        });
+        // Toujours trois emplacements (liste, filet, dossier), vides au
+        // besoin : la forme de l'arbre ne change pas avec la disposition, et
+        // Iced garde l'état des champs (dont le focus) au redimensionnement.
+        let empty = || -> Element<'_, Message> { space().width(0).into() };
+        let line = if show_list && show_main {
+            ui::vline(colors)
+        } else {
+            empty()
+        };
+        let main: Element<'_, Message> = if show_main {
+            container(self.dossier_or_form(exclusive))
                 .width(Length::Fill)
-                .style(ui::style::filled(colors.background)),
-        ]
-        .into()
+                .style(ui::style::filled(colors.background))
+                .into()
+        } else {
+            empty()
+        };
+        row![list.unwrap_or_else(empty), line, main].into()
+    }
+
+    /// Le dossier du patient sélectionné, ou le formulaire patient s'il est
+    /// ouvert ; `back` : avec « ‹ Patients » en tête (fenêtre étroite).
+    fn dossier_or_form(&self, back: bool) -> Element<'_, Message> {
+        let colors = self.theme.colors();
+        // Le formulaire remplace le dossier quand il est ouvert.
+        // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
+        // formulaire dans un `Message` de l'application.
+        match &self.form {
+            Some(form) => {
+                let form = ui::patient_form::view(colors, form).map(Message::Form);
+                if back {
+                    iced::widget::column![
+                        container(ui::patient_view::back_to_list(colors))
+                            .padding(iced::Padding {
+                                top: 16.0,
+                                right: 32.0,
+                                bottom: 0.0,
+                                left: 32.0,
+                            })
+                            .width(Length::Fill)
+                            .style(ui::style::filled(colors.surface)),
+                        form,
+                    ]
+                    .into()
+                } else {
+                    form
+                }
+            }
+            // L'onglet « Factures » a besoin de la largeur disponible pour
+            // placer les boutons : `responsive` la lui donne, et le recalcule
+            // à chaque redimensionnement.
+            None if self.tab == Tab::Invoices => iced::widget::responsive(move |size| {
+                ui::patient_view::view(colors, self.dossier(Some(size.width)))
+            })
+            .into(),
+            None => ui::patient_view::view(colors, self.dossier(None)),
+        }
     }
 
     /// Le dossier du patient sélectionné ; `width` : largeur mesurée, pour
@@ -3418,6 +3605,7 @@ impl Osteo {
             confirm_paid: self.confirm_paid,
             invoice_pager: &self.patient_invoice_pager,
             width,
+            layout: self.layout(),
         })
     }
 
@@ -3515,6 +3703,7 @@ mod tests {
             invoices: base.join("factures"),
             backups: base.join("sauvegardes"),
             documents: base.join("documents"),
+            window_state: base.join("fenetre.json"),
         }
     }
 
@@ -6869,5 +7058,223 @@ mod tests {
         assert_eq!(search("Martin Léa"), ["Léa Martin"]);
         assert_eq!(search("martin").len(), 2);
         assert_eq!(search("").len(), 2, "champ vidé : tout le monde revient");
+    }
+
+    // ----- Disposition selon la taille de la fenêtre (spec 017) -----
+
+    fn resize(app: &mut Osteo, width: f32) {
+        let _ = app.update(Message::WindowResized(iced::Size::new(width, 800.0)));
+    }
+
+    #[test]
+    fn disposition_redimensionner_ne_touche_que_la_taille() {
+        let (mut app, patient) = patient_with_two_invoices();
+        let invoice = app.patient_invoices()[0].id.unwrap();
+        let _ = app.update(Message::AskCancelInvoice(invoice));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "Douleur lombaire");
+        let _ = app.update(Message::SearchChanged("mar".into()));
+        // `TabSelected` remet la confirmation à zéro : on la repose.
+        let _ = app.update(Message::AskCancelInvoice(invoice));
+        assert!(app.editor.as_ref().unwrap().dirty);
+
+        for width in [960.0, 2560.0, 1280.0] {
+            resize(&mut app, width);
+            assert_eq!(app.window_size.width, width);
+            assert_eq!(app.selected, Some(patient));
+            assert_eq!(app.tab, Tab::Consultations);
+            let editor = app.editor.as_ref().unwrap();
+            assert!(editor.dirty, "rien n'a été enregistré ni perdu");
+            assert_eq!(
+                editor.consultation().text(TextField::Anamnesis).trim_end(),
+                "Douleur lombaire"
+            );
+            assert_eq!(app.search, "mar");
+            assert_eq!(app.confirm_cancel, Some(invoice));
+        }
+    }
+
+    /// Fenêtre étroite, premier patient ouvert dans l'onglet « Consultations ».
+    fn narrow_with_patient() -> (Osteo, i64) {
+        let mut app = app();
+        resize(&mut app, 960.0);
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        (app, patient)
+    }
+
+    #[test]
+    fn disposition_patients_retour_a_la_liste() {
+        let (mut app, patient) = narrow_with_patient();
+        assert!(!app.patient_list_requested);
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "Cervicalgie");
+
+        let _ = app.update(Message::ShowPatientList);
+        assert!(app.patient_list_requested);
+        assert!(
+            !app.editor.as_ref().unwrap().dirty,
+            "la consultation est enregistrée avant d'afficher la liste"
+        );
+        assert!(
+            stored(&app)
+                .iter()
+                .any(|c| c.text(TextField::Anamnesis).contains("Cervicalgie"))
+        );
+
+        // Le même patient : retour au dossier, dans le même onglet.
+        let _ = app.update(Message::PatientSelected(patient));
+        assert!(!app.patient_list_requested);
+        assert_eq!(app.tab, Tab::Consultations);
+        assert!(app.editor.is_some());
+    }
+
+    #[test]
+    fn disposition_formulaire_modifie_meme_patient_sans_question() {
+        use crate::ui::patient_form::Field;
+        let (mut app, patient) = narrow_with_patient();
+        let _ = app.update(Message::EditPatient);
+        let _ = app.update(Message::Form(FormMessage::Changed(
+            Field::FirstName,
+            "Modifié".into(),
+        )));
+        let _ = app.update(Message::ShowPatientList);
+        let _ = app.update(Message::PatientSelected(patient));
+
+        let form = app.form.as_ref().expect("le formulaire est toujours là");
+        assert!(form.is_modified());
+        assert_eq!(form.leaving_for, None);
+        assert!(!app.patient_list_requested);
+    }
+
+    #[test]
+    fn disposition_formulaire_modifie_autre_patient_pose_la_question() {
+        use crate::ui::patient_form::Field;
+        let (mut app, _) = narrow_with_patient();
+        let other = other_patient(&app);
+        let _ = app.update(Message::EditPatient);
+        let _ = app.update(Message::Form(FormMessage::Changed(
+            Field::FirstName,
+            "Modifié".into(),
+        )));
+        let _ = app.update(Message::ShowPatientList);
+        let _ = app.update(Message::PatientSelected(other));
+
+        // Le formulaire réapparaît, avec « Abandonner la saisie ? ».
+        assert_eq!(app.form.as_ref().unwrap().leaving_for, Some(other));
+        assert!(!app.patient_list_requested);
+    }
+
+    #[test]
+    fn disposition_liste_demandee_remise_a_zero() {
+        let (mut app, _) = narrow_with_patient();
+        let _ = app.update(Message::ShowPatientList);
+        let _ = app.update(Message::NewPatient);
+        assert!(!app.patient_list_requested);
+
+        let _ = app.update(Message::ShowPatientList);
+        let _ = app.update(Message::Navigate(Page::Invoices));
+        assert!(!app.patient_list_requested);
+
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::ShowPatientList);
+        let _ = app.update(Message::Lock);
+        assert!(!app.patient_list_requested);
+    }
+
+    #[test]
+    fn disposition_fermeture_retient_la_taille() {
+        let mut app = app();
+        let path = app.dirs.window_state.clone();
+        let _ = app.update(Message::WindowResized(iced::Size::new(1600.0, 1000.0)));
+        let _ = app.update(Message::CloseRequested);
+        let _ = app.update(Message::Quit { maximized: false });
+        let saved = WindowState::load(&path);
+        assert_eq!(
+            saved,
+            WindowState {
+                width: 1600.0,
+                height: 1000.0,
+                maximized: false
+            }
+        );
+
+        // Au lancement suivant, l'application repart de cette taille.
+        // (`test_dirs` vide le dossier de test : on réécrit le fichier.)
+        let dirs = test_dirs();
+        saved.save(&dirs.window_state).unwrap();
+        let app = Osteo::with_db(Db::open_in_memory().unwrap(), dirs);
+        assert_eq!(app.window_size, iced::Size::new(1600.0, 1000.0));
+    }
+
+    #[test]
+    fn disposition_fermeture_maximisee_garde_la_taille_d_avant() {
+        let mut app = app();
+        let _ = app.update(Message::WindowResized(iced::Size::new(1600.0, 1000.0)));
+        let _ = app.update(Message::Quit { maximized: false });
+        // Relancée, maximisée, puis fermée.
+        let _ = app.update(Message::WindowResized(iced::Size::new(2560.0, 1440.0)));
+        let _ = app.update(Message::Quit { maximized: true });
+        let saved = WindowState::load(&app.dirs.window_state);
+        assert_eq!(
+            (saved.width, saved.height, saved.maximized),
+            (1600.0, 1000.0, true)
+        );
+    }
+
+    #[test]
+    fn disposition_fenetre_trop_grande_pour_l_ecran() {
+        let mut app = app();
+        let _ = app.update(Message::WindowResized(iced::Size::new(3000.0, 2000.0)));
+        let id = iced::window::Id::unique();
+        let _ = app.update(Message::MonitorSize(
+            id,
+            Some(iced::Size::new(1920.0, 1080.0)),
+        ));
+        assert_eq!(app.window_size, iced::Size::new(1728.0, 972.0));
+    }
+
+    #[test]
+    fn disposition_aller_retour_etroit_large_conserve_tout() {
+        let (mut app, _) = patient_with_two_invoices();
+        resize(&mut app, 960.0);
+        let invoice = app.patient_invoices()[0].id.unwrap();
+        let _ = app.update(Message::AskInvoicePayment(invoice));
+        let _ = app.update(Message::ShowPatientList);
+
+        resize(&mut app, 2560.0);
+        resize(&mut app, 960.0);
+        assert!(app.patient_list_requested, "toujours sur la liste");
+        assert_eq!(app.confirm_paid, Some(invoice));
+        assert_eq!(app.tab, Tab::Invoices);
+
+        // Antécédents en cours de saisie : ils survivent au redimensionnement.
+        let _ = app.update(Message::PatientSelected(app.selected.unwrap()));
+        let _ = app.update(Message::TabSelected(Tab::History));
+        let _ = app.update(Message::EditHistory);
+        let _ = app.update(Message::History(HistoryMessage::Edit(
+            crate::model::patient::HistoryField::ALL[0],
+            Action::Edit(Edit::Insert('x')),
+        )));
+        resize(&mut app, 2560.0);
+        resize(&mut app, 960.0);
+        assert!(app.history_form.is_some());
+    }
+
+    #[test]
+    fn disposition_dernier_champ_retenu_pour_le_focus() {
+        let (mut app, _) = narrow_with_patient();
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Treatment, "Manip");
+        assert_eq!(
+            app.editor.as_ref().unwrap().last_field,
+            Some(TextField::Treatment)
+        );
+        // On tape dans la recherche : plus rien à refocaliser.
+        let _ = app.update(Message::SearchChanged("a".into()));
+        assert_eq!(app.editor.as_ref().unwrap().last_field, None);
     }
 }

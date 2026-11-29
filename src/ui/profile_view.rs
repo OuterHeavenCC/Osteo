@@ -700,7 +700,7 @@ pub fn view<'a>(
                 password_card,
             ]
             .spacing(20)
-            .max_width(900),
+            .max_width(super::layout::FORM_MAX),
         )
         .padding([24, 32]),
     )

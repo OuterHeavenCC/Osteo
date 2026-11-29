@@ -16,6 +16,7 @@ mod pdf;
 mod stats;
 mod theme;
 mod ui;
+mod window_state;
 
 use app::Osteo;
 
@@ -28,8 +29,22 @@ fn main() -> iced::Result {
         .title("Osteo")
         .theme(Osteo::theme)
         .subscription(Osteo::subscription)
-        // On gère nous-mêmes la fermeture pour enregistrer avant de quitter.
-        .exit_on_close_request(false)
-        .window_size((1280.0, 800.0))
+        .window(window_settings())
         .run()
+}
+
+/// La fenêtre : taille retenue au dernier lancement, taille minimale.
+fn window_settings() -> iced::window::Settings {
+    let state = window_state::WindowState::load(&window_state::path_next_to(&db::default_path()));
+    iced::window::Settings {
+        size: iced::Size::new(state.width, state.height),
+        maximized: state.maximized,
+        min_size: Some(iced::Size::new(
+            window_state::MIN_WIDTH,
+            window_state::MIN_HEIGHT,
+        )),
+        // On gère nous-mêmes la fermeture pour enregistrer avant de quitter.
+        exit_on_close_request: false,
+        ..Default::default()
+    }
 }

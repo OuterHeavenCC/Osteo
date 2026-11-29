@@ -186,7 +186,7 @@ pub fn view<'a>(c: &'static Colors, form: &'a DocumentForm) -> Element<'a, Docum
     )
     .padding([18, 22])
     .width(Length::Fill)
-    .max_width(900)
+    .max_width(super::layout::FORM_MAX)
     .style(style::card(c))
     .into()
 }
