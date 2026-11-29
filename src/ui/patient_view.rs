@@ -232,13 +232,8 @@ fn header<'a>(c: &'static Colors, p: &'a Patient, current: Tab) -> Element<'a, M
 
     let tabs = Row::with_children(Tab::ALL.into_iter().map(|tab| {
         let active = tab == current;
-        // Soulignement de l'onglet actif : couleur d'accent, ou trait noir
-        // épais pour les thèmes « cerclés » (néobrutaliste).
-        let underline = match (active, c.shape.outlined) {
-            (false, _) => Color::TRANSPARENT,
-            (true, false) => c.accent,
-            (true, true) => c.border,
-        };
+        // Soulignement de l'onglet actif, de la couleur d'accent.
+        let underline = if active { c.accent } else { Color::TRANSPARENT };
         column![
             button(text(tab.label()).font(if active { SEMIBOLD } else { Font::DEFAULT }))
                 .padding([10, 12])

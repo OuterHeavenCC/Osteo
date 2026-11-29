@@ -6,11 +6,10 @@
 //! couleurs grâce au mot-clé `move`.
 //!
 //! Aucun arrondi ni épaisseur n'est écrit en dur : tout vient de `c.shape`,
-//! ce qui permet au thème néobrutaliste d'avoir angles droits, bordures
-//! épaisses et ombres franches avec les mêmes fonctions.
+//! pour que chaque thème garde la main sur la forme des éléments.
 
 use iced::widget::{button, container, overlay, pick_list, text_editor, text_input};
-use iced::{Border, Color, Shadow, Theme, Vector};
+use iced::{Border, Color, Shadow, Theme};
 
 use crate::theme::Colors;
 use crate::ui::toast::ToastKind;
@@ -23,32 +22,6 @@ fn outline(c: &Colors, color: Color) -> Border {
         .rounded(c.shape.radius_small)
         .width(c.shape.border_width)
         .color(color)
-}
-
-/// Ombre « franche » décalée vers le bas à droite, sans flou.
-/// `scale` : 1.0 pour une carte, moins pour un bouton.
-fn hard_shadow(c: &Colors, scale: f32) -> Shadow {
-    let offset = c.shape.shadow_offset * scale;
-    if offset <= 0.0 {
-        return Shadow::default();
-    }
-    Shadow {
-        color: c.shape.shadow,
-        offset: Vector::new(offset, offset),
-        blur_radius: 0.0,
-    }
-}
-
-/// Ombre d'un bouton : elle disparaît dès le survol, et pendant l'appui, comme
-/// une puce de la barre Quickshell : le bouton « s'enfonce » sur son ombre.
-/// Seuls les thèmes néobrutalistes ont une ombre ; pour les autres, rien ne change.
-fn button_shadow(c: &Colors, status: button::Status) -> Shadow {
-    match status {
-        button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
-            Shadow::default()
-        }
-        _ => hard_shadow(c, 0.6),
-    }
 }
 
 fn is_hovered(status: button::Status) -> bool {
@@ -65,23 +38,16 @@ pub fn filled(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Pastille d'initiales : ronde, ou carrée et cerclée en néobrutaliste.
+/// Pastille d'initiales, ronde.
 pub fn avatar(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
-    move |_| {
-        let border = if c.shape.outlined {
-            outline(c, c.border)
-        } else {
-            Border::default().rounded(999)
-        };
-        container::Style {
-            background: Some(c.accent_soft.into()),
-            border,
-            ..Default::default()
-        }
+    move |_| container::Style {
+        background: Some(c.accent_soft.into()),
+        border: Border::default().rounded(999),
+        ..Default::default()
     }
 }
 
-/// Carte bordée (avec ombre franche en néobrutaliste).
+/// Carte bordée.
 pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(c.surface.into()),
@@ -89,7 +55,6 @@ pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
             .rounded(c.shape.radius)
             .width(c.shape.border_width)
             .color(c.border),
-        shadow: hard_shadow(c, 1.0),
         ..Default::default()
     }
 }
@@ -98,11 +63,7 @@ pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
 pub fn danger_banner(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(c.danger_soft.into()),
-        border: if c.shape.outlined {
-            outline(c, c.border)
-        } else {
-            Border::default().rounded(c.shape.radius_small)
-        },
+        border: Border::default().rounded(c.shape.radius_small),
         ..Default::default()
     }
 }
@@ -147,20 +108,10 @@ pub fn nav_item(
             (false, true) => Some(c.chip.into()),
             (false, false) => None,
         };
-        let outlined = active && c.shape.outlined;
         button::Style {
             background,
             text_color: if active { c.accent_text } else { c.text },
-            border: if outlined {
-                outline(c, c.border)
-            } else {
-                Border::default().rounded(c.shape.radius_small)
-            },
-            shadow: if outlined {
-                hard_shadow(c, 0.6)
-            } else {
-                Shadow::default()
-            },
+            border: Border::default().rounded(c.shape.radius_small),
             ..Default::default()
         }
     }
@@ -181,11 +132,6 @@ pub fn list_item(
             background,
             text_color: c.text,
             border: outline(c, border),
-            shadow: if selected {
-                hard_shadow(c, 0.6)
-            } else {
-                Shadow::default()
-            },
             ..Default::default()
         }
     }
@@ -205,7 +151,6 @@ pub fn success_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> 
                 c.accent_soft
             },
         ),
-        shadow: button_shadow(c, status),
         ..Default::default()
     }
 }
@@ -236,7 +181,6 @@ pub fn alert_button(
                 c.danger_soft
             },
         ),
-        shadow: button_shadow(c, status),
         ..Default::default()
     }
 }
@@ -249,13 +193,12 @@ fn toast_colors(c: &Colors, kind: ToastKind) -> (Color, Color) {
     }
 }
 
-/// Carte d'une notification : fond pâle (accent ou rouge), bordure et ombre
-/// du thème, pour se détacher du contenu qu'elle recouvre.
+/// Carte d'une notification : fond pâle (accent ou rouge) et bordure du
+/// thème, pour se détacher du contenu qu'elle recouvre.
 pub fn toast(c: &'static Colors, kind: ToastKind) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(toast_colors(c, kind).1.into()),
         border: outline(c, c.border),
-        shadow: hard_shadow(c, 1.0),
         ..Default::default()
     }
 }
@@ -290,12 +233,7 @@ pub fn primary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> 
             .into(),
         ),
         text_color: c.on_accent,
-        border: if c.shape.outlined {
-            outline(c, c.border)
-        } else {
-            Border::default().rounded(c.shape.radius_small)
-        },
-        shadow: button_shadow(c, status),
+        border: Border::default().rounded(c.shape.radius_small),
         ..Default::default()
     }
 }
@@ -313,7 +251,6 @@ pub fn secondary_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -
         ),
         text_color: c.text,
         border: outline(c, c.input_border),
-        shadow: button_shadow(c, status),
         ..Default::default()
     }
 }
@@ -325,8 +262,7 @@ pub fn choice(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (background, text_color, border) = if selected {
-            let border = if c.shape.outlined { c.border } else { c.accent };
-            (c.accent_soft, c.accent_text, border)
+            (c.accent_soft, c.accent_text, c.accent)
         } else if is_hovered(status) {
             (c.chip, c.text, c.input_border)
         } else {
@@ -336,11 +272,6 @@ pub fn choice(
             background: Some(background.into()),
             text_color,
             border: outline(c, border),
-            shadow: if selected {
-                hard_shadow(c, 0.6)
-            } else {
-                Shadow::default()
-            },
             ..Default::default()
         }
     }
@@ -422,35 +353,6 @@ pub fn dropdown_menu(c: &'static Colors) -> impl Fn(&Theme) -> overlay::menu::St
         text_color: c.text,
         selected_text_color: c.accent_text,
         selected_background: c.accent_soft.into(),
-        shadow: hard_shadow(c, 0.6),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::{CLAIR, NEOBRUTAL, NEOBRUTAL_ROUNDED};
-
-    #[test]
-    fn bouton_sans_ombre_au_survol() {
-        use button::Status::{Active, Disabled, Hovered, Pressed};
-        for c in [&NEOBRUTAL_ROUNDED, &NEOBRUTAL] {
-            assert_ne!(
-                button_shadow(c, Active),
-                Shadow::default(),
-                "ombre au repos"
-            );
-            for status in [Hovered, Pressed, Disabled] {
-                assert_eq!(
-                    button_shadow(c, status),
-                    Shadow::default(),
-                    "le bouton s'enfonce ({status:?})"
-                );
-            }
-        }
-        // Thème doux : jamais d'ombre.
-        for status in [Active, Hovered, Pressed, Disabled] {
-            assert_eq!(button_shadow(&CLAIR, status), Shadow::default());
-        }
+        shadow: Shadow::default(),
     }
 }

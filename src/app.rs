@@ -1770,13 +1770,9 @@ impl Osteo {
         }
     }
 
-    /// Seul endroit qui change le thème affiché : couleurs et police suivent.
+    /// Seul endroit qui change le thème affiché.
     fn set_theme(&mut self, theme: ThemeName) {
         self.theme = theme;
-        // Pas sous test : la base de polices est globale, et les tests de
-        // parcours (en parallèle) ne dessinent rien (research R4).
-        #[cfg(not(test))]
-        crate::theme::apply_font(theme);
     }
 
     fn open_consultation(&mut self, id: i64) {
@@ -3855,6 +3851,26 @@ mod tests {
     }
 
     #[test]
+    fn theme_retire_au_profil_donne_clair() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        // Un profil enregistré avant le retrait des thèmes néobrutalistes.
+        let mut p = app.db.practitioner(me).unwrap();
+        p.profile.theme = "neobrutal-rounded".into();
+        app.db.update_practitioner(&p).unwrap();
+
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert_eq!(app.theme, ThemeName::Clair);
+        assert_eq!(app.error(), None);
+        // Aucune réécriture : l'ancien code attend le prochain choix.
+        assert_eq!(
+            app.db.practitioner(me).unwrap().profile.theme,
+            "neobrutal-rounded"
+        );
+    }
+
+    #[test]
     fn theme_choisi_dans_le_profil() {
         let mut app = app();
         let me = app.practitioner_id().unwrap();
@@ -3881,12 +3897,12 @@ mod tests {
 
         let _ = app.update(Message::Navigate(Page::Profile));
         let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
-            ThemeName::NeobrutalRounded,
+            ThemeName::CatppuccinLatte,
         )));
-        assert_eq!(app.theme, ThemeName::NeobrutalRounded);
+        assert_eq!(app.theme, ThemeName::CatppuccinLatte);
         assert_eq!(
             app.db.practitioner(me).unwrap().profile.theme,
-            "neobrutal-rounded"
+            "catppuccin-latte"
         );
 
         let _ = app.update(Message::Lock);
@@ -3894,7 +3910,7 @@ mod tests {
         assert_eq!(app.theme, ThemeName::Clair, "la collègue garde le sien");
         let _ = app.update(Message::Lock);
         login(&mut app, me, PASSWORD);
-        assert_eq!(app.theme, ThemeName::NeobrutalRounded, "toujours actif");
+        assert_eq!(app.theme, ThemeName::CatppuccinLatte, "toujours actif");
     }
 
     #[test]
