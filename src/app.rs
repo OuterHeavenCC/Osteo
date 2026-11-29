@@ -876,7 +876,7 @@ impl Osteo {
         if let Some(p) =
             selected.and_then(|id| self.practitioners.iter().find(|p| p.id == Some(id)))
         {
-            self.theme = ThemeName::from_code(&p.profile.theme);
+            self.set_theme(ThemeName::from_code(&p.profile.theme));
         }
         self.screen = Screen::Login(LoginForm::new(selected, cabinet));
     }
@@ -903,7 +903,7 @@ impl Osteo {
                 let cabinet = self.default_cabinet_for(id);
                 if let Some(p) = self.practitioners.iter().find(|p| p.id == Some(id)) {
                     // Aperçu de son thème dès qu'on choisit son nom.
-                    self.theme = ThemeName::from_code(&p.profile.theme);
+                    self.set_theme(ThemeName::from_code(&p.profile.theme));
                 }
                 self.screen = Screen::Login(LoginForm::new(Some(id), cabinet));
             }
@@ -1005,7 +1005,7 @@ impl Osteo {
                 return;
             }
         };
-        self.theme = ThemeName::from_code(&practitioner.profile.theme);
+        self.set_theme(ThemeName::from_code(&practitioner.profile.theme));
         self.session = Some(Session {
             practitioner,
             cabinet: None,
@@ -1343,6 +1343,15 @@ impl Osteo {
             }
             Err(e) => self.error = Some(format!("Création de la consultation impossible : {e}")),
         }
+    }
+
+    /// Seul endroit qui change le thème affiché : couleurs et police suivent.
+    fn set_theme(&mut self, theme: ThemeName) {
+        self.theme = theme;
+        // Pas sous test : la base de polices est globale, et les tests de
+        // parcours (en parallèle) ne dessinent rien (research R4).
+        #[cfg(not(test))]
+        crate::theme::apply_font(theme);
     }
 
     fn open_consultation(&mut self, id: i64) {
@@ -1843,7 +1852,7 @@ impl Osteo {
             ProfileMessage::MailForget => self.forget_mail(),
             ProfileMessage::Save(section) => self.save_profile(section),
             ProfileMessage::ThemePicked(theme) => {
-                self.theme = theme;
+                self.set_theme(theme);
                 self.change_profile(|p| p.theme = theme.code().to_string());
             }
             ProfileMessage::DefaultCabinetPicked(choice) => {
@@ -3331,6 +3340,49 @@ mod tests {
         let _ = app.update(field(ProfileField::CurrentPassword, PASSWORD));
         let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Password)));
         assert!(app.db.check_password(id, "tout nouveau").unwrap());
+    }
+
+    #[test]
+    fn theme_choisi_dans_le_profil() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        // Une collègue, qui garde le thème par défaut.
+        let _ = app.update(Message::Navigate(Page::Settings));
+        for (field, value) in [
+            (NewPractitionerField::FirstName, "Inès"),
+            (NewPractitionerField::FamilyName, "Moreau"),
+            (NewPractitionerField::Password, "collegue123"),
+            (NewPractitionerField::Confirm, "collegue123"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerChanged(
+                field,
+                value.into(),
+            )));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::AddPractitioner));
+        let colleague = app
+            .practitioners
+            .iter()
+            .find(|p| p.family_name == "Moreau")
+            .and_then(|p| p.id)
+            .unwrap();
+
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
+            ThemeName::NeobrutalRounded,
+        )));
+        assert_eq!(app.theme, ThemeName::NeobrutalRounded);
+        assert_eq!(
+            app.db.practitioner(me).unwrap().profile.theme,
+            "neobrutal-rounded"
+        );
+
+        let _ = app.update(Message::Lock);
+        login(&mut app, colleague, "collegue123");
+        assert_eq!(app.theme, ThemeName::Clair, "la collègue garde le sien");
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert_eq!(app.theme, ThemeName::NeobrutalRounded, "toujours actif");
     }
 
     #[test]

@@ -6,6 +6,9 @@
 //! ombres) : chaque thème est donc décrit par une structure `Colors`, qui
 //! contient aussi un `Shape`, et les styles de `ui/style.rs` piochent dedans.
 //!
+//! Six thèmes : Clair (par défaut), Néobrutaliste, Néobrutaliste arrondi,
+//! Gruvbox, Nord et Catppuccin Mocha.
+//!
 //! Ajouter un thème = une constante `Colors`, une variante de `ThemeName`
 //! (et ses branches dans `colors`, `code`, `label`). Le test de contraste en
 //! bas de fichier vérifie automatiquement sa lisibilité.
@@ -52,6 +55,18 @@ pub const BRUTAL: Shape = Shape {
     outlined: true,
 };
 
+/// Formes néobrutalistes arrondies : celles de la barre Quickshell du
+/// mainteneur (palette « Brutal Latte ») — mêmes contours et ombres dures que
+/// `BRUTAL`, mais avec des coins arrondis.
+pub const BRUTAL_ROUNDED: Shape = Shape {
+    radius: 12.0,
+    radius_small: 8.0,
+    border_width: 2.0,
+    shadow_offset: 4.0,
+    shadow: hex(0x1C1714),
+    outlined: true,
+};
+
 /// Les couleurs d'un thème (« design tokens »), et sa forme.
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
@@ -86,6 +101,9 @@ pub struct Colors {
     /// Fond neutre des pastilles (avatars, étiquettes).
     pub chip: Color,
     pub shape: Shape,
+    /// Police de l'interface : `None` = police sans-serif du système ;
+    /// `Some(famille)` = une police intégrée (voir `apply_font`).
+    pub font: Option<&'static str>,
 }
 
 /// Transforme une couleur hexadécimale (0xRRGGBB) en `Color`.
@@ -114,6 +132,7 @@ pub const CLAIR: Colors = Colors {
     danger_soft: hex(0xFEF3F2),
     chip: hex(0xEEF0F3),
     shape: SOFT,
+    font: None,
 };
 
 /// Néobrutaliste (maquette B) : crème, noir franc et jaune.
@@ -135,6 +154,31 @@ pub const NEOBRUTAL: Colors = Colors {
     danger_soft: hex(0xFFD9D6),
     chip: hex(0xF1EBDC),
     shape: BRUTAL,
+    font: None,
+};
+
+/// Néobrutaliste arrondi : crème, encre et pastels de la palette « Brutal
+/// Latte ». Le gris secondaire et le rouge sont plus foncés que dans
+/// Quickshell, pour rester lisibles sur le crème (contraste ≥ 4,5:1).
+pub const NEOBRUTAL_ROUNDED: Colors = Colors {
+    background: hex(0xF1E6DA),
+    surface: hex(0xFBF5EE),
+    surface_alt: hex(0xF6EDE3),
+    border: hex(0x1C1714),
+    input_border: hex(0x1C1714),
+    text: hex(0x1C1714),
+    muted: hex(0x6F635B),
+    accent: hex(0xFFB07C),
+    accent_soft: hex(0xC6DBA0),
+    accent_text: hex(0x1C1714),
+    accent_hover: hex(0xFF9A5C),
+    on_accent: hex(0x1C1714),
+    focus: hex(0x4A7BBD),
+    danger: hex(0xA8352C),
+    danger_soft: hex(0xFFD9DC),
+    chip: hex(0xE6D5C4),
+    shape: BRUTAL_ROUNDED,
+    font: Some(JETBRAINS),
 };
 
 /// Gruvbox (sombre) — palette de Pavel Pertsev.
@@ -156,6 +200,7 @@ pub const GRUVBOX: Colors = Colors {
     danger_soft: hex(0x48302B),
     chip: hex(0x45403D),
     shape: SOFT,
+    font: None,
 };
 
 /// Nord — palette d'Arctic Ice Studio.
@@ -177,6 +222,7 @@ pub const NORD: Colors = Colors {
     danger_soft: hex(0x4F3F4A),
     chip: hex(0x434C5E),
     shape: SOFT,
+    font: None,
 };
 
 /// Catppuccin Mocha — palette de la communauté Catppuccin.
@@ -198,6 +244,7 @@ pub const CATPPUCCIN_MOCHA: Colors = Colors {
     danger_soft: hex(0x3E2535),
     chip: hex(0x313244),
     shape: SOFT,
+    font: None,
 };
 
 /// Les thèmes disponibles, choisis dans les paramètres.
@@ -206,15 +253,17 @@ pub enum ThemeName {
     #[default]
     Clair,
     Neobrutal,
+    NeobrutalRounded,
     Gruvbox,
     Nord,
     CatppuccinMocha,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [
+    pub const ALL: [ThemeName; 6] = [
         ThemeName::Clair,
         ThemeName::Neobrutal,
+        ThemeName::NeobrutalRounded,
         ThemeName::Gruvbox,
         ThemeName::Nord,
         ThemeName::CatppuccinMocha,
@@ -224,6 +273,7 @@ impl ThemeName {
         match self {
             ThemeName::Clair => &CLAIR,
             ThemeName::Neobrutal => &NEOBRUTAL,
+            ThemeName::NeobrutalRounded => &NEOBRUTAL_ROUNDED,
             ThemeName::Gruvbox => &GRUVBOX,
             ThemeName::Nord => &NORD,
             ThemeName::CatppuccinMocha => &CATPPUCCIN_MOCHA,
@@ -235,6 +285,7 @@ impl ThemeName {
         match self {
             ThemeName::Clair => "clair",
             ThemeName::Neobrutal => "neobrutal",
+            ThemeName::NeobrutalRounded => "neobrutal-rounded",
             ThemeName::Gruvbox => "gruvbox",
             ThemeName::Nord => "nord",
             ThemeName::CatppuccinMocha => "catppuccin-mocha",
@@ -253,6 +304,7 @@ impl ThemeName {
         match self {
             ThemeName::Clair => "Clair (par défaut)",
             ThemeName::Neobrutal => "Néobrutaliste",
+            ThemeName::NeobrutalRounded => "Néobrutaliste arrondi",
             ThemeName::Gruvbox => "Gruvbox",
             ThemeName::Nord => "Nord",
             ThemeName::CatppuccinMocha => "Catppuccin Mocha",
@@ -283,6 +335,57 @@ impl std::fmt::Display for ThemeName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
     }
+}
+
+/// Famille de la police intégrée du thème « Néobrutaliste arrondi » (celle de
+/// Quickshell), telle que déclarée dans les fichiers de `assets/fonts/`.
+pub const JETBRAINS: &str = "JetBrainsMono Nerd Font Propo";
+
+/// Les trois graisses de la police intégrée (regular, semi-gras, gras),
+/// chargées au démarrage par `main.rs`. Ce sont des sous-ensembles : voir
+/// `assets/fonts/README.md`.
+pub const FONTS: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/JetBrainsMonoNFP-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNFP-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNFP-Bold.ttf"),
+];
+
+/// Applique la police du thème à toute l'interface.
+///
+/// Tous nos textes utilisent la famille générique *sans-serif*
+/// (`Font::DEFAULT`, et `SEMIBOLD`/`BOLD` qui en dérivent). Iced fixe sa
+/// police par défaut au démarrage, mais sa base de polices (fontdb, partagée
+/// et globale) dit quelle vraie police se cache derrière *sans-serif* : on
+/// change cette correspondance, au lieu de passer une police à chacun des
+/// centaines de widgets.
+///
+/// Iced ne remet un texte en forme que si la « version » de sa base de
+/// polices a changé, et cette version n'augmente qu'au chargement d'une
+/// police : on « charge » donc des octets vides, qui n'ajoutent rien mais
+/// font avancer la version. ⚠ Ce mécanisme dépend d'Iced 0.14 : à revérifier
+/// lors d'une montée de version.
+pub fn apply_font(theme: ThemeName) {
+    use iced::advanced::graphics::text::cosmic_text::fontdb::Family;
+    use iced::advanced::graphics::text::font_system;
+    use std::borrow::Cow;
+    use std::sync::OnceLock;
+
+    // La police sans-serif du système, mémorisée au premier appel pour
+    // pouvoir y revenir.
+    static SYSTEM: OnceLock<String> = OnceLock::new();
+
+    let Ok(mut fonts) = font_system().write() else {
+        return;
+    };
+    let current = fonts.raw().db().family_name(&Family::SansSerif).to_string();
+    let system = SYSTEM.get_or_init(|| current.clone());
+    let wanted = theme.colors().font.unwrap_or(system.as_str());
+    if current == wanted {
+        return;
+    }
+    // `db_mut` vide aussi le cache de correspondances de cosmic-text.
+    fonts.raw().db_mut().set_sans_serif_family(wanted);
+    fonts.load_font(Cow::Owned(Vec::new()));
 }
 
 /// Graisses de police réutilisables.
@@ -357,6 +460,67 @@ mod tests {
                 theme.label()
             );
         }
+    }
+
+    #[test]
+    fn forme_neobrutaliste_arrondie() {
+        let c = ThemeName::NeobrutalRounded.colors();
+        assert_eq!(c.shape.radius, 12.0);
+        assert_eq!(c.shape.radius_small, 8.0);
+        assert_eq!(c.shape.border_width, 2.0);
+        assert_eq!(c.shape.shadow_offset, 4.0);
+        assert_eq!(c.shape.shadow, hex(0x1C1714));
+        assert!(c.shape.outlined);
+        assert_eq!(c.font, Some(JETBRAINS));
+        for theme in ThemeName::ALL {
+            if theme != ThemeName::NeobrutalRounded {
+                assert_eq!(theme.colors().font, None, "{}", theme.label());
+            }
+        }
+    }
+
+    #[test]
+    fn polices_integrees_lisibles() {
+        use iced::advanced::graphics::text::cosmic_text::fontdb;
+        let mut weights = Vec::new();
+        for bytes in FONTS {
+            assert!(bytes.len() < 200_000, "sous-ensemble trop gros");
+            let mut db = fontdb::Database::new();
+            db.load_font_data(bytes.to_vec());
+            let face = db.faces().next().expect("police lisible");
+            assert!(
+                face.families.iter().any(|(name, _)| name == JETBRAINS),
+                "{:?}",
+                face.families
+            );
+            weights.push(face.weight.0);
+        }
+        assert_eq!(weights, [400, 600, 700]);
+    }
+
+    /// Seul test qui touche la base de polices globale d'Iced (research R4) :
+    /// il la remet dans son état d'origine en finissant.
+    #[test]
+    fn apply_font_redirige_sans_serif() {
+        use iced::advanced::graphics::text::cosmic_text::fontdb::Family;
+        use iced::advanced::graphics::text::font_system;
+        let sans_serif = || {
+            let mut fonts = font_system().write().unwrap();
+            fonts.raw().db().family_name(&Family::SansSerif).to_string()
+        };
+        let version = || font_system().read().unwrap().version();
+
+        apply_font(ThemeName::Clair);
+        let system = sans_serif();
+        assert_ne!(system, JETBRAINS);
+
+        let before = version();
+        apply_font(ThemeName::NeobrutalRounded);
+        assert_eq!(sans_serif(), JETBRAINS);
+        assert!(version() > before, "les textes seront remis en forme");
+
+        apply_font(ThemeName::Nord);
+        assert_eq!(sans_serif(), system, "retour à la police du système");
     }
 
     #[test]

@@ -38,10 +38,14 @@ fn hard_shadow(c: &Colors, scale: f32) -> Shadow {
     }
 }
 
-/// Ombre d'un bouton : elle disparaît quand on appuie (le bouton « s'enfonce »).
+/// Ombre d'un bouton : elle disparaît dès le survol, et pendant l'appui, comme
+/// une puce de la barre Quickshell : le bouton « s'enfonce » sur son ombre.
+/// Seuls les thèmes néobrutalistes ont une ombre ; pour les autres, rien ne change.
 fn button_shadow(c: &Colors, status: button::Status) -> Shadow {
     match status {
-        button::Status::Pressed | button::Status::Disabled => Shadow::default(),
+        button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
+            Shadow::default()
+        }
         _ => hard_shadow(c, 0.6),
     }
 }
@@ -381,5 +385,34 @@ pub fn dropdown_menu(c: &'static Colors) -> impl Fn(&Theme) -> overlay::menu::St
         selected_text_color: c.accent_text,
         selected_background: c.accent_soft.into(),
         shadow: hard_shadow(c, 0.6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{CLAIR, NEOBRUTAL, NEOBRUTAL_ROUNDED};
+
+    #[test]
+    fn bouton_sans_ombre_au_survol() {
+        use button::Status::{Active, Disabled, Hovered, Pressed};
+        for c in [&NEOBRUTAL_ROUNDED, &NEOBRUTAL] {
+            assert_ne!(
+                button_shadow(c, Active),
+                Shadow::default(),
+                "ombre au repos"
+            );
+            for status in [Hovered, Pressed, Disabled] {
+                assert_eq!(
+                    button_shadow(c, status),
+                    Shadow::default(),
+                    "le bouton s'enfonce ({status:?})"
+                );
+            }
+        }
+        // Thème doux : jamais d'ombre.
+        for status in [Active, Hovered, Pressed, Disabled] {
+            assert_eq!(button_shadow(&CLAIR, status), Shadow::default());
+        }
     }
 }

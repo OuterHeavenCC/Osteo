@@ -31,5 +31,9 @@ fn main() -> iced::Result {
         // On gère nous-mêmes la fermeture pour enregistrer avant de quitter.
         .exit_on_close_request(false)
         .window_size((1280.0, 800.0))
+        // Police du thème « Néobrutaliste arrondi », intégrée au programme.
+        .font(theme::FONTS[0])
+        .font(theme::FONTS[1])
+        .font(theme::FONTS[2])
         .run()
 }
