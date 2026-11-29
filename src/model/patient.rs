@@ -215,18 +215,6 @@ impl Patient {
     pub fn age(&self) -> i32 {
         age_on(self.birth_date, Local::now().date_naive())
     }
-
-    /// Le patient correspond-il à la recherche ? (nom, prénom ou téléphone)
-    pub fn matches(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        query.is_empty()
-            || self.full_name().to_lowercase().contains(&query)
-            || self.birth_name.to_lowercase().contains(&query)
-            || self
-                .mobile_phone
-                .replace(' ', "")
-                .contains(&query.replace(' ', ""))
-    }
 }
 
 /// Âge en années révolues à une date donnée (séparé pour être testable).
@@ -300,6 +288,7 @@ pub fn demo_patients() -> Vec<Patient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::search::SearchQuery;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
@@ -323,8 +312,9 @@ mod tests {
     fn recherche_sans_casse_et_par_telephone() {
         let mut p = Patient::new("Martin", "Léa", d(1992, 3, 12));
         p.mobile_phone = "06 12 34 56 78".into();
-        assert!(p.matches("MART"));
-        assert!(p.matches("0612"));
-        assert!(!p.matches("Bernard"));
+        let matches = |query: &str| SearchQuery::parse(query).matches(&p);
+        assert!(matches("MART"));
+        assert!(matches("0612"));
+        assert!(!matches("Bernard"));
     }
 }

@@ -10,7 +10,9 @@ pub mod invoice_email;
 pub mod money;
 pub mod patient;
 pub mod practitioner;
+pub mod search;
 pub mod settings;
+pub mod text;
 
 pub use cabinet::Cabinet;
 pub use consultation::Consultation;

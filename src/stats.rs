@@ -15,6 +15,7 @@ use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use crate::model::consultation::{Kind, Visit};
 use crate::model::invoice::PaymentMethod;
 use crate::model::patient::{Sex, age_on};
+use crate::model::text::fold;
 use crate::model::{Amount, Invoice, Patient};
 
 pub(crate) const MONTHS: [&str; 12] = [
@@ -415,26 +416,6 @@ fn within(range: Option<(NaiveDate, NaiveDate)>, date: NaiveDate) -> bool {
 /// Une facture en vigueur : ni un avoir, ni annulée.
 fn is_current(i: &Invoice) -> bool {
     !i.is_credit_note() && !i.is_cancelled()
-}
-
-/// Clé de regroupement d'un motif : en minuscules, sans accents ni espaces
-/// en trop. « Lombalgie  aiguë » et « lombalgie aigue » sont le même motif.
-pub fn fold(s: &str) -> String {
-    let lower: String = s
-        .to_lowercase()
-        .chars()
-        .map(|ch| match ch {
-            'à' | 'â' | 'ä' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'î' | 'ï' => 'i',
-            'ô' | 'ö' => 'o',
-            'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ÿ' => 'y',
-            other => other,
-        })
-        .collect();
-    lower.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Calcule les chiffres de la période qui contient `anchor`.

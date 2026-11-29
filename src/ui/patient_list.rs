@@ -86,7 +86,7 @@ pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Me
     ]
     .align_y(Alignment::Center);
 
-    let search = text_input("Rechercher (nom, téléphone)…", search)
+    let search = text_input("Rechercher (nom, prénom, téléphone)…", search)
         .on_input(Message::SearchChanged)
         .padding([10, 12])
         .style(style::input(c));

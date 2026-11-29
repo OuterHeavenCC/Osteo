@@ -9,7 +9,7 @@ use iced::{Alignment, Element, Length};
 
 use super::style;
 use crate::db::DeletionSummary;
-use crate::stats::fold;
+use crate::model::text::fold;
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 
 #[derive(Debug, Clone)]

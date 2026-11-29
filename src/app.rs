@@ -34,6 +34,7 @@ use crate::model::image::{ImageFormat, StoredImage};
 use crate::model::invoice::{Issuer, PatientSnapshot, PaymentMethod, Snapshot};
 use crate::model::invoice_email::{EmailStatus, InvoiceEmail};
 use crate::model::practitioner::Profile;
+use crate::model::search::SearchQuery;
 use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
 use crate::pdf;
 use crate::stats;
@@ -3348,13 +3349,16 @@ impl Osteo {
         }
     }
 
+    /// Les patients qui correspondent à la recherche, dans l'ordre de la liste.
+    /// La saisie est analysée une seule fois, pas une fois par patient.
+    fn visible_patients(&self) -> Vec<&Patient> {
+        let query = SearchQuery::parse(&self.search);
+        self.patients.iter().filter(|p| query.matches(p)).collect()
+    }
+
     fn patients_view(&self) -> Element<'_, Message> {
         let colors = self.theme.colors();
-        let visible: Vec<&Patient> = self
-            .patients
-            .iter()
-            .filter(|p| p.matches(&self.search))
-            .collect();
+        let visible = self.visible_patients();
 
         // Le formulaire remplace le dossier quand il est ouvert.
         // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
@@ -4328,7 +4332,7 @@ mod tests {
         assert!(app.delete_form.is_none(), "Échap ferme");
         assert_eq!(app.patients.len(), count);
 
-        ask_delete(&mut app, &stats::fold(&name).to_uppercase());
+        ask_delete(&mut app, &crate::model::text::fold(&name).to_uppercase());
         let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
         assert!(app.delete_form.is_none());
         assert_eq!(app.patients.len(), count - 1);
@@ -6814,5 +6818,31 @@ mod tests {
             let _ = app.update(Message::Lock);
             assert!(app.toasts.is_empty());
         }
+    }
+
+    #[test]
+    fn recherche_nom_prenom_dans_les_deux_ordres() {
+        let mut app = Osteo::with_db(Db::open_in_memory().unwrap(), test_dirs());
+        first_run(&mut app);
+        let birth = NaiveDate::from_ymd_opt(1992, 3, 12).unwrap();
+        for first in ["Léa", "Lucas"] {
+            app.db
+                .insert_patient(&Patient::new("Martin", first, birth))
+                .unwrap();
+        }
+        app.reload_patients();
+
+        let mut search = |query: &str| {
+            let _ = app.update(Message::SearchChanged(query.into()));
+            app.visible_patients()
+                .iter()
+                .map(|p| p.full_name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search("martin lea"), ["Léa Martin"]);
+        assert_eq!(search("lea martin"), ["Léa Martin"]);
+        assert_eq!(search("Martin Léa"), ["Léa Martin"]);
+        assert_eq!(search("martin").len(), 2);
+        assert_eq!(search("").len(), 2, "champ vidé : tout le monde revient");
     }
 }

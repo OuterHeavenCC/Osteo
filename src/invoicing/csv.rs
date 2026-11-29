@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::Invoice;
-use crate::stats::fold;
+use crate::model::text::fold;
 
 /// Marqueur UTF-8 : sans lui, Excel lit les accents de travers.
 const BOM: &str = "\u{FEFF}";
