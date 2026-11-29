@@ -9,6 +9,7 @@ pub mod billing;
 pub mod calendar;
 pub mod consultation_editor;
 pub mod dashboard;
+pub mod delete_patient;
 pub mod document_form;
 pub mod focus;
 pub mod history_form;

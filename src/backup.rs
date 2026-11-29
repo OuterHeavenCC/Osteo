@@ -44,6 +44,12 @@ pub fn pre_import_file_name(now: NaiveDateTime) -> String {
     format!("avant-import-{}.{EXTENSION}", now.format(STAMP))
 }
 
+/// Copie de sécurité prise juste avant la suppression d'un patient (RGPD).
+/// Comme les autres copies de sécurité, la rotation n'y touche jamais.
+pub fn pre_deletion_file_name(now: NaiveDateTime) -> String {
+    format!("avant-suppression-{}.{EXTENSION}", now.format(STAMP))
+}
+
 pub fn export_file_name(now: NaiveDateTime) -> String {
     format!("Osteo-sauvegarde-{}.{EXTENSION}", now.format("%Y-%m-%d"))
 }
@@ -149,5 +155,25 @@ mod tests {
         }
         assert_eq!(rotate(&dir, 1), 3);
         assert!(before_import.exists());
+    }
+
+    #[test]
+    fn la_copie_avant_suppression_echappe_a_la_rotation() {
+        let dir =
+            std::env::temp_dir().join(format!("osteo-rotation-suppression-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = dir.join(pre_deletion_file_name(at(1, 8)));
+        assert!(
+            before
+                .to_string_lossy()
+                .ends_with("avant-suppression-2026-11-01_080000.osteo")
+        );
+        std::fs::write(&before, "x").unwrap();
+        for day in 2..6 {
+            std::fs::write(dir.join(auto_file_name(at(day, 8))), "x").unwrap();
+        }
+        assert_eq!(rotate(&dir, 1), 3);
+        assert!(before.exists());
     }
 }

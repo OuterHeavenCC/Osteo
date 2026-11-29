@@ -44,6 +44,29 @@ fn column(field: TextField) -> &'static str {
     }
 }
 
+/// Efface les consultations d'un patient supprimé (RGPD). Celles qu'aucune
+/// facture ne référence disparaissent ; les autres (une facture émise garde sa
+/// consultation, voir `invoices_immutable`) sont vidées de tout leur texte.
+pub(super) fn erase_of_patient(conn: &Connection, patient_id: i64, now: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM consultations WHERE patient_id = ?1
+         AND id NOT IN (SELECT consultation_id FROM invoices WHERE consultation_id IS NOT NULL)",
+        [patient_id],
+    )?;
+    let texts: Vec<String> = TextField::ALL
+        .map(|f| format!("{} = ''", column(f)))
+        .to_vec();
+    conn.execute(
+        &format!(
+            "UPDATE consultations SET reason = '', not_billed_reason = '', {}, updated_at = ?2
+             WHERE patient_id = ?1",
+            texts.join(", ")
+        ),
+        params![patient_id, now],
+    )?;
+    Ok(())
+}
+
 /// Toutes les colonnes écrites, dans l'ordre de `values`.
 fn columns() -> Vec<&'static str> {
     BASE_COLUMNS
@@ -162,7 +185,8 @@ impl Db {
             "SELECT id, patient_id, date, kind, reason, status,
                     not_billed_reason <> '' AS not_billed
              FROM consultations
-             WHERE practitioner_id = ?1 ORDER BY date",
+             WHERE practitioner_id = ?1 AND patient_id NOT IN (SELECT id FROM patients WHERE deleted_at IS NOT NULL)
+             ORDER BY date",
         )?;
         stmt.query_map([practitioner_id], |row| {
             let kind: String = row.get("kind")?;
@@ -182,9 +206,11 @@ impl Db {
 
     /// Date de la dernière consultation de chaque patient (pour la liste).
     pub fn last_visits(&self) -> Result<HashMap<i64, NaiveDate>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT patient_id, MAX(date) FROM consultations GROUP BY patient_id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT patient_id, MAX(date) FROM consultations
+                 WHERE patient_id NOT IN (SELECT id FROM patients WHERE deleted_at IS NOT NULL)
+                 GROUP BY patient_id",
+        )?;
         stmt.query_map([], |row| {
             let date: NaiveDateTime = row.get(1)?;
             Ok((row.get(0)?, date.date()))

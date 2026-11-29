@@ -30,6 +30,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub use backup::{BackupInfo, inspect_backup};
 pub use invoices::{NewInvoice, Numbering};
+pub use patients::DeletionSummary;
 
 pub struct Db {
     conn: Connection,

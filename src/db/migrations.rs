@@ -205,6 +205,12 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     Sql("
     ALTER TABLE consultations ADD COLUMN not_billed_reason TEXT NOT NULL DEFAULT '';
     "),
+    // 9 — Patients supprimés (RGPD) : une fiche à laquelle une facture renvoie
+    // ne peut pas disparaître ; elle est vidée de tout contenu personnel et
+    // marquée ici. NULL = patient actif.
+    Sql("
+    ALTER TABLE patients ADD COLUMN deleted_at TEXT;
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -718,7 +724,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert!(version >= 8);
         let reason: String = conn
             .query_row(
                 "SELECT not_billed_reason FROM consultations WHERE id = 1",
@@ -727,5 +733,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reason, "", "une consultation existante n'a pas de motif");
+    }
+
+    #[test]
+    fn migration_9_patients_actifs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_until(&mut conn, 8).unwrap();
+        conn.execute(
+            "INSERT INTO patients (id, family_name, birth_date, created_at) VALUES (1, 'P', '2000-01-01', '')",
+            [],
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 9);
+        let deleted: Option<String> = conn
+            .query_row("SELECT deleted_at FROM patients WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(deleted, None, "un patient existant reste actif");
     }
 }

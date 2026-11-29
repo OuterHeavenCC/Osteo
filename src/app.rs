@@ -44,6 +44,7 @@ use crate::ui::billing::{Billing, BillingMessage, Choice, ClosingForm, ClosingMo
 use crate::ui::calendar::{Calendar, CalendarMessage};
 use crate::ui::consultation_editor::{ConsultationEditor, EditorMessage};
 use crate::ui::dashboard::{Dashboard, DashboardMessage};
+use crate::ui::delete_patient::{DeleteForm, DeleteMessage};
 use crate::ui::document_form::{DocumentForm, DocumentMessage};
 use crate::ui::history_form::{HistoryForm, HistoryMessage};
 use crate::ui::import_view::{ImportMessage, ImportScreen};
@@ -185,6 +186,8 @@ pub enum Message {
     // Envoi des factures par e-mail.
     OpenSendInvoice(i64),
     SendForm(SendMessage),
+    /// Suppression du patient affiché (RGPD).
+    DeletePatient(DeleteMessage),
     InvoiceSent {
         invoice_id: i64,
         recipient: String,
@@ -303,6 +306,8 @@ pub struct Osteo {
     fake_mailer: Arc<mail::FakeMailer>,
     /// Fenêtre d'envoi d'une facture, si elle est ouverte.
     send_form: Option<SendForm>,
+    /// Fenêtre de suppression du patient affiché, si elle est ouverte.
+    delete_form: Option<DeleteForm>,
     /// État d'envoi par e-mail des factures du praticien connecté.
     email_statuses: HashMap<i64, EmailStatus>,
     /// Erreur à afficher dans un bandeau (ex. : écriture en base impossible).
@@ -396,6 +401,7 @@ impl Osteo {
             #[cfg(test)]
             fake_mailer,
             send_form: None,
+            delete_form: None,
             email_statuses: HashMap::new(),
             error: None,
             notice: None,
@@ -804,7 +810,11 @@ impl Osteo {
                 self.error = None;
                 self.notice = None;
             }
-            Message::Escape => self.send_form = None,
+            Message::Escape => {
+                self.send_form = None;
+                self.delete_form = None;
+            }
+            Message::DeletePatient(message) => self.update_delete(message),
             Message::OpenSendInvoice(id) => self.open_send_invoice(id),
             Message::SendForm(SendMessage::Close) => self.send_form = None,
             Message::SendForm(SendMessage::Send) => return self.send_invoice(),
@@ -1084,6 +1094,7 @@ impl Osteo {
         self.closing = None;
         self.import = None;
         self.send_form = None;
+        self.delete_form = None;
         self.confirm_cancel = None;
         self.confirm_paid = None;
         // La taille de page est gardée, la page revient à 1.
@@ -1290,6 +1301,109 @@ impl Osteo {
         let path = self.dirs.documents.join(document::file_name(doc));
         std::fs::write(&path, &file.data).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    // ─────────────────── Suppression d'un patient (RGPD) ───────────────────
+
+    fn update_delete(&mut self, message: DeleteMessage) {
+        match message {
+            DeleteMessage::Open => {
+                let Some(patient) = self.selected_patient() else {
+                    return;
+                };
+                let (Some(id), family_name, display_name) =
+                    (patient.id, patient.family_name.clone(), patient.full_name())
+                else {
+                    return;
+                };
+                match self.db.deletion_summary(id) {
+                    Ok(summary) => {
+                        self.delete_form = Some(DeleteForm {
+                            patient_id: id,
+                            display_name,
+                            family_name,
+                            summary,
+                            typed: String::new(),
+                            error: None,
+                        })
+                    }
+                    Err(e) => self.error = Some(format!("Lecture du dossier impossible : {e}")),
+                }
+            }
+            DeleteMessage::Typed(typed) => {
+                if let Some(form) = &mut self.delete_form {
+                    form.typed = typed;
+                }
+            }
+            DeleteMessage::Close => self.delete_form = None,
+            DeleteMessage::Confirm => self.delete_patient(),
+        }
+    }
+
+    /// Supprime le patient de la fenêtre de confirmation : copie de sécurité,
+    /// puis suppression tout ou rien.
+    fn delete_patient(&mut self) {
+        let Some(form) = &self.delete_form else {
+            return;
+        };
+        if !form.can_confirm() {
+            return;
+        }
+        let id = form.patient_id;
+        // On abandonne ce qui est ouvert sur ce patient, sans l'enregistrer :
+        // ses données vont être effacées (exception voulue à la règle
+        // « save_editor avant de quitter », voir specs/010, plan.md).
+        if self.selected == Some(id) {
+            self.editor = None;
+            self.closing = None;
+            self.history_form = None;
+            self.document_form = None;
+            self.confirm_delete_document = None;
+            self.consultations.clear();
+            self.documents.clear();
+        }
+        self.form = None;
+        self.confirm_cancel = None;
+        self.confirm_paid = None;
+
+        // Copie de sécurité d'abord : sans elle, on ne supprime rien.
+        let dir = self.backup_dir();
+        let safety = dir.join(backup::pre_deletion_file_name(Local::now().naive_local()));
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.db.backup_to(&safety).map_err(|e| e.to_string()))
+        {
+            if let Some(form) = &mut self.delete_form {
+                form.error = Some(format!(
+                    "Suppression annulée : la sauvegarde de sécurité a échoué ({e})"
+                ));
+            }
+            return;
+        }
+        match self.db.delete_patient(id, Local::now().naive_local()) {
+            Ok(kept) => {
+                self.delete_form = None;
+                self.reload_patients();
+                self.reload_invoices();
+                self.refresh_dashboard();
+                if self.selected == Some(id) {
+                    self.selected = None;
+                    if let Some(next) = self.patients.first().and_then(|p| p.id) {
+                        self.open_patient(next);
+                    }
+                }
+                self.notice = Some(if kept > 0 {
+                    "Patient supprimé. Ses factures sont conservées.".into()
+                } else {
+                    "Patient supprimé.".into()
+                });
+            }
+            Err(e) => {
+                if let Some(form) = &mut self.delete_form {
+                    form.error = Some(format!("Suppression impossible : {e}"));
+                }
+            }
+        }
     }
 
     fn reload_patients(&mut self) {
@@ -2727,19 +2841,35 @@ impl Osteo {
                 ui::auth::login_view(colors, form, &self.practitioners, &self.cabinets)
                     .map(Message::Auth)
             }
-            Screen::Main => match &self.send_form {
-                // La fenêtre d'envoi s'ouvre par-dessus la page, sur un voile.
-                Some(form) => iced::widget::stack![
-                    self.main_view(),
-                    iced::widget::opaque(
-                        container(ui::send_invoice::view(colors, form).map(Message::SendForm))
-                            .center(Length::Fill)
-                            .style(ui::style::backdrop(colors))
-                    ),
-                ]
-                .into(),
-                None => self.main_view(),
-            },
+            Screen::Main => {
+                // Les fenêtres (envoi, suppression) s'ouvrent par-dessus la
+                // page, sur un voile.
+                let modal: Option<Element<'_, Message>> = if let Some(form) = &self.send_form {
+                    Some(ui::send_invoice::view(colors, form).map(Message::SendForm))
+                } else {
+                    self.delete_form.as_ref().map(|form| {
+                        ui::delete_patient::view(
+                            colors,
+                            form,
+                            &self.practitioner_names,
+                            self.practitioner_id(),
+                        )
+                        .map(Message::DeletePatient)
+                    })
+                };
+                match modal {
+                    Some(modal) => iced::widget::stack![
+                        self.main_view(),
+                        iced::widget::opaque(
+                            container(modal)
+                                .center(Length::Fill)
+                                .style(ui::style::backdrop(colors))
+                        ),
+                    ]
+                    .into(),
+                    None => self.main_view(),
+                }
+            }
         };
 
         // Bandeau éventuel au-dessus du contenu : erreur en priorité, sinon
@@ -3767,6 +3897,172 @@ mod tests {
         let invoice = &app.invoices[0];
         assert_eq!(invoice.amount, Amount(5000));
         assert_eq!(invoice.snapshot.rate.as_deref(), Some("Be Good Fitness"));
+    }
+
+    // ─────────────── Suppression d'un patient (RGPD) ───────────────
+
+    /// Ouvre la fenêtre de suppression du patient affiché et recopie `typed`.
+    fn ask_delete(app: &mut Osteo, typed: &str) {
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Open));
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Typed(typed.into())));
+    }
+
+    fn selected_family_name(app: &Osteo) -> String {
+        app.selected_patient().unwrap().family_name.clone()
+    }
+
+    #[test]
+    fn suppression_demande_le_nom() {
+        let mut app = app();
+        let id = app.selected.unwrap();
+        let name = selected_family_name(&app);
+        let count = app.patients.len();
+
+        ask_delete(&mut app, "pas le bon nom");
+        assert!(app.delete_form.is_some(), "la fenêtre s'ouvre");
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
+        assert_eq!(app.patients.len(), count, "mauvais nom : rien n'est effacé");
+
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Close));
+        assert!(app.delete_form.is_none());
+        ask_delete(&mut app, &name);
+        let _ = app.update(Message::Escape);
+        assert!(app.delete_form.is_none(), "Échap ferme");
+        assert_eq!(app.patients.len(), count);
+
+        ask_delete(&mut app, &stats::fold(&name).to_uppercase());
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
+        assert!(app.delete_form.is_none());
+        assert_eq!(app.patients.len(), count - 1);
+        assert!(app.patients.iter().all(|p| p.id != Some(id)));
+        assert!(app.db.patients().unwrap().iter().all(|p| p.id != Some(id)));
+        assert_ne!(app.selected, Some(id), "un autre patient est affiché");
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn suppression_garde_les_factures() {
+        let mut app = app();
+        configure(&mut app);
+        bill_new_consultation(&mut app);
+        bill_new_consultation(&mut app);
+        // Une troisième, non réglée.
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::PaidToggled(false)));
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        let first = app.invoices.iter().map(|i| i.id.unwrap()).min().unwrap();
+        let _ = app.update(Message::ConfirmCancelInvoice(first));
+        assert_eq!(app.invoices.len(), 4, "3 factures et 1 avoir");
+
+        let render = |app: &Osteo, i: &Invoice| {
+            pdf::render(i, None, &app.visuals(&i.snapshot.issuer)).unwrap()
+        };
+        let before: Vec<(String, Amount, String, Vec<u8>)> = app
+            .invoices
+            .iter()
+            .map(|i| (i.number(), i.amount, i.patient_name(), render(&app, i)))
+            .collect();
+        app.refresh_dashboard();
+        let revenue = app.dashboard.stats.revenue;
+        let consultations = app.dashboard.stats.consultations;
+        let name = selected_family_name(&app);
+
+        ask_delete(&mut app, &name);
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
+        assert!(
+            app.delete_form.is_none(),
+            "{:?}",
+            app.delete_form.as_ref().map(|f| &f.error)
+        );
+
+        let after: Vec<(String, Amount, String, Vec<u8>)> = app
+            .invoices
+            .iter()
+            .map(|i| (i.number(), i.amount, i.patient_name(), render(&app, i)))
+            .collect();
+        assert_eq!(after, before, "factures, noms figés et PDF identiques");
+        assert_eq!(
+            app.dashboard.stats.revenue, revenue,
+            "chiffre d'affaires inchangé"
+        );
+        assert!(
+            app.dashboard.stats.consultations < consultations,
+            "ses séances sortent des statistiques"
+        );
+        let csv = invoicing::csv::to_csv(
+            &app.invoices.iter().collect::<Vec<_>>(),
+            &app.invoices,
+            false,
+        );
+        assert!(csv.contains(&name), "l'export garde le nom figé");
+
+        // Encaisser et annuler restent possibles.
+        let unpaid = app
+            .invoices
+            .iter()
+            .find(|i| invoicing::is_unpaid(i))
+            .and_then(|i| i.id)
+            .unwrap();
+        let _ = app.update(Message::AskInvoicePayment(unpaid));
+        let _ = app.update(Message::MarkInvoicePaid(unpaid, PaymentMethod::Cash));
+        assert!(app.invoice(unpaid).unwrap().paid_on.is_some());
+        let _ = app.update(Message::ConfirmCancelInvoice(unpaid));
+        assert_eq!(app.invoices.len(), 5, "un avoir de plus");
+    }
+
+    #[test]
+    fn suppression_fait_une_copie_de_securite() {
+        let mut app = app();
+        let name = selected_family_name(&app);
+        let count = app.patients.len();
+        ask_delete(&mut app, &name);
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
+        let copies = std::fs::read_dir(&app.dirs.backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("avant-suppression-")
+            })
+            .count();
+        assert_eq!(copies, 1);
+
+        // Dossier des sauvegardes impossible à créer : rien n'est supprimé.
+        std::fs::remove_dir_all(&app.dirs.backups).unwrap();
+        std::fs::write(&app.dirs.backups, "un fichier, pas un dossier").unwrap();
+        let name = selected_family_name(&app);
+        ask_delete(&mut app, &name);
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
+        let error = app
+            .delete_form
+            .as_ref()
+            .and_then(|f| f.error.clone())
+            .unwrap();
+        assert!(error.starts_with("Suppression annulée"), "{error}");
+        assert_eq!(
+            app.patients.len(),
+            count - 1,
+            "le second patient est toujours là"
+        );
+        std::fs::remove_file(&app.dirs.backups).unwrap();
+    }
+
+    #[test]
+    fn suppression_abandonne_la_consultation_ouverte() {
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "non enregistré");
+        let _ = app.update(Message::EditHistory);
+        assert!(app.history_form.is_some());
+        let name = selected_family_name(&app);
+        ask_delete(&mut app, &name);
+        let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.history_form.is_none());
+        assert!(app.closing.is_none());
+        assert!(app.document_form.is_none());
     }
 
     // ─────────────── Clôture : facturée ou non, mode édition ───────────────

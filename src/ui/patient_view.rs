@@ -198,12 +198,21 @@ fn header<'a>(c: &'static Colors, p: &'a Patient, current: Tab) -> Element<'a, M
             .style(style::danger_banner(c)),
         );
     }
-    let actions = actions.push(
-        button(text("Modifier").font(SEMIBOLD))
-            .padding([8, 14])
-            .style(style::secondary_button(c))
-            .on_press(Message::EditPatient),
-    );
+    let actions = actions
+        .push(
+            button(text("Modifier").font(SEMIBOLD))
+                .padding([8, 14])
+                .style(style::secondary_button(c))
+                .on_press(Message::EditPatient),
+        )
+        .push(
+            button(text("Supprimer le patient…").font(SEMIBOLD))
+                .padding([8, 14])
+                .style(style::alert_button(c, false))
+                .on_press(Message::DeletePatient(
+                    crate::ui::delete_patient::DeleteMessage::Open,
+                )),
+        );
 
     let tabs = Row::with_children(Tab::ALL.into_iter().map(|tab| {
         let active = tab == current;
