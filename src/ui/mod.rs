@@ -26,6 +26,7 @@ pub mod send_invoice;
 pub mod settings_view;
 pub mod sidebar;
 pub mod style;
+pub mod toast;
 
 use iced::widget::{column, container, text};
 use iced::{Element, Length};

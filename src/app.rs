@@ -14,11 +14,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
-use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use iced::widget::{container, row, space};
+use iced::{Element, Length, Subscription, Task, Theme};
 
 use crate::backup;
 use crate::db::{self, BackupInfo, Db, NewInvoice};
@@ -59,6 +59,7 @@ use crate::ui::settings_view::{
     BackupStatus, CabinetEditor, SettingsData, SettingsForm, SettingsMessage,
 };
 use crate::ui::sidebar::UserBlock;
+use crate::ui::toast::{ToastKind, Toasts};
 
 /// Délai entre deux enregistrements automatiques d'une consultation.
 const AUTOSAVE_EVERY: Duration = Duration::from_secs(2);
@@ -176,7 +177,10 @@ pub enum Message {
     ImportAnalyzed(Result<Arc<ImportPlan>, String>),
     ImportReportSaveTo(Option<PathBuf>),
     LoadDemo,
-    DismissError,
+    /// Croix d'une notification.
+    DismissToast(u64),
+    /// Minuterie des notifications : retire les informations expirées.
+    ToastTick(Instant),
     /// L'utilisateur ferme la fenêtre.
     CloseRequested,
     /// Tab / Maj+Tab : champ de saisie suivant ou précédent.
@@ -325,10 +329,9 @@ pub struct Osteo {
     retired_owners: Vec<(i64, String)>,
     /// État d'envoi par e-mail des factures du praticien connecté.
     email_statuses: HashMap<i64, EmailStatus>,
-    /// Erreur à afficher dans un bandeau (ex. : écriture en base impossible).
-    error: Option<String>,
-    /// Information à afficher dans un bandeau (ex. : facture émise).
-    notice: Option<String>,
+    /// Notifications affichées en haut à droite (informations et erreurs).
+    /// On n'y ajoute que par `notify` et `notify_error`.
+    toasts: Toasts,
 }
 
 impl Osteo {
@@ -422,8 +425,7 @@ impl Osteo {
             owner_invoices: Vec::new(),
             retired_owners: Vec::new(),
             email_statuses: HashMap::new(),
-            error: None,
-            notice: None,
+            toasts: Toasts::default(),
         };
         app.reload_people();
         app.reload_patients();
@@ -435,7 +437,7 @@ impl Osteo {
             && backup::is_due(app.last_backup, Local::now().naive_local())
             && let Err(e) = app.auto_backup()
         {
-            app.error = Some(format!("Sauvegarde automatique impossible : {e}"));
+            app.notify_error(format!("Sauvegarde automatique impossible : {e}"));
         }
         app.show_login();
         app
@@ -454,14 +456,21 @@ impl Osteo {
         };
         let close = iced::window::close_requests().map(|_| Message::CloseRequested);
         let tab = iced::event::listen_with(ui::focus::key_to_message);
-        Subscription::batch([autosave, close, tab])
+        // La minuterie des notifications ne tourne que s'il y a une
+        // information à faire disparaître (les erreurs restent).
+        let toasts = if self.toasts.has_expiring() {
+            iced::time::every(ui::toast::TOAST_TICK).map(Message::ToastTick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([autosave, close, tab, toasts])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         // Les droits d'abord : un message refusé ne change rien d'autre que le
-        // bandeau d'erreur (les boutons sont masqués, mais on ne s'y fie pas).
+        // message d'erreur (les boutons sont masqués, mais on ne s'y fie pas).
         if let Some(refusal) = self.refusal(&message) {
-            self.error = Some(refusal.into());
+            self.notify_error(refusal.into());
             return Task::none();
         }
         match message {
@@ -601,7 +610,7 @@ impl Osteo {
                                 Local::now().date_naive(),
                             ));
                         }
-                        Err(e) => self.error = Some(format!("« {name} » refusé : {e}.")),
+                        Err(e) => self.notify_error(format!("« {name} » refusé : {e}.")),
                     }
                 }
             }
@@ -627,7 +636,7 @@ impl Osteo {
                     self.document_form = None;
                 }
                 if let Err(e) = self.db.delete_document(id) {
-                    self.error = Some(format!("Suppression impossible : {e}"));
+                    self.notify_error(format!("Suppression impossible : {e}"));
                 }
                 self.reload_documents();
             }
@@ -677,15 +686,13 @@ impl Osteo {
                     path.set_extension(backup::EXTENSION);
                 }
                 match self.db.backup_to(&path) {
-                    Ok(()) => {
-                        self.notice = Some(format!("Sauvegarde exportée : {}", path.display()))
-                    }
-                    Err(e) => self.error = Some(format!("Export impossible : {e}")),
+                    Ok(()) => self.notify(format!("Sauvegarde exportée : {}", path.display())),
+                    Err(e) => self.notify_error(format!("Export impossible : {e}")),
                 }
             }
             Message::RestoreChosen(Some(path)) => match db::inspect_backup(&path) {
                 Ok(info) => self.restore_candidate = Some((path, info)),
-                Err(e) => self.error = Some(format!("Restauration impossible : {e}")),
+                Err(e) => self.notify_error(format!("Restauration impossible : {e}")),
             },
             Message::BackupDirChosen(Some(dir)) => {
                 if let Some(form) = &mut self.settings_form {
@@ -696,7 +703,7 @@ impl Osteo {
             }
             Message::ImageChosen(slot, Some(path)) => match self.import_image(&path) {
                 Ok(id) => self.set_image(slot, Some(id)),
-                Err(e) => self.error = Some(format!("{} : {e}", slot.label())),
+                Err(e) => self.notify_error(format!("{} : {e}", slot.label())),
             },
 
             Message::Import(message) => return self.update_import(message),
@@ -723,10 +730,9 @@ impl Osteo {
                 if let Some(ImportScreen::Done(report)) = &self.import {
                     match std::fs::write(&path, report.to_text()) {
                         Ok(()) => {
-                            self.notice =
-                                Some(format!("Compte rendu enregistré : {}", path.display()))
+                            self.notify(format!("Compte rendu enregistré : {}", path.display()))
                         }
-                        Err(e) => self.error = Some(format!("Enregistrement impossible : {e}")),
+                        Err(e) => self.notify_error(format!("Enregistrement impossible : {e}")),
                     }
                 }
             }
@@ -783,7 +789,7 @@ impl Osteo {
                     .apply(self.page_invoices())
                     .is_empty()
                 {
-                    self.notice = Some("Aucune facture à exporter sur cette période.".into());
+                    self.notify("Aucune facture à exporter sur cette période.".into());
                     return Task::none();
                 }
                 let suffix = if anonymized { " anonymisé" } else { "" };
@@ -811,7 +817,7 @@ impl Osteo {
                 self.confirm_paid = None;
                 let today = Local::now().date_naive();
                 if let Err(e) = self.db.set_payment(id, method, Some(today)) {
-                    self.error = Some(format!("Enregistrement du règlement impossible : {e}"));
+                    self.notify_error(format!("Enregistrement du règlement impossible : {e}"));
                 }
                 self.reload_invoices();
             }
@@ -828,17 +834,15 @@ impl Osteo {
 
             Message::LoadDemo => {
                 if let Err(e) = self.db.insert_demo_patients() {
-                    self.error = Some(format!("Chargement impossible : {e}"));
+                    self.notify_error(format!("Chargement impossible : {e}"));
                 }
                 self.reload_patients();
                 if let Some(id) = self.patients.first().and_then(|p| p.id) {
                     self.open_patient(id);
                 }
             }
-            Message::DismissError => {
-                self.error = None;
-                self.notice = None;
-            }
+            Message::DismissToast(id) => self.toasts.dismiss(id),
+            Message::ToastTick(now) => self.toasts.expire(now),
             Message::Escape => {
                 self.send_form = None;
                 self.delete_form = None;
@@ -909,7 +913,7 @@ impl Osteo {
                 }
             }
             (Err(e), _) | (_, Err(e)) => {
-                self.error = Some(format!("Lecture des praticiens impossible : {e}"))
+                self.notify_error(format!("Lecture des praticiens impossible : {e}"))
             }
         }
     }
@@ -1069,7 +1073,7 @@ impl Osteo {
         let practitioner = match self.db.practitioner(practitioner_id) {
             Ok(p) => p,
             Err(e) => {
-                self.error = Some(format!("Lecture du praticien impossible : {e}"));
+                self.notify_error(format!("Lecture du praticien impossible : {e}"));
                 return;
             }
         };
@@ -1084,7 +1088,7 @@ impl Osteo {
 
         self.settings.last_practitioner = Some(practitioner_id);
         if let Err(e) = self.db.save_settings(&self.settings) {
-            self.error = Some(format!("Enregistrement des paramètres impossible : {e}"));
+            self.notify_error(format!("Enregistrement des paramètres impossible : {e}"));
         }
 
         self.screen = Screen::Main;
@@ -1121,11 +1125,21 @@ impl Osteo {
         if self.siret_for(practitioner_id, cabinet_id).is_none()
             && let Err(e) = self.db.set_membership(practitioner_id, cabinet_id, "")
         {
-            self.error = Some(format!("Enregistrement impossible : {e}"));
+            self.notify_error(format!("Enregistrement impossible : {e}"));
         }
         if let Some(session) = &mut self.session {
             session.cabinet = Some(cabinet);
         }
+    }
+
+    /// Affiche une information, qui disparaîtra seule après quelques secondes.
+    fn notify(&mut self, text: String) {
+        self.toasts.push(ToastKind::Info, text, Instant::now());
+    }
+
+    /// Affiche une erreur, qui reste jusqu'à ce qu'on la ferme.
+    fn notify_error(&mut self, text: String) {
+        self.toasts.push(ToastKind::Error, text, Instant::now());
     }
 
     fn switch_cabinet(&mut self, cabinet_id: i64) {
@@ -1133,7 +1147,7 @@ impl Osteo {
         self.user_menu_open = false;
         self.enter_cabinet(cabinet_id);
         if let Some(cabinet) = self.session.as_ref().and_then(|s| s.cabinet.as_ref()) {
-            self.notice = Some(format!(
+            self.notify(format!(
                 "Vous travaillez maintenant au cabinet « {} ».",
                 cabinet.display_name()
             ));
@@ -1166,8 +1180,7 @@ impl Osteo {
         self.session = None;
         self.invoices.clear();
         self.user_menu_open = false;
-        self.error = None;
-        self.notice = None;
+        self.toasts.clear();
         self.reload_people();
         self.show_login();
     }
@@ -1288,7 +1301,7 @@ impl Osteo {
         };
         change(&mut session.practitioner.profile);
         if let Err(e) = self.db.update_practitioner(&session.practitioner) {
-            self.error = Some(format!("Enregistrement impossible : {e}"));
+            self.notify_error(format!("Enregistrement impossible : {e}"));
         }
         self.reload_people();
     }
@@ -1307,7 +1320,7 @@ impl Osteo {
         self.selected = Some(id);
         self.reload_documents();
         self.consultations = self.db.consultations_of(id).unwrap_or_else(|e| {
-            self.error = Some(format!("Lecture des consultations impossible : {e}"));
+            self.notify_error(format!("Lecture des consultations impossible : {e}"));
             Vec::new()
         });
         // On rouvre la consultation la plus récente, s'il y en a une.
@@ -1357,7 +1370,7 @@ impl Osteo {
                 self.history_form = None;
                 self.reload_patients();
             }
-            Err(e) => self.error = Some(format!("Enregistrement des antécédents impossible : {e}")),
+            Err(e) => self.notify_error(format!("Enregistrement des antécédents impossible : {e}")),
         }
     }
 
@@ -1369,7 +1382,7 @@ impl Osteo {
             return;
         };
         self.documents = self.db.documents(patient_id).unwrap_or_else(|e| {
-            self.error = Some(format!("Lecture des documents impossible : {e}"));
+            self.notify_error(format!("Lecture des documents impossible : {e}"));
             Vec::new()
         });
     }
@@ -1415,10 +1428,10 @@ impl Osteo {
         match self.write_document_copy(id) {
             Ok(path) => {
                 if let Err(e) = open::that_detached(&path) {
-                    self.error = Some(format!("Impossible d'ouvrir {} : {e}", path.display()));
+                    self.notify_error(format!("Impossible d'ouvrir {} : {e}", path.display()));
                 }
             }
-            Err(e) => self.error = Some(format!("Impossible d'ouvrir le document : {e}")),
+            Err(e) => self.notify_error(format!("Impossible d'ouvrir le document : {e}")),
         }
     }
 
@@ -1453,11 +1466,11 @@ impl Osteo {
         match message {
             AdminMessage::ToggleAdmin(id, admin) => match self.db.set_admin(id, admin) {
                 Ok(()) => self.after_admin_change(),
-                Err(e) => self.error = Some(db::describe(&e, "Changement impossible")),
+                Err(e) => self.notify_error(db::describe(&e, "Changement impossible")),
             },
             AdminMessage::AskRetire(id) => {
                 if id == me {
-                    self.error = Some(db::Refusal::SelfRetirement.message().into());
+                    self.notify_error(db::Refusal::SelfRetirement.message().into());
                     return;
                 }
                 match self.db.retirement_summary(id) {
@@ -1468,7 +1481,7 @@ impl Osteo {
                             error: None,
                         })
                     }
-                    Err(e) => self.error = Some(format!("Lecture du praticien impossible : {e}")),
+                    Err(e) => self.notify_error(format!("Lecture du praticien impossible : {e}")),
                 }
             }
             AdminMessage::Reinstate(id) => match self.db.reinstate_practitioner(id) {
@@ -1479,17 +1492,17 @@ impl Osteo {
                         .get(&id)
                         .cloned()
                         .unwrap_or_default();
-                    self.notice = Some(format!("{name} peut de nouveau se connecter."));
+                    self.notify(format!("{name} peut de nouveau se connecter."));
                 }
-                Err(e) => self.error = Some(format!("Réintégration impossible : {e}")),
+                Err(e) => self.notify_error(format!("Réintégration impossible : {e}")),
             },
             AdminMessage::AskDeleteCabinet(id) => {
                 if Some(id) == current_cabinet {
-                    self.error = Some(db::Refusal::CabinetInUse.message().into());
+                    self.notify_error(db::Refusal::CabinetInUse.message().into());
                     return;
                 }
                 if !self.active_cabinets().any(|c| c.id != Some(id)) {
-                    self.error = Some(db::Refusal::LastCabinet.message().into());
+                    self.notify_error(db::Refusal::LastCabinet.message().into());
                     return;
                 }
                 match self.db.cabinet_summary(id) {
@@ -1500,15 +1513,15 @@ impl Osteo {
                             error: None,
                         })
                     }
-                    Err(e) => self.error = Some(format!("Lecture du cabinet impossible : {e}")),
+                    Err(e) => self.notify_error(format!("Lecture du cabinet impossible : {e}")),
                 }
             }
             AdminMessage::RestoreCabinet(id) => match self.db.restore_cabinet(id) {
                 Ok(()) => {
                     self.after_admin_change();
-                    self.notice = Some("Cabinet rétabli.".into());
+                    self.notify("Cabinet rétabli.".into());
                 }
-                Err(e) => self.error = Some(format!("Rétablissement impossible : {e}")),
+                Err(e) => self.notify_error(format!("Rétablissement impossible : {e}")),
             },
             AdminMessage::Abort => self.admin_form = None,
             AdminMessage::Confirm => self.confirm_admin(me, current_cabinet),
@@ -1571,7 +1584,7 @@ impl Osteo {
                     form.cabinet = None;
                 }
                 self.after_admin_change();
-                self.notice = Some(notice);
+                self.notify(notice);
             }
             Err(e) => self.set_admin_error(db::describe(&e, "Action impossible")),
         }
@@ -1625,7 +1638,7 @@ impl Osteo {
                             error: None,
                         })
                     }
-                    Err(e) => self.error = Some(format!("Lecture du dossier impossible : {e}")),
+                    Err(e) => self.notify_error(format!("Lecture du dossier impossible : {e}")),
                 }
             }
             DeleteMessage::Typed(typed) => {
@@ -1690,7 +1703,7 @@ impl Osteo {
                         self.open_patient(next);
                     }
                 }
-                self.notice = Some(if kept > 0 {
+                self.notify(if kept > 0 {
                     "Patient supprimé. Ses factures sont conservées.".into()
                 } else {
                     "Patient supprimé.".into()
@@ -1707,7 +1720,7 @@ impl Osteo {
     fn reload_patients(&mut self) {
         match self.db.patients() {
             Ok(patients) => self.patients = patients,
-            Err(e) => self.error = Some(format!("Lecture des patients impossible : {e}")),
+            Err(e) => self.notify_error(format!("Lecture des patients impossible : {e}")),
         }
         self.reload_last_visits();
     }
@@ -1753,7 +1766,7 @@ impl Osteo {
                 self.editor = Some(ConsultationEditor::open(consultation));
                 self.reload_last_visits();
             }
-            Err(e) => self.error = Some(format!("Création de la consultation impossible : {e}")),
+            Err(e) => self.notify_error(format!("Création de la consultation impossible : {e}")),
         }
     }
 
@@ -1793,11 +1806,9 @@ impl Osteo {
                     *slot = consultation;
                 }
             }
-            Err(e) => {
-                self.error = Some(format!(
-                    "Enregistrement de la consultation impossible : {e}"
-                ))
-            }
+            Err(e) => self.notify_error(format!(
+                "Enregistrement de la consultation impossible : {e}"
+            )),
         }
     }
 
@@ -1855,7 +1866,7 @@ impl Osteo {
                 self.consultations.retain(|c| c.id != Some(id));
                 self.reload_last_visits();
             }
-            Err(e) => self.error = Some(format!("Suppression impossible : {e}")),
+            Err(e) => self.notify_error(format!("Suppression impossible : {e}")),
         }
     }
 
@@ -2001,7 +2012,7 @@ impl Osteo {
         };
         match self.db.visits_of(me) {
             Ok(visits) => self.visits = visits,
-            Err(e) => self.error = Some(format!("Lecture des consultations impossible : {e}")),
+            Err(e) => self.notify_error(format!("Lecture des consultations impossible : {e}")),
         }
         self.recompute_dashboard();
     }
@@ -2054,7 +2065,7 @@ impl Osteo {
                     None => Vec::new(),
                 };
             }
-            Err(e) => self.error = Some(format!("Lecture des factures impossible : {e}")),
+            Err(e) => self.notify_error(format!("Lecture des factures impossible : {e}")),
         }
         self.email_statuses = self.db.email_statuses(me).unwrap_or_default();
     }
@@ -2250,11 +2261,11 @@ impl Osteo {
                 let cancels = self.invoice(id).map(|i| i.number());
                 self.export_pdf(&credit_note, cancels, "Avoir");
             }
-            Err(e) => self.error = Some(format!("Annulation impossible : {e}")),
+            Err(e) => self.notify_error(format!("Annulation impossible : {e}")),
         }
     }
 
-    /// Écrit le PDF dans le dossier des factures et l'annonce dans le bandeau.
+    /// Écrit le PDF dans le dossier des factures et l'annonce par une notification.
     fn export_pdf(
         &mut self,
         invoice: &Invoice,
@@ -2265,7 +2276,7 @@ impl Osteo {
         let visuals = self.visuals(&invoice.snapshot.issuer);
         match pdf::export(invoice, cancels, &visuals, &self.dirs.invoices) {
             Ok(path) => {
-                self.notice = Some(format!(
+                self.notify(format!(
                     "{what} {} émis(e) · {}",
                     invoice.number(),
                     path.display()
@@ -2273,7 +2284,7 @@ impl Osteo {
                 Some(path)
             }
             Err(e) => {
-                self.error = Some(format!(
+                self.notify_error(format!(
                     "{what} {} émis(e), mais le PDF n'a pas pu être créé : {e}",
                     invoice.number()
                 ));
@@ -2296,10 +2307,10 @@ impl Osteo {
         match pdf::export(&invoice, cancels, &visuals, &self.dirs.invoices) {
             Ok(path) => {
                 if let Err(e) = open::that_detached(&path) {
-                    self.error = Some(format!("Impossible d'ouvrir {} : {e}", path.display()));
+                    self.notify_error(format!("Impossible d'ouvrir {} : {e}", path.display()));
                 }
             }
-            Err(e) => self.error = Some(format!("PDF impossible : {e}")),
+            Err(e) => self.notify_error(format!("PDF impossible : {e}")),
         }
     }
 
@@ -2339,11 +2350,13 @@ impl Osteo {
                 match pdf::preview(&issuer, &rate, &visuals) {
                     Ok(path) => {
                         if let Err(e) = open::that_detached(&path) {
-                            self.error =
-                                Some(format!("Impossible d'ouvrir {} : {e}", path.display()));
+                            self.notify_error(format!(
+                                "Impossible d'ouvrir {} : {e}",
+                                path.display()
+                            ));
                         }
                     }
-                    Err(e) => self.error = Some(format!("Aperçu impossible : {e}")),
+                    Err(e) => self.notify_error(format!("Aperçu impossible : {e}")),
                 }
             }
             other => {
@@ -2487,10 +2500,8 @@ impl Osteo {
             SettingsMessage::AddPractitioner => self.add_practitioner(),
             SettingsMessage::SaveBackupSettings => self.save_backup_settings(),
             SettingsMessage::BackupNow => match self.auto_backup() {
-                Ok(path) => {
-                    self.notice = Some(format!("Sauvegarde enregistrée : {}", path.display()))
-                }
-                Err(e) => self.error = Some(format!("Sauvegarde impossible : {e}")),
+                Ok(path) => self.notify(format!("Sauvegarde enregistrée : {}", path.display())),
+                Err(e) => self.notify_error(format!("Sauvegarde impossible : {e}")),
             },
             SettingsMessage::ExportBackup => {
                 let dialog = rfd::AsyncFileDialog::new()
@@ -2520,18 +2531,16 @@ impl Osteo {
             }
             SettingsMessage::StartImport => match self.db.is_empty_for_import() {
                 Ok(true) => self.import = Some(ImportScreen::ChooseSource),
-                Ok(false) => {
-                    self.error = Some(
-                        "L'import n'est possible que dans un Osteo sans patient ni facture.".into(),
-                    )
-                }
-                Err(e) => self.error = Some(format!("Lecture de la base impossible : {e}")),
+                Ok(false) => self.notify_error(
+                    "L'import n'est possible que dans un Osteo sans patient ni facture.".into(),
+                ),
+                Err(e) => self.notify_error(format!("Lecture de la base impossible : {e}")),
             },
             SettingsMessage::OpenBackupDir => {
                 let dir = self.backup_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 if let Err(e) = open::that_detached(&dir) {
-                    self.error = Some(format!("Impossible d'ouvrir {} : {e}", dir.display()));
+                    self.notify_error(format!("Impossible d'ouvrir {} : {e}", dir.display()));
                 }
             }
             SettingsMessage::ConfirmRestore => self.restore(),
@@ -2562,7 +2571,7 @@ impl Osteo {
         // Un non-administrateur n'enregistre que son SIRET, et ne crée rien.
         let is_admin = self.is_admin();
         if !is_admin && cabinet.id.is_none() {
-            self.error = Some("Réservé à l'administrateur.".into());
+            self.notify_error("Réservé à l'administrateur.".into());
             return;
         }
         let saved = (|| -> db::Result<i64> {
@@ -2590,7 +2599,7 @@ impl Osteo {
                 {
                     session.cabinet = self.cabinets.iter().find(|c| c.id == Some(id)).cloned();
                 }
-                self.notice = Some("Cabinet enregistré.".into());
+                self.notify("Cabinet enregistré.".into());
             }
             Err(e) => {
                 if let Some(editor) = self.settings_form.as_mut().and_then(|f| f.cabinet.as_mut()) {
@@ -2639,7 +2648,7 @@ impl Osteo {
                 }
                 self.refresh_backup_status(); // le dossier a pu changer
             }
-            Err(e) => self.error = Some(format!("Enregistrement impossible : {e}")),
+            Err(e) => self.notify_error(format!("Enregistrement impossible : {e}")),
         }
     }
 
@@ -2683,7 +2692,7 @@ impl Osteo {
             .backup_dir()
             .join(backup::safety_file_name(Local::now().naive_local()));
         if let Err(e) = self.db.backup_to(&safety) {
-            self.error = Some(format!(
+            self.notify_error(format!(
                 "Restauration annulée : la copie de sécurité a échoué ({e})"
             ));
             return;
@@ -2699,13 +2708,13 @@ impl Osteo {
                 self.refresh_backup_status();
                 // Les praticiens ont pu changer : on se reconnecte.
                 self.lock();
-                self.notice = Some(format!(
+                self.notify(format!(
                     "Données restaurées depuis {}. Copie de sécurité des données précédentes : {}",
                     path.display(),
                     safety.display()
                 ));
             }
-            Err(e) => self.error = Some(format!("Restauration impossible : {e}")),
+            Err(e) => self.notify_error(format!("Restauration impossible : {e}")),
         }
     }
 
@@ -2859,7 +2868,7 @@ impl Osteo {
             return;
         };
         if let Err(e) = self.secrets.delete(&settings.secret_key()) {
-            self.error = Some(e.to_string());
+            self.notify_error(e.to_string());
         }
         self.change_profile(|p| p.mail = mail::MailSettings::default());
         if let (Some(form), Some(session)) = (&mut self.profile_form, &self.session) {
@@ -2878,7 +2887,7 @@ impl Osteo {
             return;
         };
         if !settings.is_configured() {
-            self.error = Some(MailError::NotConfigured.to_string());
+            self.notify_error(MailError::NotConfigured.to_string());
             return;
         }
         // L'adresse actuelle du patient, à défaut celle figée sur la facture.
@@ -3002,7 +3011,7 @@ impl Osteo {
                 .unwrap_or_default(),
         };
         if let Err(e) = self.db.insert_invoice_email(&attempt) {
-            self.error = Some(format!("Enregistrement de l'envoi impossible : {e}"));
+            self.notify_error(format!("Enregistrement de l'envoi impossible : {e}"));
         }
         self.email_statuses = self.db.email_statuses(practitioner_id).unwrap_or_default();
         match result {
@@ -3015,12 +3024,12 @@ impl Osteo {
                     && let Some(settings) = self.practitioner().map(|p| p.profile.mail.clone())
                     && let Err(e) = self.secrets.set(&settings.secret_key(), &form.password)
                 {
-                    self.error = Some(e.to_string());
+                    self.notify_error(e.to_string());
                 }
                 if form.save_address && form.address_changed() {
                     self.save_patient_email(invoice_id, recipient.trim());
                 }
-                self.notice = Some(format!("Facture envoyée à {recipient}."));
+                self.notify(format!("Facture envoyée à {recipient}."));
             }
             Err(e) => {
                 let history = self
@@ -3051,7 +3060,7 @@ impl Osteo {
         patient.email = email.to_string();
         match self.db.update_patient(&patient) {
             Ok(()) => self.reload_patients(),
-            Err(e) => self.error = Some(format!("Enregistrement de l'adresse impossible : {e}")),
+            Err(e) => self.notify_error(format!("Enregistrement de l'adresse impossible : {e}")),
         }
     }
 
@@ -3068,10 +3077,10 @@ impl Osteo {
         let tmp = path.with_extension("csv.tmp");
         let result = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &path));
         match result {
-            Ok(()) => self.notice = Some(format!("Export enregistré : {}", path.display())),
+            Ok(()) => self.notify(format!("Export enregistré : {}", path.display())),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                self.error = Some(format!("Export impossible : {e}"));
+                self.notify_error(format!("Export impossible : {e}"));
             }
         }
     }
@@ -3168,7 +3177,7 @@ impl Osteo {
                 // L'historique importé ne doit pas apparaître « à facturer ».
                 self.settings.imported_at = Some(Local::now().naive_local());
                 if let Err(e) = self.db.save_settings(&self.settings) {
-                    self.error = Some(format!("Enregistrement des paramètres impossible : {e}"));
+                    self.notify_error(format!("Enregistrement des paramètres impossible : {e}"));
                 }
                 self.reload_people();
                 // Le profil du praticien connecté a pu changer (reprise de
@@ -3230,33 +3239,13 @@ impl Osteo {
             }
         };
 
-        // Bandeau éventuel au-dessus du contenu : erreur en priorité, sinon
-        // information.
-        let banner = match (&self.error, &self.notice) {
-            (Some(error), _) => Some((error, colors.danger, colors.danger_soft)),
-            (None, Some(notice)) => Some((notice, colors.accent_text, colors.accent_soft)),
-            (None, None) => None,
-        };
-        match banner {
-            Some((message, fg, bg)) => column![
-                container(
-                    row![
-                        text(message.as_str()).color(fg),
-                        space::horizontal(),
-                        button(text("Fermer"))
-                            .style(ui::style::secondary_button(colors))
-                            .on_press(Message::DismissError),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 16])
-                .width(Length::Fill)
-                .style(ui::style::filled(bg)),
-                screen,
-            ]
-            .into(),
-            None => screen,
-        }
+        // Les notifications flottent en haut à droite, par-dessus tout
+        // (fenêtres comprises), sans rien décaler.
+        iced::widget::stack![
+            screen,
+            ui::toast::view(colors, &self.toasts, Message::DismissToast),
+        ]
+        .into()
     }
 
     fn main_view(&self) -> Element<'_, Message> {
@@ -3482,6 +3471,27 @@ mod tests {
 
     const PASSWORD: &str = "motdepasse";
 
+    impl Osteo {
+        /// Texte de l'erreur affichée la plus récente.
+        fn error(&self) -> Option<&str> {
+            self.latest_toast(ToastKind::Error)
+        }
+
+        /// Texte de l'information affichée la plus récente.
+        fn notice(&self) -> Option<&str> {
+            self.latest_toast(ToastKind::Info)
+        }
+
+        fn latest_toast(&self, kind: ToastKind) -> Option<&str> {
+            self.toasts
+                .items()
+                .iter()
+                .rev()
+                .find(|t| t.kind == kind)
+                .map(|t| t.text.as_str())
+        }
+    }
+
     /// Des dossiers temporaires vides, propres à chaque test.
     fn test_dirs() -> Dirs {
         let base = std::env::temp_dir().join(format!(
@@ -3689,7 +3699,7 @@ mod tests {
             )));
         }
         let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
-        assert_eq!(app.cabinets.len(), 2, "{:?}", app.error);
+        assert_eq!(app.cabinets.len(), 2, "{:?}", app.error());
         let second = app.cabinets[1].id.unwrap();
 
         // On change de cabinet : la consultation et la facture suivent.
@@ -4133,7 +4143,7 @@ mod tests {
         configure(&mut app);
         bill_new_consultation(&mut app);
 
-        assert_eq!(app.invoices.len(), 1, "{:?}", app.error);
+        assert_eq!(app.invoices.len(), 1, "{:?}", app.error());
         let invoice = &app.invoices[0];
         assert_eq!(
             invoice.amount,
@@ -4298,7 +4308,7 @@ mod tests {
         assert!(app.patients.iter().all(|p| p.id != Some(id)));
         assert!(app.db.patients().unwrap().iter().all(|p| p.id != Some(id)));
         assert_ne!(app.selected, Some(id), "un autre patient est affiché");
-        assert!(app.notice.is_some());
+        assert!(app.notice().is_some());
     }
 
     #[test]
@@ -4420,7 +4430,7 @@ mod tests {
         let name = selected_family_name(&app);
         ask_delete(&mut app, &name);
         let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
-        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.error().is_none(), "{:?}", app.error());
         assert!(app.history_form.is_none());
         assert!(app.closing.is_none());
         assert!(app.document_form.is_none());
@@ -4668,7 +4678,7 @@ mod tests {
         let first = image_file(&app, "tampon.png", TINY_PNG);
         let _ = app.update(Message::ImageChosen(Slot::Stamp, Some(first)));
         let old_stamp = app.practitioner().unwrap().profile.stamp_image;
-        assert!(old_stamp.is_some(), "{:?}", app.error);
+        assert!(old_stamp.is_some(), "{:?}", app.error());
         assert!(matches!(app.stamp_preview, Some(ImagePreview::Picture(_))));
         bill_new_consultation(&mut app);
         assert_eq!(app.invoices[0].snapshot.issuer.stamp_image, old_stamp);
@@ -4692,7 +4702,7 @@ mod tests {
                 .signature_image
                 .is_none()
         );
-        assert!(app.error.as_deref().unwrap_or("").contains("Signature"));
+        assert!(app.error().unwrap_or("").contains("Signature"));
     }
 
     // ───────────────────── Sauvegardes ─────────────────────
@@ -4732,7 +4742,7 @@ mod tests {
         let file = app.dirs.backups.join("export-manuel");
         let _ = app.update(Message::ExportTo(Some(file.clone())));
         let file = file.with_extension(backup::EXTENSION);
-        assert!(file.exists(), "{:?}", app.error);
+        assert!(file.exists(), "{:?}", app.error());
         let count = app.patients.len();
 
         let _ = app.update(Message::NewPatient);
@@ -4748,9 +4758,9 @@ mod tests {
 
         let _ = app.update(Message::Navigate(Page::Settings));
         let _ = app.update(Message::RestoreChosen(Some(file)));
-        assert!(app.restore_candidate.is_some(), "{:?}", app.error);
+        assert!(app.restore_candidate.is_some(), "{:?}", app.error());
         let _ = app.update(Message::Settings(SettingsMessage::ConfirmRestore));
-        assert_eq!(app.patients.len(), count, "{:?}", app.error);
+        assert_eq!(app.patients.len(), count, "{:?}", app.error());
         assert!(
             matches!(app.screen, Screen::Login(_)),
             "reconnexion après restauration"
@@ -4769,12 +4779,7 @@ mod tests {
         .unwrap();
         let _ = app.update(Message::RestoreChosen(Some(file)));
         assert!(app.restore_candidate.is_none());
-        assert!(
-            app.error
-                .as_deref()
-                .unwrap_or("")
-                .contains("pas une sauvegarde")
-        );
+        assert!(app.error().unwrap_or("").contains("pas une sauvegarde"));
     }
 
     // ─────────────────────── Documents du patient ───────────────────────
@@ -4836,8 +4841,7 @@ mod tests {
         ))));
         assert!(app.document_form.is_none());
         assert!(
-            app.error
-                .as_deref()
+            app.error()
                 .is_some_and(|e| e.contains("format non reconnu"))
         );
 
@@ -4845,12 +4849,12 @@ mod tests {
         huge.resize(document::MAX_SIZE + 1, 0);
         let _ = app.update(Message::DocumentPicked(Some(("gros.pdf".into(), huge))));
         assert!(app.document_form.is_none());
-        assert!(app.error.as_deref().is_some_and(|e| e.contains("20 Mo")));
+        assert!(app.error().is_some_and(|e| e.contains("20 Mo")));
 
         // Dialogue fermé sans choisir : rien ne se passe.
-        app.error = None;
+        app.toasts.clear();
         let _ = app.update(Message::DocumentPicked(None));
-        assert!(app.document_form.is_none() && app.error.is_none());
+        assert!(app.document_form.is_none() && app.error().is_none());
         assert!(app.documents.is_empty());
     }
 
@@ -5059,8 +5063,7 @@ mod tests {
         let _ = app.update(Message::Settings(SettingsMessage::StartImport));
         assert!(app.import.is_none());
         assert!(
-            app.error
-                .as_deref()
+            app.error()
                 .is_some_and(|e| e.contains("sans patient ni facture"))
         );
     }
@@ -5385,8 +5388,7 @@ mod tests {
         assert_eq!(written, invoicing::csv::to_csv(&rows, &app.invoices, false));
         assert!(!dir.join("novembre.csv.tmp").exists());
         assert!(
-            app.notice
-                .as_deref()
+            app.notice()
                 .is_some_and(|n| n.contains("Export enregistré"))
         );
 
@@ -5399,11 +5401,11 @@ mod tests {
         assert!(anonymous.contains("Patient 001"));
 
         // Période vide : rien à exporter.
-        app.notice = None;
+        app.toasts.clear();
         let _ = app.update(Message::InvoicePeriodShift(-1));
         let _ = app.update(Message::ExportCsv { anonymized: false });
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice(),
             Some("Aucune facture à exporter sur cette période.")
         );
     }
@@ -5516,10 +5518,10 @@ mod tests {
         let _ = app.update(Message::OpenSendInvoice(id));
         assert!(app.send_form.is_none());
         assert_eq!(
-            app.error.as_deref(),
+            app.error(),
             Some("Connectez d'abord votre messagerie dans Mon profil.")
         );
-        app.error = None;
+        app.toasts.clear();
 
         connect_mail(&mut app);
         let _ = app.update(Message::Navigate(Page::Invoices));
@@ -5554,11 +5556,7 @@ mod tests {
         let visuals = app.visuals(&invoice.snapshot.issuer);
         assert_eq!(mail.pdf, pdf::render(&invoice, None, &visuals).unwrap());
         assert!(app.send_form.is_none());
-        assert!(
-            app.notice
-                .as_deref()
-                .is_some_and(|n| n.contains("lea@example.fr"))
-        );
+        assert!(app.notice().is_some_and(|n| n.contains("lea@example.fr")));
         // Adresse enregistrée dans la fiche du patient.
         let patient = app
             .patients
@@ -6211,7 +6209,7 @@ mod tests {
 
         fn retire(app: &mut Osteo, id: i64) {
             let _ = app.update(admin_msg(A::AskRetire(id)));
-            assert!(app.admin_form.is_some(), "{:?}", app.error);
+            assert!(app.admin_form.is_some(), "{:?}", app.error());
             let _ = app.update(Message::Admin(A::Confirm));
         }
 
@@ -6279,10 +6277,10 @@ mod tests {
                 Message::Admin(A::Confirm),
                 Message::InvoiceOwner(Some(me)),
             ] {
-                app.error = None;
+                app.toasts.clear();
                 let label = format!("{message:?}");
                 let _ = app.update(message);
-                assert_eq!(app.error.as_deref(), Some(RESERVED), "{label}");
+                assert_eq!(app.error(), Some(RESERVED), "{label}");
             }
             assert!(app.settings_form.as_ref().unwrap().cabinet.is_none());
             assert!(app.import.is_none() && app.restore_candidate.is_none());
@@ -6311,7 +6309,7 @@ mod tests {
                 "11122233300044".into(),
             )));
             let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
-            assert_eq!(app.error, None);
+            assert_eq!(app.error(), None);
             assert_eq!(
                 app.db.memberships_of(colleague).unwrap()[0].siret,
                 "11122233300044"
@@ -6356,7 +6354,7 @@ mod tests {
             let _ = app.update(admin_msg(A::AskRetire(me)));
             assert!(app.admin_form.is_none());
             assert_eq!(
-                app.error.as_deref(),
+                app.error(),
                 Some("Vous ne pouvez pas vous retirer vous-même.")
             );
 
@@ -6447,19 +6445,16 @@ mod tests {
             let mut app = app();
             let me = app.practitioner_id().unwrap();
             let _ = app.update(admin_msg(A::ToggleAdmin(me, false)));
-            assert_eq!(
-                app.error.as_deref(),
-                Some("Il faut au moins un administrateur.")
-            );
+            assert_eq!(app.error(), Some("Il faut au moins un administrateur."));
             assert!(app.is_admin());
 
             let other = add(&mut app, "Paul", "Leroy", false);
             let _ = app.update(admin_msg(A::ToggleAdmin(other, true)));
             let _ = app.update(admin_msg(A::ToggleAdmin(me, false)));
             assert!(!app.is_admin(), "effet immédiat");
-            app.error = None;
+            app.toasts.clear();
             let _ = app.update(Message::Settings(SettingsMessage::NewCabinet));
-            assert_eq!(app.error.as_deref(), Some(RESERVED));
+            assert_eq!(app.error(), Some(RESERVED));
         }
 
         /// Ajoute un second cabinet ; renvoie son identifiant.
@@ -6506,7 +6501,7 @@ mod tests {
             let _ = app.update(admin_msg(A::AskDeleteCabinet(first)));
             assert!(app.admin_form.is_none());
             assert_eq!(
-                app.error.as_deref(),
+                app.error(),
                 Some("Changez d'abord de cabinet : vous travaillez dans celui-ci.")
             );
         }
@@ -6598,7 +6593,7 @@ mod tests {
             assert_eq!(app.retired_owners.len(), 1);
 
             let _ = app.update(Message::InvoiceOwner(Some(colleague)));
-            assert_eq!(app.error, None);
+            assert_eq!(app.error(), None);
             let id = app.page_invoices()[0].id.unwrap();
             assert_eq!(app.page_invoices()[0].practitioner_id, colleague);
             assert_eq!(app.invoices, mine, "ses propres factures ne bougent pas");
@@ -6613,12 +6608,9 @@ mod tests {
             assert_eq!(paid.payment_method, PaymentMethod::Cash);
 
             let _ = app.update(Message::OpenSendInvoice(id));
-            assert_eq!(
-                app.error.as_deref(),
-                Some("Cette facture n'est pas la vôtre.")
-            );
+            assert_eq!(app.error(), Some("Cette facture n'est pas la vôtre."));
             assert!(app.send_form.is_none());
-            app.error = None;
+            app.toasts.clear();
 
             let _ = app.update(Message::ConfirmCancelInvoice(id));
             let credit = app
@@ -6646,7 +6638,7 @@ mod tests {
             // Un collègue actif n'est pas proposé.
             let other = add(&mut app, "Paul", "Leroy", false);
             let _ = app.update(Message::InvoiceOwner(Some(other)));
-            assert_eq!(app.error.as_deref(), Some(RESERVED));
+            assert_eq!(app.error(), Some(RESERVED));
         }
 
         #[test]
@@ -6664,9 +6656,9 @@ mod tests {
                 Message::ConfirmCancelInvoice(camille_invoice),
                 Message::OpenInvoicePdf(camille_invoice),
             ] {
-                app.error = None;
+                app.toasts.clear();
                 let _ = app.update(message);
-                assert!(app.error.is_some());
+                assert!(app.error().is_some());
             }
             assert_eq!(app.db.invoice(camille_invoice).unwrap(), before);
             assert_eq!(
@@ -6679,7 +6671,121 @@ mod tests {
                 0
             );
             let _ = app.update(Message::InvoiceOwner(Some(me)));
-            assert_eq!(app.error.as_deref(), Some(RESERVED));
+            assert_eq!(app.error(), Some(RESERVED));
+        }
+    }
+
+    // ─────────────── Notifications (specs/013-toast-notifications) ───────────────
+
+    mod notifications {
+        use super::*;
+        use crate::ui::admin::AdminMessage as A;
+
+        /// Ajoute un cabinet depuis les paramètres (information « Cabinet
+        /// enregistré. ») ; renvoie son identifiant.
+        fn add_cabinet(app: &mut Osteo) -> i64 {
+            let _ = app.update(Message::Navigate(Page::Settings));
+            let _ = app.update(Message::Settings(SettingsMessage::NewCabinet));
+            for (field, value) in [
+                (CabinetField::Name, "Second cabinet"),
+                (CabinetField::City, "Lyon"),
+                (CabinetField::Siret, "12345678900020"),
+            ] {
+                let _ = app.update(Message::Settings(SettingsMessage::CabinetChanged(
+                    field,
+                    value.into(),
+                )));
+            }
+            let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
+            app.cabinets
+                .last()
+                .and_then(|c| c.id)
+                .expect("cabinet ajouté")
+        }
+
+        /// Une action refusée : retirer son propre statut d'unique
+        /// administrateur.
+        fn fail(app: &mut Osteo) {
+            let me = app.practitioner_id().unwrap();
+            let _ = app.update(Message::Settings(SettingsMessage::Admin(A::ToggleAdmin(
+                me, false,
+            ))));
+        }
+
+        fn later(seconds: u64) -> Message {
+            Message::ToastTick(Instant::now() + Duration::from_secs(seconds))
+        }
+
+        #[test]
+        fn notification_information_disparait_seule() {
+            let mut app = app();
+            add_cabinet(&mut app);
+            assert_eq!(app.notice(), Some("Cabinet enregistré."));
+            assert!(app.toasts.has_expiring(), "la minuterie tourne");
+            let _ = app.update(later(4));
+            assert_eq!(app.notice(), Some("Cabinet enregistré."));
+            let _ = app.update(later(6));
+            assert_eq!(app.notice(), None);
+            assert!(!app.toasts.has_expiring(), "plus de minuterie");
+        }
+
+        #[test]
+        fn notification_fermee_par_sa_croix() {
+            let mut app = app();
+            add_cabinet(&mut app);
+            let id = app.toasts.items()[0].id;
+            let _ = app.update(Message::DismissToast(id));
+            assert!(app.toasts.is_empty());
+        }
+
+        #[test]
+        fn notification_erreur_reste_affichee() {
+            let mut app = app();
+            fail(&mut app);
+            let refused = Some("Il faut au moins un administrateur.");
+            assert_eq!(app.error(), refused);
+            assert!(
+                !app.toasts.has_expiring(),
+                "pas de minuterie pour une erreur"
+            );
+            let _ = app.update(later(3600));
+            assert_eq!(app.error(), refused);
+        }
+
+        #[test]
+        fn notification_les_messages_s_empilent() {
+            let mut app = app();
+            let second = add_cabinet(&mut app);
+            let _ = app.update(Message::SwitchCabinet(second));
+            fail(&mut app);
+            let texts: Vec<&str> = app.toasts.items().iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                [
+                    "Cabinet enregistré.",
+                    "Vous travaillez maintenant au cabinet « Second cabinet ».",
+                    "Il faut au moins un administrateur.",
+                ]
+            );
+            let _ = app.update(later(6));
+            assert_eq!(app.toasts.items().len(), 1, "seule l'erreur reste");
+        }
+
+        #[test]
+        fn notification_erreur_repetee_n_en_affiche_qu_une() {
+            let mut app = app();
+            fail(&mut app);
+            fail(&mut app);
+            assert_eq!(app.toasts.items().len(), 1);
+        }
+
+        #[test]
+        fn verrouiller_efface_les_notifications() {
+            let mut app = app();
+            add_cabinet(&mut app);
+            fail(&mut app);
+            let _ = app.update(Message::Lock);
+            assert!(app.toasts.is_empty());
         }
     }
 }

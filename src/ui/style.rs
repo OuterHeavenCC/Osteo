@@ -13,6 +13,7 @@ use iced::widget::{button, container, overlay, pick_list, text_editor, text_inpu
 use iced::{Border, Color, Shadow, Theme, Vector};
 
 use crate::theme::Colors;
+use crate::ui::toast::ToastKind;
 
 // ───────────────────────────── Briques ─────────────────────────────
 
@@ -237,6 +238,43 @@ pub fn alert_button(
         ),
         shadow: button_shadow(c, status),
         ..Default::default()
+    }
+}
+
+/// Couleurs (texte, fond) d'une notification selon sa nature.
+fn toast_colors(c: &Colors, kind: ToastKind) -> (Color, Color) {
+    match kind {
+        ToastKind::Info => (c.accent_text, c.accent_soft),
+        ToastKind::Error => (c.danger, c.danger_soft),
+    }
+}
+
+/// Carte d'une notification : fond pâle (accent ou rouge), bordure et ombre
+/// du thème, pour se détacher du contenu qu'elle recouvre.
+pub fn toast(c: &'static Colors, kind: ToastKind) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(toast_colors(c, kind).1.into()),
+        border: outline(c, c.border),
+        shadow: hard_shadow(c, 1.0),
+        ..Default::default()
+    }
+}
+
+/// Croix de fermeture d'une notification : même fond que la carte ; au
+/// survol, une bordure de la couleur du texte (le fond ne change pas, pour
+/// garder le même contraste).
+pub fn toast_close(
+    c: &'static Colors,
+    kind: ToastKind,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (fg, bg) = toast_colors(c, kind);
+        button::Style {
+            background: Some(bg.into()),
+            text_color: fg,
+            border: outline(c, if is_hovered(status) { fg } else { bg }),
+            ..Default::default()
+        }
     }
 }
 
