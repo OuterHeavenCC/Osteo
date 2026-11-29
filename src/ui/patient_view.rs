@@ -9,7 +9,7 @@ use super::billing::{self, Billing};
 use super::consultation_editor::{self, ConsultationEditor};
 use super::document_form::{self, DocumentForm};
 use super::history_form::{self, HistoryForm};
-use super::invoice_row::{self, ThirdColumn};
+use super::invoice_row::{self, ActionsPlacement, ThirdColumn};
 use super::{avatar, hline, style};
 use crate::app::Message;
 use crate::invoicing::{Pager, PagerTarget, total};
@@ -51,7 +51,18 @@ pub struct Dossier<'a> {
     /// La facture dont on choisit le moyen de paiement (« Marquer payée »).
     pub confirm_paid: Option<i64>,
     pub invoice_pager: &'a Pager,
+    /// Largeur mesurée du dossier : renseignée seulement pour l'onglet
+    /// « Factures », qui place les boutons selon la place disponible.
+    pub width: Option<f32>,
 }
+
+// Marges horizontales du corps du dossier et des cartes de factures.
+const BODY_PADDING_X: f32 = 32.0;
+const CARD_PADDING_X: f32 = 22.0;
+
+/// Ce qu'il faut retirer à la largeur du dossier pour obtenir celle d'une
+/// ligne de facture (marges du corps et de la carte, de chaque côté).
+pub const DOSSIER_ROW_INSET: f32 = 2.0 * BODY_PADDING_X + 2.0 * CARD_PADDING_X;
 
 /// Les onglets du dossier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,7 +133,12 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
     column![
         header(c, p, d.tab),
         hline(c),
-        scrollable(container(body).padding([24, 32]).width(Length::Fill)).height(Length::Fill),
+        scrollable(
+            container(body)
+                .padding([24.0, BODY_PADDING_X])
+                .width(Length::Fill)
+        )
+        .height(Length::Fill),
     ]
     .into()
 }
@@ -484,6 +500,11 @@ fn patient_invoices<'a>(c: &'static Colors, d: &Dossier<'a>) -> Element<'a, Mess
     .font(SEMIBOLD)
     .color(c.text);
 
+    // Un seul choix pour l'en-tête et toutes les lignes : les colonnes
+    // restent alignées.
+    let placement = d.width.map_or(ActionsPlacement::Below, |width| {
+        ActionsPlacement::for_row_width(width - DOSSIER_ROW_INSET)
+    });
     let rows = d.invoice_pager.slice(&d.invoices).iter().map(|&i| {
         let status =
             i.id.and_then(|id| d.email_statuses.get(&id))
@@ -496,10 +517,11 @@ fn patient_invoices<'a>(c: &'static Colors, d: &Dossier<'a>) -> Element<'a, Mess
             d.confirm_cancel,
             d.confirm_paid,
             ThirdColumn::Label,
+            placement,
         )
     });
     let list = column![
-        invoice_row::header(c, ThirdColumn::Label),
+        invoice_row::header(c, ThirdColumn::Label, placement),
         hline(c),
         Column::with_children(rows).spacing(2),
         super::pager::view(c, d.invoice_pager, n, PagerTarget::PatientInvoices),
@@ -509,7 +531,7 @@ fn patient_invoices<'a>(c: &'static Colors, d: &Dossier<'a>) -> Element<'a, Mess
     column![
         summary,
         container(list)
-            .padding([18, 22])
+            .padding([18.0, CARD_PADDING_X])
             .width(Length::Fill)
             .style(style::card(c)),
     ]

@@ -9,7 +9,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 
-use super::invoice_row::{self, ThirdColumn};
+use super::invoice_row::{self, ActionsPlacement, ThirdColumn};
 use super::style;
 use crate::app::Message;
 use crate::model::invoice_email::EmailStatus;
@@ -145,10 +145,11 @@ pub fn view<'a>(
                 confirm_cancel,
                 confirm_paid,
                 ThirdColumn::Patient,
+                ActionsPlacement::Inline,
             )
         });
         column![
-            invoice_row::header(c, ThirdColumn::Patient),
+            invoice_row::header(c, ThirdColumn::Patient, ActionsPlacement::Inline),
             super::hline(c),
             Column::with_children(rows).spacing(2),
             super::pager::view(c, pager, n, PagerTarget::Invoices),

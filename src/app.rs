@@ -3363,30 +3363,16 @@ impl Osteo {
         // Le formulaire remplace le dossier quand il est ouvert.
         // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
         // formulaire dans un `Message` de l'application.
-        let main = match &self.form {
+        let main: Element<'_, Message> = match &self.form {
             Some(form) => ui::patient_form::view(colors, form).map(Message::Form),
-            None => ui::patient_view::view(
-                colors,
-                self.selected_patient().map(|patient| Dossier {
-                    patient,
-                    tab: self.tab,
-                    consultations: &self.consultations,
-                    editor: self.editor.as_ref(),
-                    consultation_deletable: self.consultation_deletable(),
-                    history_form: self.history_form.as_ref(),
-                    documents: &self.documents,
-                    document_form: self.document_form.as_ref(),
-                    confirm_delete_document: self.confirm_delete_document,
-                    billing: self.billing(),
-                    practitioner_names: &self.practitioner_names,
-                    current_practitioner: self.practitioner_id(),
-                    invoices: self.patient_invoices(),
-                    email_statuses: &self.email_statuses,
-                    confirm_cancel: self.confirm_cancel,
-                    confirm_paid: self.confirm_paid,
-                    invoice_pager: &self.patient_invoice_pager,
-                }),
-            ),
+            // L'onglet « Factures » a besoin de la largeur disponible pour
+            // placer les boutons : `responsive` la lui donne, et le recalcule
+            // à chaque redimensionnement.
+            None if self.tab == Tab::Invoices => iced::widget::responsive(move |size| {
+                ui::patient_view::view(colors, self.dossier(Some(size.width)))
+            })
+            .into(),
+            None => ui::patient_view::view(colors, self.dossier(None)),
         };
 
         row![
@@ -3408,6 +3394,31 @@ impl Osteo {
                 .style(ui::style::filled(colors.background)),
         ]
         .into()
+    }
+
+    /// Le dossier du patient sélectionné ; `width` : largeur mesurée, pour
+    /// l'onglet « Factures » seulement.
+    fn dossier(&self, width: Option<f32>) -> Option<Dossier<'_>> {
+        self.selected_patient().map(|patient| Dossier {
+            patient,
+            tab: self.tab,
+            consultations: &self.consultations,
+            editor: self.editor.as_ref(),
+            consultation_deletable: self.consultation_deletable(),
+            history_form: self.history_form.as_ref(),
+            documents: &self.documents,
+            document_form: self.document_form.as_ref(),
+            confirm_delete_document: self.confirm_delete_document,
+            billing: self.billing(),
+            practitioner_names: &self.practitioner_names,
+            current_practitioner: self.practitioner_id(),
+            invoices: self.patient_invoices(),
+            email_statuses: &self.email_statuses,
+            confirm_cancel: self.confirm_cancel,
+            confirm_paid: self.confirm_paid,
+            invoice_pager: &self.patient_invoice_pager,
+            width,
+        })
     }
 
     /// Ce que le panneau de facturation doit afficher pour la consultation ouverte.
