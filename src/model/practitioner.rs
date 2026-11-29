@@ -6,6 +6,7 @@
 //! stocké en JSON, comme l'étaient les paramètres : on peut y ajouter un
 //! réglage sans migration de base.
 
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
 use super::money::Amount;
@@ -129,6 +130,14 @@ pub struct Practitioner {
     /// choisir son mot de passe à sa première connexion.
     pub has_password: bool,
     pub profile: Profile,
+    /// Administrateur : seul à pouvoir toucher aux réglages communs
+    /// (cabinets, praticiens, sauvegardes, import). Colonne `is_admin`,
+    /// jamais dans le profil, que le praticien modifie lui-même.
+    pub is_admin: bool,
+    /// Date du retrait (le praticien a quitté le cabinet) ; `None` = actif.
+    /// Un praticien retiré ne peut plus se connecter, mais ses consultations
+    /// et factures restent.
+    pub retired_at: Option<NaiveDateTime>,
 }
 
 impl Practitioner {
@@ -139,7 +148,14 @@ impl Practitioner {
             family_name: family_name.trim().to_string(),
             has_password: false,
             profile: Profile::default(),
+            is_admin: false,
+            retired_at: None,
         }
+    }
+
+    /// Le praticien peut-il encore se connecter ?
+    pub fn is_active(&self) -> bool {
+        self.retired_at.is_none()
     }
 
     pub fn full_name(&self) -> String {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use chrono::{Local, NaiveDate};
 use iced::widget::{
-    Column, Row, button, checkbox, column, container, row, scrollable, space, text,
+    Column, Row, button, checkbox, column, container, pick_list, row, scrollable, space, text,
 };
 use iced::{Alignment, Element, Length};
 
@@ -20,6 +20,37 @@ pub use crate::invoicing::Filter;
 use crate::invoicing::{Pager, PagerTarget, PeriodKind, Selection, is_unpaid, total};
 use crate::ui::calendar::{self, Calendar};
 
+/// Un choix de « Factures de » : le praticien connecté (`id: None`) ou un
+/// praticien retiré.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerChoice {
+    pub id: Option<i64>,
+    pub label: String,
+}
+
+impl std::fmt::Display for OwnerChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Les choix « Factures de » : vide si l'on n'a rien d'autre que ses
+/// propres factures à afficher.
+pub fn owner_choices(retired: &[(i64, String)]) -> Vec<OwnerChoice> {
+    if retired.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(OwnerChoice {
+        id: None,
+        label: "Mes factures".into(),
+    })
+    .chain(retired.iter().map(|(id, name)| OwnerChoice {
+        id: Some(*id),
+        label: format!("{name} (accès retiré)"),
+    }))
+    .collect()
+}
+
 // Chaque argument est un morceau d'état distinct de l'application ; les
 // regrouper dans une structure n'apporterait rien ici.
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +63,8 @@ pub fn view<'a>(
     confirm_cancel: Option<i64>,
     confirm_paid: Option<i64>,
     pager: &Pager,
+    owners: Vec<OwnerChoice>,
+    owner: Option<i64>,
 ) -> Element<'a, Message> {
     let today = Local::now().date_naive();
     let filter = selection.filter;
@@ -99,10 +132,12 @@ pub fn view<'a>(
     } else {
         let n = shown.len();
         let rows = pager.slice(&shown).iter().map(|i| {
-            let status =
+            // Les factures d'un praticien retiré ne s'envoient pas.
+            let status = owner.is_none().then(|| {
                 i.id.and_then(|id| statuses.get(&id))
                     .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+            });
             invoice_row::view(
                 c,
                 i,
@@ -125,7 +160,7 @@ pub fn view<'a>(
     scrollable(
         container(
             column![
-                text("Factures").size(22).font(BOLD).color(c.text),
+                title_bar(c, owners, owner),
                 period,
                 stats,
                 filters,
@@ -214,5 +249,33 @@ fn stat<'a>(c: &'static Colors, label: &'a str, value: String) -> Element<'a, Me
     .padding([14, 18])
     .width(Length::Fill)
     .style(style::card(c))
+    .into()
+}
+
+/// Le titre, et le choix « Factures de » s'il y a lieu (administrateur, avec
+/// des praticiens retirés).
+fn title_bar<'a>(
+    c: &'static Colors,
+    owners: Vec<OwnerChoice>,
+    owner: Option<i64>,
+) -> Element<'a, Message> {
+    let title = text("Factures").size(22).font(BOLD).color(c.text);
+    if owners.is_empty() {
+        return title.into();
+    }
+    let current = owners.iter().find(|o| o.id == owner).cloned();
+    row![
+        title,
+        space::horizontal(),
+        text("Factures de").font(SEMIBOLD).color(c.text),
+        pick_list(owners, current, |o: OwnerChoice| Message::InvoiceOwner(
+            o.id
+        ))
+        .padding([8, 12])
+        .style(style::dropdown(c))
+        .menu_style(style::dropdown_menu(c)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
     .into()
 }

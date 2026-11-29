@@ -39,6 +39,7 @@ use crate::pdf;
 use crate::stats;
 use crate::theme::ThemeName;
 use crate::ui;
+use crate::ui::admin::{AdminForm, AdminMessage};
 use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
 use crate::ui::billing::{Billing, BillingMessage, Choice, ClosingForm, ClosingMode};
 use crate::ui::calendar::{Calendar, CalendarMessage};
@@ -188,6 +189,12 @@ pub enum Message {
     SendForm(SendMessage),
     /// Suppression du patient affiché (RGPD).
     DeletePatient(DeleteMessage),
+    /// Administration : statut, retrait d'un praticien, suppression d'un
+    /// cabinet (réservé aux administrateurs).
+    Admin(AdminMessage),
+    /// Page « Factures » : celles du praticien connecté (`None`) ou, pour un
+    /// administrateur, celles d'un praticien retiré.
+    InvoiceOwner(Option<i64>),
     InvoiceSent {
         invoice_id: i64,
         recipient: String,
@@ -308,6 +315,14 @@ pub struct Osteo {
     send_form: Option<SendForm>,
     /// Fenêtre de suppression du patient affiché, si elle est ouverte.
     delete_form: Option<DeleteForm>,
+    /// Fenêtre de confirmation d'une action d'administration, si elle est ouverte.
+    admin_form: Option<AdminForm>,
+    /// Page « Factures » : praticien retiré dont on affiche les factures
+    /// (`None` = celles du praticien connecté), et ces factures.
+    invoice_owner: Option<i64>,
+    owner_invoices: Vec<Invoice>,
+    /// Les praticiens retirés ayant des factures (pour un administrateur).
+    retired_owners: Vec<(i64, String)>,
     /// État d'envoi par e-mail des factures du praticien connecté.
     email_statuses: HashMap<i64, EmailStatus>,
     /// Erreur à afficher dans un bandeau (ex. : écriture en base impossible).
@@ -402,6 +417,10 @@ impl Osteo {
             fake_mailer,
             send_form: None,
             delete_form: None,
+            admin_form: None,
+            invoice_owner: None,
+            owner_invoices: Vec::new(),
+            retired_owners: Vec::new(),
             email_statuses: HashMap::new(),
             error: None,
             notice: None,
@@ -439,6 +458,12 @@ impl Osteo {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Les droits d'abord : un message refusé ne change rien d'autre que le
+        // bandeau d'erreur (les boutons sont masqués, mais on ne s'y fie pas).
+        if let Some(refusal) = self.refusal(&message) {
+            self.error = Some(refusal.into());
+            return Task::none();
+        }
         match message {
             Message::Auth(message) => self.update_auth(message),
             Message::ToggleUserMenu => self.user_menu_open = !self.user_menu_open,
@@ -753,7 +778,11 @@ impl Osteo {
                 self.invoice_pager.page = 0;
             }
             Message::ExportCsv { anonymized } => {
-                if self.invoice_selection.apply(&self.invoices).is_empty() {
+                if self
+                    .invoice_selection
+                    .apply(self.page_invoices())
+                    .is_empty()
+                {
                     self.notice = Some("Aucune facture à exporter sur cette période.".into());
                     return Task::none();
                 }
@@ -813,6 +842,15 @@ impl Osteo {
             Message::Escape => {
                 self.send_form = None;
                 self.delete_form = None;
+                self.admin_form = None;
+            }
+            Message::Admin(message) => self.update_admin(message),
+            Message::InvoiceOwner(owner) => {
+                self.invoice_owner = owner;
+                self.confirm_cancel = None;
+                self.confirm_paid = None;
+                self.invoice_pager.page = 0;
+                self.reload_invoices();
             }
             Message::DeletePatient(message) => self.update_delete(message),
             Message::OpenSendInvoice(id) => self.open_send_invoice(id),
@@ -858,6 +896,17 @@ impl Osteo {
                     .collect();
                 self.practitioners = practitioners;
                 self.cabinets = cabinets;
+                // La session suit : statut d'administrateur, cabinet modifié…
+                if let Some(session) = &mut self.session {
+                    let id = session.practitioner.id;
+                    if let Some(p) = self.practitioners.iter().find(|p| p.id == id) {
+                        session.practitioner = p.clone();
+                    }
+                    let cabinet = session.cabinet.as_ref().and_then(|c| c.id);
+                    if let Some(c) = self.cabinets.iter().find(|c| c.id == cabinet) {
+                        session.cabinet = Some(c.clone());
+                    }
+                }
             }
             (Err(e), _) | (_, Err(e)) => {
                 self.error = Some(format!("Lecture des praticiens impossible : {e}"))
@@ -872,16 +921,19 @@ impl Osteo {
             self.screen = Screen::Setup(SetupForm::default());
             return;
         }
+        // Seuls les praticiens actifs se connectent.
+        let active: Vec<i64> = self
+            .practitioners
+            .iter()
+            .filter(|p| p.is_active())
+            .filter_map(|p| p.id)
+            .collect();
         let selected = self
             .settings
             .last_practitioner
-            .filter(|id| self.practitioners.iter().any(|p| p.id == Some(*id)))
+            .filter(|id| active.contains(id))
             // Un seul praticien : inutile de le faire choisir.
-            .or_else(|| {
-                (self.practitioners.len() == 1)
-                    .then(|| self.practitioners[0].id)
-                    .flatten()
-            });
+            .or_else(|| (active.len() == 1).then(|| active[0]));
         let cabinet = selected.and_then(|id| self.default_cabinet_for(id));
         if let Some(p) =
             selected.and_then(|id| self.practitioners.iter().find(|p| p.id == Some(id)))
@@ -899,8 +951,8 @@ impl Osteo {
             .iter()
             .find(|p| p.id == Some(practitioner_id))
             .and_then(|p| p.profile.default_cabinet)
-            .filter(|id| self.cabinets.iter().any(|c| c.id == Some(*id)));
-        preferred.or_else(|| self.cabinets.first().and_then(|c| c.id))
+            .filter(|id| self.active_cabinets().any(|c| c.id == Some(*id)));
+        preferred.or_else(|| self.active_cabinets().next().and_then(|c| c.id))
     }
 
     fn update_auth(&mut self, message: AuthMessage) {
@@ -965,14 +1017,20 @@ impl Osteo {
     }
 
     fn login(&mut self) {
+        let has_cabinets = self.active_cabinets().next().is_some();
         let Screen::Login(form) = &mut self.screen else {
             return;
         };
         let Some(id) = form.selected else { return };
-        let Some(practitioner) = self.practitioners.iter().find(|p| p.id == Some(id)) else {
+        let Some(practitioner) = self
+            .practitioners
+            .iter()
+            .find(|p| p.id == Some(id) && p.is_active())
+        else {
+            form.error = Some("Ce praticien n'a plus accès à Osteo.".into());
             return;
         };
-        if !self.cabinets.is_empty() && form.cabinet.is_none() {
+        if has_cabinets && form.cabinet.is_none() {
             form.error = Some("Choisissez le cabinet où vous travaillez.".into());
             return;
         }
@@ -1048,10 +1106,11 @@ impl Osteo {
     /// Le praticien connecté travaille désormais dans ce cabinet. S'il n'y
     /// avait jamais travaillé, le lien est créé (avec un SIRET à compléter).
     fn enter_cabinet(&mut self, cabinet_id: i64) {
+        // Un cabinet supprimé n'est plus proposé : on n'y entre plus.
         let Some(cabinet) = self
             .cabinets
             .iter()
-            .find(|c| c.id == Some(cabinet_id))
+            .find(|c| c.id == Some(cabinet_id) && c.is_active())
             .cloned()
         else {
             return;
@@ -1095,6 +1154,10 @@ impl Osteo {
         self.import = None;
         self.send_form = None;
         self.delete_form = None;
+        self.admin_form = None;
+        self.invoice_owner = None;
+        self.owner_invoices.clear();
+        self.retired_owners.clear();
         self.confirm_cancel = None;
         self.confirm_paid = None;
         // La taille de page est gardée, la page revient à 1.
@@ -1115,6 +1178,77 @@ impl Osteo {
 
     fn practitioner_id(&self) -> Option<i64> {
         self.practitioner().and_then(|p| p.id)
+    }
+
+    /// Le praticien connecté est-il administrateur ?
+    fn is_admin(&self) -> bool {
+        self.practitioner()
+            .is_some_and(|p| p.is_admin && p.is_active())
+    }
+
+    /// Les cabinets encore proposés (connexion, changement de cabinet).
+    fn active_cabinets(&self) -> impl Iterator<Item = &Cabinet> {
+        self.cabinets.iter().filter(|c| c.is_active())
+    }
+
+    /// Le praticien connecté peut-il agir sur cette facture ? Oui si elle est
+    /// à lui ; et, pour un administrateur, si elle est à un praticien retiré.
+    fn may_manage_invoice(&self, id: i64) -> bool {
+        let Some(owner) = self.invoice(id).map(|i| i.practitioner_id) else {
+            return false;
+        };
+        Some(owner) == self.practitioner_id()
+            || (self.is_admin()
+                && self
+                    .practitioners
+                    .iter()
+                    .any(|p| p.id == Some(owner) && !p.is_active()))
+    }
+
+    /// Pourquoi ce message est refusé au praticien connecté, s'il l'est.
+    /// C'est le seul verrou des droits : chaque nouveau message réservé doit
+    /// passer par ici (et `SettingsMessage::requires_admin`).
+    fn refusal(&self, message: &Message) -> Option<&'static str> {
+        const RESERVED: &str = "Réservé à l'administrateur.";
+        const NOT_YOURS: &str = "Cette facture n'est pas la vôtre.";
+        let reserved = match message {
+            Message::Settings(m) => m.requires_admin(),
+            Message::Admin(AdminMessage::Abort) => false,
+            Message::Admin(_) => true,
+            Message::ExportTo(Some(_))
+            | Message::RestoreChosen(Some(_))
+            | Message::BackupDirChosen(Some(_))
+            | Message::Import(_)
+            | Message::ImportFolderChosen(Some(_))
+            | Message::ImportAnalyzed(_)
+            | Message::ImportReportSaveTo(Some(_)) => true,
+            Message::InvoiceOwner(Some(owner)) => {
+                // Seulement un praticien retiré.
+                return (!self.is_admin()
+                    || !self
+                        .practitioners
+                        .iter()
+                        .any(|p| p.id == Some(*owner) && !p.is_active()))
+                .then_some(RESERVED);
+            }
+            Message::OpenInvoicePdf(id)
+            | Message::AskInvoicePayment(id)
+            | Message::MarkInvoicePaid(id, _)
+            | Message::AskCancelInvoice(id)
+            | Message::ConfirmCancelInvoice(id) => {
+                return (!self.may_manage_invoice(*id)).then_some(NOT_YOURS);
+            }
+            // L'envoi passe par la messagerie du praticien connecté : ses
+            // factures seulement.
+            Message::OpenSendInvoice(id) => {
+                let mine = self
+                    .invoice(*id)
+                    .is_some_and(|i| Some(i.practitioner_id) == self.practitioner_id());
+                return (!mine).then_some(NOT_YOURS);
+            }
+            _ => false,
+        };
+        (reserved && !self.is_admin()).then_some(RESERVED)
     }
 
     /// Le SIRET d'un praticien dans un cabinet (`None` s'il n'y exerce pas).
@@ -1301,6 +1435,170 @@ impl Osteo {
         let path = self.dirs.documents.join(document::file_name(doc));
         std::fs::write(&path, &file.data).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    // ───────────────────────── Administration ─────────────────────────
+
+    /// Les actions d'administration. Le droit (administrateur) est déjà
+    /// vérifié par `refusal` avant d'arriver ici.
+    fn update_admin(&mut self, message: AdminMessage) {
+        let Some(me) = self.practitioner_id() else {
+            return;
+        };
+        let current_cabinet = self
+            .session
+            .as_ref()
+            .and_then(|s| s.cabinet.as_ref())
+            .and_then(|c| c.id);
+        match message {
+            AdminMessage::ToggleAdmin(id, admin) => match self.db.set_admin(id, admin) {
+                Ok(()) => self.after_admin_change(),
+                Err(e) => self.error = Some(db::describe(&e, "Changement impossible")),
+            },
+            AdminMessage::AskRetire(id) => {
+                if id == me {
+                    self.error = Some(db::Refusal::SelfRetirement.message().into());
+                    return;
+                }
+                match self.db.retirement_summary(id) {
+                    Ok(summary) => {
+                        self.admin_form = Some(AdminForm::Retire {
+                            id,
+                            summary,
+                            error: None,
+                        })
+                    }
+                    Err(e) => self.error = Some(format!("Lecture du praticien impossible : {e}")),
+                }
+            }
+            AdminMessage::Reinstate(id) => match self.db.reinstate_practitioner(id) {
+                Ok(()) => {
+                    self.after_admin_change();
+                    let name = self
+                        .practitioner_names
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.notice = Some(format!("{name} peut de nouveau se connecter."));
+                }
+                Err(e) => self.error = Some(format!("Réintégration impossible : {e}")),
+            },
+            AdminMessage::AskDeleteCabinet(id) => {
+                if Some(id) == current_cabinet {
+                    self.error = Some(db::Refusal::CabinetInUse.message().into());
+                    return;
+                }
+                if !self.active_cabinets().any(|c| c.id != Some(id)) {
+                    self.error = Some(db::Refusal::LastCabinet.message().into());
+                    return;
+                }
+                match self.db.cabinet_summary(id) {
+                    Ok(summary) => {
+                        self.admin_form = Some(AdminForm::DeleteCabinet {
+                            id,
+                            summary,
+                            error: None,
+                        })
+                    }
+                    Err(e) => self.error = Some(format!("Lecture du cabinet impossible : {e}")),
+                }
+            }
+            AdminMessage::RestoreCabinet(id) => match self.db.restore_cabinet(id) {
+                Ok(()) => {
+                    self.after_admin_change();
+                    self.notice = Some("Cabinet rétabli.".into());
+                }
+                Err(e) => self.error = Some(format!("Rétablissement impossible : {e}")),
+            },
+            AdminMessage::Abort => self.admin_form = None,
+            AdminMessage::Confirm => self.confirm_admin(me, current_cabinet),
+        }
+    }
+
+    /// Exécute l'action de la fenêtre de confirmation : copie de sécurité
+    /// d'abord (sans elle, rien n'est modifié), puis l'action.
+    fn confirm_admin(&mut self, me: i64, current_cabinet: Option<i64>) {
+        let Some(form) = &self.admin_form else {
+            return;
+        };
+        let target = match form {
+            AdminForm::Retire { id, .. } => Ok(*id),
+            AdminForm::DeleteCabinet { id, .. } => Err(*id),
+        };
+        if target == Err(current_cabinet.unwrap_or(-1)) {
+            self.set_admin_error(db::Refusal::CabinetInUse.message().into());
+            return;
+        }
+
+        let dir = self.backup_dir();
+        let safety = dir.join(backup::pre_admin_file_name(Local::now().naive_local()));
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.db.backup_to(&safety).map_err(|e| e.to_string()))
+        {
+            self.set_admin_error(format!(
+                "Rien n'a été modifié : la sauvegarde de sécurité a échoué ({e})"
+            ));
+            return;
+        }
+
+        let now = Local::now().naive_local();
+        let notice = match target {
+            Ok(id) => self.db.retire_practitioner(id, me, now).map(|()| {
+                let name = self
+                    .practitioner_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                format!("{name} n'a plus accès à Osteo. Ses données sont conservées.")
+            }),
+            Err(id) => self
+                .db
+                .delete_cabinet(id, now)
+                .map(|removal| match removal {
+                    db::CabinetRemoval::Erased => "Cabinet supprimé.".to_string(),
+                    db::CabinetRemoval::Archived => {
+                        "Cabinet supprimé. Ses consultations et factures le gardent.".to_string()
+                    }
+                }),
+        };
+        match notice {
+            Ok(notice) => {
+                self.admin_form = None;
+                if let (Err(id), Some(form)) = (target, &mut self.settings_form)
+                    && form.cabinet.as_ref().and_then(|e| e.draft.id) == Some(id)
+                {
+                    form.cabinet = None;
+                }
+                self.after_admin_change();
+                self.notice = Some(notice);
+            }
+            Err(e) => self.set_admin_error(db::describe(&e, "Action impossible")),
+        }
+    }
+
+    fn set_admin_error(&mut self, message: String) {
+        if let Some(form) = &mut self.admin_form {
+            form.set_error(message);
+        }
+    }
+
+    /// Après une action d'administration : on relit praticiens et cabinets
+    /// (la session suit), puis les factures. Si le praticien connecté vient
+    /// de perdre son statut, les fenêtres réservées ouvertes se ferment.
+    fn after_admin_change(&mut self) {
+        self.reload_people();
+        self.reload_invoices();
+        if !self.is_admin() {
+            self.admin_form = None;
+            self.restore_candidate = None;
+            self.import = None;
+            if let Some(form) = &mut self.settings_form
+                && form.cabinet.as_ref().is_some_and(|e| e.draft.id.is_none())
+            {
+                form.cabinet = None;
+            }
+        }
     }
 
     // ─────────────────── Suppression d'un patient (RGPD) ───────────────────
@@ -1669,6 +1967,9 @@ impl Osteo {
                 self.invoice_selection.period = InvoicePeriod::custom(oldest, today);
                 self.invoice_selection.set_filter(Filter::Unpaid);
                 self.invoice_pager.page = 0;
+                // Le tableau de bord parle des factures du praticien connecté.
+                self.invoice_owner = None;
+                self.reload_invoices();
                 return self.update(Message::Navigate(Page::Invoices));
             }
             DashboardMessage::Toggle(list) => {
@@ -1728,12 +2029,30 @@ impl Osteo {
             self.invoices.clear();
             return;
         };
+        // Un administrateur peut afficher les factures d'un praticien retiré ;
+        // si ce n'est plus possible (réintégré, statut perdu), on revient aux siennes.
+        let owner = self.invoice_owner.filter(|owner| {
+            self.is_admin()
+                && self
+                    .practitioners
+                    .iter()
+                    .any(|p| p.id == Some(*owner) && !p.is_active())
+        });
+        self.invoice_owner = owner;
         match self.db.invoices() {
             Ok(invoices) => {
-                self.invoices = invoices
-                    .into_iter()
-                    .filter(|i| i.practitioner_id == me)
-                    .collect()
+                let owners = invoices.iter().map(|i| i.practitioner_id).collect();
+                self.retired_owners = self.retired_with_invoices(&owners);
+                let (mine, others): (Vec<Invoice>, Vec<Invoice>) =
+                    invoices.into_iter().partition(|i| i.practitioner_id == me);
+                self.invoices = mine;
+                self.owner_invoices = match owner {
+                    Some(owner) => others
+                        .into_iter()
+                        .filter(|i| i.practitioner_id == owner)
+                        .collect(),
+                    None => Vec::new(),
+                };
             }
             Err(e) => self.error = Some(format!("Lecture des factures impossible : {e}")),
         }
@@ -1754,8 +2073,36 @@ impl Osteo {
             .collect()
     }
 
+    /// Une facture du praticien connecté, ou du praticien retiré affiché.
     fn invoice(&self, id: i64) -> Option<&Invoice> {
-        self.invoices.iter().find(|i| i.id == Some(id))
+        self.invoices
+            .iter()
+            .chain(&self.owner_invoices)
+            .find(|i| i.id == Some(id))
+    }
+
+    /// Les factures de la page « Factures » : celles du praticien connecté,
+    /// ou celles du praticien retiré choisi par un administrateur.
+    fn page_invoices(&self) -> &[Invoice] {
+        match self.invoice_owner {
+            Some(_) => &self.owner_invoices,
+            None => &self.invoices,
+        }
+    }
+
+    /// Les praticiens retirés qui ont des factures (choix « Factures de »),
+    /// pour un administrateur seulement. `owners` : les praticiens qui ont
+    /// au moins une facture.
+    fn retired_with_invoices(&self, owners: &std::collections::HashSet<i64>) -> Vec<(i64, String)> {
+        if !self.is_admin() {
+            return Vec::new();
+        }
+        self.practitioners
+            .iter()
+            .filter(|p| !p.is_active())
+            .filter_map(|p| Some((p.id?, p.full_name())))
+            .filter(|(id, _)| owners.contains(id))
+            .collect()
     }
 
     /// La facture en vigueur d'une consultation (ni avoir, ni annulée).
@@ -2136,6 +2483,7 @@ impl Osteo {
                 }
             }
             SettingsMessage::SaveCabinet => self.save_cabinet(),
+            SettingsMessage::Admin(message) => self.update_admin(message),
             SettingsMessage::AddPractitioner => self.add_practitioner(),
             SettingsMessage::SaveBackupSettings => self.save_backup_settings(),
             SettingsMessage::BackupNow => match self.auto_backup() {
@@ -2211,10 +2559,18 @@ impl Osteo {
                 return;
             }
         };
+        // Un non-administrateur n'enregistre que son SIRET, et ne crée rien.
+        let is_admin = self.is_admin();
+        if !is_admin && cabinet.id.is_none() {
+            self.error = Some("Réservé à l'administrateur.".into());
+            return;
+        }
         let saved = (|| -> db::Result<i64> {
             let id = match cabinet.id {
                 Some(id) => {
-                    self.db.update_cabinet(&cabinet)?;
+                    if is_admin {
+                        self.db.update_cabinet(&cabinet)?;
+                    }
                     id
                 }
                 None => self.db.insert_cabinet(&cabinet)?,
@@ -2707,8 +3063,8 @@ impl Osteo {
         if path.extension().is_none() {
             path.set_extension("csv");
         }
-        let rows = self.invoice_selection.apply(&self.invoices);
-        let content = invoicing::csv::to_csv(&rows, &self.invoices, anonymized);
+        let rows = self.invoice_selection.apply(self.page_invoices());
+        let content = invoicing::csv::to_csv(&rows, self.page_invoices(), anonymized);
         let tmp = path.with_extension("csv.tmp");
         let result = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &path));
         match result {
@@ -2846,6 +3202,8 @@ impl Osteo {
                 // page, sur un voile.
                 let modal: Option<Element<'_, Message>> = if let Some(form) = &self.send_form {
                     Some(ui::send_invoice::view(colors, form).map(Message::SendForm))
+                } else if let Some(form) = &self.admin_form {
+                    Some(ui::admin::view(colors, form).map(Message::Admin))
                 } else {
                     self.delete_form.as_ref().map(|form| {
                         ui::delete_patient::view(
@@ -2918,13 +3276,15 @@ impl Osteo {
             Page::Patients => self.patients_view(),
             Page::Invoices => ui::invoices_view::view(
                 colors,
-                &self.invoices,
+                self.page_invoices(),
                 &self.invoice_selection,
                 &self.calendar,
                 &self.email_statuses,
                 self.confirm_cancel,
                 self.confirm_paid,
                 &self.invoice_pager,
+                ui::invoices_view::owner_choices(&self.retired_owners),
+                self.invoice_owner,
             ),
             Page::Settings if self.import.is_some() => match &self.import {
                 Some(screen) => ui::import_view::view(colors, screen).map(Message::Import),
@@ -2940,6 +3300,8 @@ impl Osteo {
                             .and_then(|s| s.cabinet.as_ref())
                             .and_then(|c| c.id),
                         practitioners: &self.practitioners,
+                        me: self.practitioner_id(),
+                        is_admin: self.is_admin(),
                         backups: BackupStatus {
                             dir: self.backup_dir(),
                             last: self.last_backup,
@@ -2995,8 +3357,7 @@ impl Osteo {
                 .unwrap_or_else(|| "Aucun cabinet".into()),
             menu_open: self.user_menu_open,
             cabinets: self
-                .cabinets
-                .iter()
+                .active_cabinets()
                 .filter_map(|c| Some((c.id?, c.display_name(), c.id == current_cabinet)))
                 .collect(),
         }
@@ -5795,5 +6156,530 @@ mod tests {
         let _ = app.update(dash(DashboardMessage::Period(month)));
         assert_eq!(app.dashboard.anchor, today);
         assert_eq!(app.dashboard.stats.consultations, 2);
+    }
+
+    // ─────────────── Administration (specs/012-admin-role) ───────────────
+
+    mod admin {
+        use super::*;
+        use crate::ui::admin::AdminMessage as A;
+
+        const RESERVED: &str = "Réservé à l'administrateur.";
+
+        /// Ajoute un praticien depuis les paramètres (l'administrateur est
+        /// connecté) ; renvoie son identifiant.
+        fn add(app: &mut Osteo, first: &str, family: &str, admin: bool) -> i64 {
+            let _ = app.update(Message::Navigate(Page::Settings));
+            for (field, value) in [
+                (NewPractitionerField::FirstName, first),
+                (NewPractitionerField::FamilyName, family),
+                (NewPractitionerField::Password, "collegue123"),
+                (NewPractitionerField::Confirm, "collegue123"),
+            ] {
+                let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerChanged(
+                    field,
+                    value.into(),
+                )));
+            }
+            let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerAdmin(
+                admin,
+            )));
+            let _ = app.update(Message::Settings(SettingsMessage::AddPractitioner));
+            app.practitioners
+                .iter()
+                .find(|p| p.family_name == family)
+                .and_then(|p| p.id)
+                .expect("praticien ajouté")
+        }
+
+        fn admin_msg(m: A) -> Message {
+            Message::Settings(SettingsMessage::Admin(m))
+        }
+
+        fn files(dir: &std::path::Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+
+        fn retire(app: &mut Osteo, id: i64) {
+            let _ = app.update(admin_msg(A::AskRetire(id)));
+            assert!(app.admin_form.is_some(), "{:?}", app.error);
+            let _ = app.update(Message::Admin(A::Confirm));
+        }
+
+        /// Camille (administratrice) et Inès (collègue, une facture impayée).
+        /// Renvoie l'application connectée en Camille, et les deux identifiants.
+        fn colleague_with_invoice() -> (Osteo, i64, i64) {
+            let mut app = app();
+            configure(&mut app);
+            let me = app.practitioner_id().unwrap();
+            let colleague = login_colleague(&mut app);
+            bill_new_consultation(&mut app);
+            assert_eq!(app.invoices.len(), 1);
+            let _ = app.update(Message::Lock);
+            login(&mut app, me, PASSWORD);
+            (app, me, colleague)
+        }
+
+        #[test]
+        fn le_premier_praticien_est_administrateur() {
+            let mut app = app();
+            assert!(app.is_admin());
+            let plain = add(&mut app, "Inès", "Moreau", false);
+            let admin = add(&mut app, "Paul", "Leroy", true);
+            let flag = |app: &Osteo, id| {
+                app.practitioners
+                    .iter()
+                    .find(|p| p.id == Some(id))
+                    .unwrap()
+                    .is_admin
+            };
+            assert!(!flag(&app, plain));
+            assert!(flag(&app, admin));
+        }
+
+        #[test]
+        fn un_non_administrateur_ne_peut_rien_changer() {
+            let mut app = app();
+            let me = app.practitioner_id().unwrap();
+            let _ = login_colleague(&mut app);
+            assert!(!app.is_admin());
+            let _ = app.update(Message::Navigate(Page::Settings));
+            let elsewhere = std::env::temp_dir().join("osteo-ne-doit-pas-exister");
+            let before = (
+                app.db.practitioners().unwrap(),
+                app.db.cabinets().unwrap(),
+                app.settings.clone(),
+                files(&app.dirs.backups),
+            );
+            for message in [
+                Message::Settings(SettingsMessage::NewCabinet),
+                Message::Settings(SettingsMessage::CabinetChanged(
+                    CabinetField::Name,
+                    "Pirate".into(),
+                )),
+                Message::Settings(SettingsMessage::AddPractitioner),
+                Message::Settings(SettingsMessage::BackupNow),
+                Message::Settings(SettingsMessage::SaveBackupSettings),
+                Message::Settings(SettingsMessage::StartImport),
+                Message::ExportTo(Some(elsewhere.join("export.osteo"))),
+                Message::RestoreChosen(Some(elsewhere.join("x.osteo"))),
+                Message::BackupDirChosen(Some(elsewhere.clone())),
+                Message::ImportFolderChosen(Some(elsewhere.clone())),
+                admin_msg(A::AskRetire(me)),
+                admin_msg(A::ToggleAdmin(me, false)),
+                Message::Admin(A::Confirm),
+                Message::InvoiceOwner(Some(me)),
+            ] {
+                app.error = None;
+                let label = format!("{message:?}");
+                let _ = app.update(message);
+                assert_eq!(app.error.as_deref(), Some(RESERVED), "{label}");
+            }
+            assert!(app.settings_form.as_ref().unwrap().cabinet.is_none());
+            assert!(app.import.is_none() && app.restore_candidate.is_none());
+            assert!(!elsewhere.exists());
+            let after = (
+                app.db.practitioners().unwrap(),
+                app.db.cabinets().unwrap(),
+                app.settings.clone(),
+                files(&app.dirs.backups),
+            );
+            assert_eq!(before.0, after.0);
+            assert_eq!(before.1, after.1);
+            assert_eq!(before.2, after.2);
+            assert_eq!(before.3, after.3, "aucune sauvegarde écrite");
+        }
+
+        #[test]
+        fn un_non_administrateur_enregistre_seulement_son_siret() {
+            let mut app = app();
+            let colleague = login_colleague(&mut app);
+            let cabinet = app.session.as_ref().unwrap().cabinet.clone().unwrap();
+            let id = cabinet.id.unwrap();
+            let _ = app.update(Message::Settings(SettingsMessage::EditCabinet(id)));
+            let _ = app.update(Message::Settings(SettingsMessage::CabinetChanged(
+                CabinetField::Siret,
+                "11122233300044".into(),
+            )));
+            let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
+            assert_eq!(app.error, None);
+            assert_eq!(
+                app.db.memberships_of(colleague).unwrap()[0].siret,
+                "11122233300044"
+            );
+            let stored = app.db.cabinets().unwrap();
+            assert_eq!(stored[0].name, cabinet.name, "le cabinet ne change pas");
+
+            // Son profil reste à lui.
+            let _ = app.update(Message::Navigate(Page::Profile));
+            let _ = app.update(Message::Profile(ProfileMessage::Changed(
+                ProfileField::ProfessionalId,
+                "999".into(),
+            )));
+            let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Identity)));
+            assert_eq!(
+                app.db
+                    .practitioner(colleague)
+                    .unwrap()
+                    .profile
+                    .professional_id,
+                "999"
+            );
+
+            // La sauvegarde automatique de fermeture n'est pas une action réservée.
+            let _ = app.update(Message::CloseRequested);
+            assert!(
+                files(&app.dirs.backups)
+                    .iter()
+                    .any(|f| f.starts_with("auto-")),
+                "{:?}",
+                files(&app.dirs.backups)
+            );
+        }
+
+        #[test]
+        fn retirer_un_praticien() {
+            let (mut app, me, colleague) = colleague_with_invoice();
+            let invoices = app.db.invoices().unwrap();
+            let consultations = app.db.consultations_of(app.selected.unwrap()).unwrap();
+
+            // Pas soi-même.
+            let _ = app.update(admin_msg(A::AskRetire(me)));
+            assert!(app.admin_form.is_none());
+            assert_eq!(
+                app.error.as_deref(),
+                Some("Vous ne pouvez pas vous retirer vous-même.")
+            );
+
+            // Annuler ne change rien (Échap non plus).
+            let _ = app.update(admin_msg(A::AskRetire(colleague)));
+            match &app.admin_form {
+                Some(AdminForm::Retire { summary, .. }) => {
+                    assert_eq!((summary.consultations, summary.invoices), (1, 1))
+                }
+                _ => panic!("confirmation attendue"),
+            }
+            let _ = app.update(Message::Escape);
+            assert!(app.admin_form.is_none());
+            assert!(app.db.practitioner(colleague).unwrap().is_active());
+
+            retire(&mut app, colleague);
+            assert!(
+                app.admin_form.is_none(),
+                "{:?}",
+                app.admin_form.as_ref().map(|_| ())
+            );
+            assert!(!app.db.practitioner(colleague).unwrap().is_active());
+            assert!(
+                files(&app.dirs.backups)
+                    .iter()
+                    .any(|f| f.starts_with("avant-administration-")),
+                "copie de sécurité"
+            );
+            assert_eq!(app.db.invoices().unwrap(), invoices, "factures intactes");
+            assert_eq!(
+                app.db
+                    .consultations_of(app.selected.unwrap())
+                    .unwrap()
+                    .len(),
+                consultations.len()
+            );
+
+            // Il ne peut plus se connecter.
+            let _ = app.update(Message::Lock);
+            login(&mut app, colleague, "collegue123");
+            assert!(!matches!(app.screen, Screen::Main));
+
+            // Réintégré : il se reconnecte avec son mot de passe, SIRET retrouvé.
+            login(&mut app, me, PASSWORD);
+            let _ = app.update(admin_msg(A::Reinstate(colleague)));
+            let _ = app.update(Message::Lock);
+            login(&mut app, colleague, "collegue123");
+            assert!(matches!(app.screen, Screen::Main));
+            assert_eq!(
+                app.db.memberships_of(colleague).unwrap()[0].siret,
+                "98765432100011"
+            );
+        }
+
+        #[test]
+        fn le_dernier_connecte_retire_n_est_plus_preselectionne() {
+            let (mut app, me, colleague) = colleague_with_invoice();
+            let _ = app.update(Message::Lock);
+            login(&mut app, colleague, "collegue123");
+            let _ = app.update(Message::Lock);
+            login(&mut app, me, PASSWORD);
+            retire(&mut app, colleague);
+            app.settings.last_practitioner = Some(colleague);
+            let _ = app.update(Message::Lock);
+            match &app.screen {
+                Screen::Login(form) => assert_eq!(form.selected, Some(me), "seul actif"),
+                _ => panic!("écran de connexion attendu"),
+            }
+        }
+
+        #[test]
+        fn retrait_annule_si_la_copie_echoue() {
+            let (mut app, _, colleague) = colleague_with_invoice();
+            let _ = std::fs::remove_dir_all(&app.dirs.backups);
+            std::fs::write(&app.dirs.backups, "un fichier, pas un dossier").unwrap();
+            retire(&mut app, colleague);
+            let error = match &app.admin_form {
+                Some(AdminForm::Retire { error, .. }) => error.clone().unwrap(),
+                _ => panic!("la fenêtre reste ouverte"),
+            };
+            assert!(error.starts_with("Rien n'a été modifié"), "{error}");
+            assert!(app.db.practitioner(colleague).unwrap().is_active());
+            std::fs::remove_file(&app.dirs.backups).unwrap();
+        }
+
+        #[test]
+        fn toujours_un_administrateur() {
+            let mut app = app();
+            let me = app.practitioner_id().unwrap();
+            let _ = app.update(admin_msg(A::ToggleAdmin(me, false)));
+            assert_eq!(
+                app.error.as_deref(),
+                Some("Il faut au moins un administrateur.")
+            );
+            assert!(app.is_admin());
+
+            let other = add(&mut app, "Paul", "Leroy", false);
+            let _ = app.update(admin_msg(A::ToggleAdmin(other, true)));
+            let _ = app.update(admin_msg(A::ToggleAdmin(me, false)));
+            assert!(!app.is_admin(), "effet immédiat");
+            app.error = None;
+            let _ = app.update(Message::Settings(SettingsMessage::NewCabinet));
+            assert_eq!(app.error.as_deref(), Some(RESERVED));
+        }
+
+        /// Ajoute un second cabinet ; renvoie son identifiant.
+        fn second_cabinet(app: &mut Osteo) -> i64 {
+            let _ = app.update(Message::Navigate(Page::Settings));
+            let _ = app.update(Message::Settings(SettingsMessage::NewCabinet));
+            for (field, value) in [
+                (CabinetField::Name, "Be Good Fitness"),
+                (CabinetField::Street, "5 rue du Sport"),
+                (CabinetField::City, "Villeurbanne"),
+                (CabinetField::Siret, "12345678900020"),
+            ] {
+                let _ = app.update(Message::Settings(SettingsMessage::CabinetChanged(
+                    field,
+                    value.into(),
+                )));
+            }
+            let _ = app.update(Message::Settings(SettingsMessage::SaveCabinet));
+            app.cabinets.last().and_then(|c| c.id).unwrap()
+        }
+
+        fn delete_cabinet(app: &mut Osteo, id: i64) {
+            let _ = app.update(admin_msg(A::AskDeleteCabinet(id)));
+            let _ = app.update(Message::Admin(A::Confirm));
+        }
+
+        #[test]
+        fn supprimer_un_cabinet_jamais_utilise() {
+            let mut app = app();
+            let first = app
+                .session
+                .as_ref()
+                .unwrap()
+                .cabinet
+                .as_ref()
+                .unwrap()
+                .id
+                .unwrap();
+            let second = second_cabinet(&mut app);
+            delete_cabinet(&mut app, second);
+            assert!(app.cabinets.iter().all(|c| c.id != Some(second)), "effacé");
+
+            // Ni le cabinet actuel, ni le dernier.
+            let _ = app.update(admin_msg(A::AskDeleteCabinet(first)));
+            assert!(app.admin_form.is_none());
+            assert_eq!(
+                app.error.as_deref(),
+                Some("Changez d'abord de cabinet : vous travaillez dans celui-ci.")
+            );
+        }
+
+        #[test]
+        fn supprimer_un_cabinet_qui_a_servi() {
+            let mut app = app();
+            configure(&mut app);
+            let first = app
+                .session
+                .as_ref()
+                .unwrap()
+                .cabinet
+                .as_ref()
+                .unwrap()
+                .id
+                .unwrap();
+            let second = second_cabinet(&mut app);
+            let _ = app.update(Message::SwitchCabinet(second));
+            let _ = app.update(Message::Navigate(Page::Patients));
+            bill_new_consultation(&mut app);
+            let invoice = app.invoices[0].clone();
+            let pdf_before = pdf::render(&invoice, None, &app.visuals(&invoice.snapshot.issuer));
+
+            // Une consultation laissée en cours dans ce cabinet.
+            let _ = app.update(Message::NewConsultation);
+            let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
+                "Cervicalgie".into(),
+            )));
+            let _ = app.update(Message::SwitchCabinet(first));
+            let _ = app.update(Message::Navigate(Page::Settings));
+            delete_cabinet(&mut app, second);
+
+            let archived = app.cabinets.iter().find(|c| c.id == Some(second)).unwrap();
+            assert!(!archived.is_active(), "gardé, marqué supprimé");
+            assert!(
+                app.user_block()
+                    .cabinets
+                    .iter()
+                    .all(|(id, _, _)| *id != second)
+            );
+            assert_eq!(
+                app.default_cabinet_for(app.practitioner_id().unwrap()),
+                Some(first)
+            );
+            assert_eq!(app.db.invoice(invoice.id.unwrap()).unwrap(), invoice);
+            let pdf_after = pdf::render(&invoice, None, &app.visuals(&invoice.snapshot.issuer));
+            assert_eq!(pdf_before.ok(), pdf_after.ok(), "PDF identique");
+            let _ = app.update(Message::SwitchCabinet(second));
+            assert_eq!(
+                app.session.as_ref().unwrap().cabinet.as_ref().unwrap().id,
+                Some(first),
+                "on n'entre plus dans un cabinet supprimé"
+            );
+
+            // La consultation en cours se facture encore, au nom de ce cabinet.
+            let _ = app.update(Message::Navigate(Page::Patients));
+            let in_progress = stored(&app)
+                .into_iter()
+                .find(|c| c.status == Status::InProgress)
+                .and_then(|c| c.id)
+                .unwrap();
+            let _ = app.update(Message::ConsultationSelected(in_progress));
+            let _ = app.update(Message::Editor(EditorMessage::Close));
+            let _ = app.update(Message::Billing(BillingMessage::Confirm));
+            let billed = app
+                .invoices
+                .iter()
+                .find(|i| i.consultation_id == Some(in_progress))
+                .expect("facturée");
+            assert_eq!(billed.cabinet_id, Some(second));
+
+            // Rétablissement.
+            let _ = app.update(admin_msg(A::RestoreCabinet(second)));
+            assert!(
+                app.user_block()
+                    .cabinets
+                    .iter()
+                    .any(|(id, _, _)| *id == second)
+            );
+        }
+
+        #[test]
+        fn gerer_les_factures_d_un_praticien_retire() {
+            let (mut app, me, colleague) = colleague_with_invoice();
+            let patient = app.selected.unwrap();
+            let mine = app.invoices.clone();
+            retire(&mut app, colleague);
+            assert_eq!(app.retired_owners.len(), 1);
+
+            let _ = app.update(Message::InvoiceOwner(Some(colleague)));
+            assert_eq!(app.error, None);
+            let id = app.page_invoices()[0].id.unwrap();
+            assert_eq!(app.page_invoices()[0].practitioner_id, colleague);
+            assert_eq!(app.invoices, mine, "ses propres factures ne bougent pas");
+
+            // Impayée d'abord (la facturation du test l'a marquée payée).
+            app.db.set_payment(id, PaymentMethod::Card, None).unwrap();
+            let _ = app.update(Message::InvoiceOwner(Some(colleague)));
+            assert!(app.invoice(id).unwrap().paid_on.is_none());
+            let _ = app.update(Message::MarkInvoicePaid(id, PaymentMethod::Cash));
+            let paid = app.invoice(id).unwrap();
+            assert!(paid.paid_on.is_some());
+            assert_eq!(paid.payment_method, PaymentMethod::Cash);
+
+            let _ = app.update(Message::OpenSendInvoice(id));
+            assert_eq!(
+                app.error.as_deref(),
+                Some("Cette facture n'est pas la vôtre.")
+            );
+            assert!(app.send_form.is_none());
+            app.error = None;
+
+            let _ = app.update(Message::ConfirmCancelInvoice(id));
+            let credit = app
+                .page_invoices()
+                .iter()
+                .find(|i| i.is_credit_note())
+                .cloned()
+                .expect("avoir émis");
+            assert_eq!(credit.practitioner_id, colleague);
+            assert_eq!(credit.sequence, 2, "suite de sa numérotation");
+            assert_eq!(credit.snapshot.issuer.practitioner_family_name, "Moreau");
+            assert_eq!(app.invoices, mine);
+            assert!(
+                app.db
+                    .invoices()
+                    .unwrap()
+                    .iter()
+                    .all(|i| i.practitioner_id != me)
+            );
+
+            // L'onglet du patient reste celui du praticien connecté.
+            open_invoices_tab(&mut app, patient);
+            assert!(app.patient_invoices().is_empty());
+
+            // Un collègue actif n'est pas proposé.
+            let other = add(&mut app, "Paul", "Leroy", false);
+            let _ = app.update(Message::InvoiceOwner(Some(other)));
+            assert_eq!(app.error.as_deref(), Some(RESERVED));
+        }
+
+        #[test]
+        fn un_non_administrateur_ne_touche_pas_aux_factures_des_autres() {
+            let (mut app, me, colleague) = colleague_with_invoice();
+            // Camille facture aussi, puis on se connecte en Inès.
+            bill_new_consultation(&mut app);
+            let camille_invoice = app.invoices[0].id.unwrap();
+            let before = app.db.invoice(camille_invoice).unwrap();
+            let _ = app.update(Message::Lock);
+            login(&mut app, colleague, "collegue123");
+            assert!(!app.is_admin());
+            for message in [
+                Message::MarkInvoicePaid(camille_invoice, PaymentMethod::Cash),
+                Message::ConfirmCancelInvoice(camille_invoice),
+                Message::OpenInvoicePdf(camille_invoice),
+            ] {
+                app.error = None;
+                let _ = app.update(message);
+                assert!(app.error.is_some());
+            }
+            assert_eq!(app.db.invoice(camille_invoice).unwrap(), before);
+            assert_eq!(
+                app.db
+                    .invoices()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| i.is_credit_note())
+                    .count(),
+                0
+            );
+            let _ = app.update(Message::InvoiceOwner(Some(me)));
+            assert_eq!(app.error.as_deref(), Some(RESERVED));
+        }
     }
 }

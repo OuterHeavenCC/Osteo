@@ -88,6 +88,7 @@ impl SetupForm {
                 address_city: self.city.trim().into(),
                 phone: String::new(),
                 email: String::new(),
+                deleted_at: None,
             },
             siret: self.siret.trim().into(),
         })
@@ -222,9 +223,11 @@ impl std::fmt::Display for CabinetChoice {
     }
 }
 
+/// Les cabinets proposés (connexion, cabinet par défaut) : les actifs seulement.
 pub fn cabinet_choices(cabinets: &[Cabinet]) -> Vec<CabinetChoice> {
     cabinets
         .iter()
+        .filter(|c| c.is_active())
         .filter_map(|c| {
             Some(CabinetChoice {
                 id: c.id?,
@@ -240,24 +243,27 @@ pub fn login_view<'a>(
     practitioners: &'a [Practitioner],
     cabinets: &'a [Cabinet],
 ) -> Element<'a, AuthMessage> {
-    let people = Column::with_children(practitioners.iter().filter_map(|p| {
-        let id = p.id?;
-        Some(
-            button(
-                row![
-                    avatar(c, p.initials(), 40.0),
-                    text(p.full_name()).size(16).font(SEMIBOLD).color(c.text)
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
+    // Un praticien retiré n'est plus proposé.
+    let people = Column::with_children(practitioners.iter().filter(|p| p.is_active()).filter_map(
+        |p| {
+            let id = p.id?;
+            Some(
+                button(
+                    row![
+                        avatar(c, p.initials(), 40.0),
+                        text(p.full_name()).size(16).font(SEMIBOLD).color(c.text)
+                    ]
+                    .spacing(14)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(style::list_item(c, form.selected == Some(id)))
+                .on_press(AuthMessage::LoginSelect(id))
+                .into(),
             )
-            .width(Length::Fill)
-            .padding([10, 12])
-            .style(style::list_item(c, form.selected == Some(id)))
-            .on_press(AuthMessage::LoginSelect(id))
-            .into(),
-        )
-    }))
+        },
+    ))
     .spacing(6);
 
     let mut body = column![
@@ -268,9 +274,11 @@ pub fn login_view<'a>(
     .spacing(16)
     .max_width(460);
 
-    let selected = form
-        .selected
-        .and_then(|id| practitioners.iter().find(|p| p.id == Some(id)));
+    let selected = form.selected.and_then(|id| {
+        practitioners
+            .iter()
+            .find(|p| p.id == Some(id) && p.is_active())
+    });
     if let Some(p) = selected {
         let password =
             |placeholder: &'a str, value: &'a str, on_input: fn(String) -> AuthMessage| {

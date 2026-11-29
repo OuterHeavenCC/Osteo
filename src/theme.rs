@@ -434,6 +434,7 @@ mod tests {
             let pairs = [
                 (c.text, c.background, "texte sur fond"),
                 (c.text, c.surface, "texte sur carte"),
+                (c.text, c.surface_alt, "texte sur fond secondaire"),
                 (c.muted, c.surface, "texte secondaire sur carte"),
                 (c.muted, c.surface_alt, "texte secondaire sur liste"),
                 (c.on_accent, c.accent, "bouton principal"),

@@ -492,7 +492,7 @@ fn patient_invoices<'a>(c: &'static Colors, d: &Dossier<'a>) -> Element<'a, Mess
         invoice_row::view(
             c,
             i,
-            status,
+            Some(status),
             d.confirm_cancel,
             d.confirm_paid,
             ThirdColumn::Label,

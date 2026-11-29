@@ -61,7 +61,9 @@ pub fn header<'a>(c: &'static Colors, third: ThirdColumn) -> Element<'a, Message
 pub fn view<'a>(
     c: &'static Colors,
     i: &'a Invoice,
-    email: EmailStatus,
+    // `None` : pas d'envoi possible (facture d'un praticien retiré, qui
+    // partirait de la messagerie d'un autre).
+    email: Option<EmailStatus>,
     confirm_cancel: Option<i64>,
     confirm_paid: Option<i64>,
     third: ThirdColumn,
@@ -82,19 +84,21 @@ pub fn view<'a>(
     let mut actions = Row::new().spacing(6).align_y(Alignment::Center);
     actions = actions.push(small_button(c, "PDF", Message::OpenInvoicePdf(id)));
     // Envoi par e-mail : toujours cliquable, pour (r)envoyer.
-    let (label, sent_style) = match &email {
-        EmailStatus::Never => ("Envoyer".to_string(), None),
-        EmailStatus::Sent(at) => (format!("Envoyée le {}", at.format("%d/%m")), Some(true)),
-        EmailStatus::Failed(_) => ("Échec de l'envoi".to_string(), Some(false)),
-    };
-    let send = button(text(label).size(13))
-        .padding([5, 10])
-        .on_press(Message::OpenSendInvoice(id));
-    actions = actions.push(match sent_style {
-        None => send.style(style::secondary_button(c)),
-        Some(true) => send.style(style::success_button(c)),
-        Some(false) => send.style(style::alert_button(c, false)),
-    });
+    if let Some(email) = email {
+        let (label, sent_style) = match &email {
+            EmailStatus::Never => ("Envoyer".to_string(), None),
+            EmailStatus::Sent(at) => (format!("Envoyée le {}", at.format("%d/%m")), Some(true)),
+            EmailStatus::Failed(_) => ("Échec de l'envoi".to_string(), Some(false)),
+        };
+        let send = button(text(label).size(13))
+            .padding([5, 10])
+            .on_press(Message::OpenSendInvoice(id));
+        actions = actions.push(match sent_style {
+            None => send.style(style::secondary_button(c)),
+            Some(true) => send.style(style::success_button(c)),
+            Some(false) => send.style(style::alert_button(c, false)),
+        });
+    }
     if is_unpaid(i) {
         // Encaissement en deux temps : on choisit comment le patient a payé.
         actions = if confirm_paid == Some(id) {

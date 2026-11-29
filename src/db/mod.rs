@@ -28,9 +28,72 @@ use rusqlite::Connection;
 pub use rusqlite::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Une action refusée par une règle métier (et non par une panne) : la base
+/// n'a pas été modifiée. Elle voyage dans l'erreur rusqlite
+/// (`Error::ToSqlConversionFailure`, la seule variante qui porte une erreur
+/// quelconque sans feature supplémentaire), pour garder un seul `Result` ;
+/// `refusal(&erreur)` la retrouve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Il ne resterait aucun administrateur actif.
+    LastAdmin,
+    /// Il ne resterait aucun cabinet actif.
+    LastCabinet,
+    /// Un administrateur ne peut pas se retirer lui-même.
+    SelfRetirement,
+    /// On ne supprime pas le cabinet dans lequel on travaille.
+    CabinetInUse,
+}
+
+impl Refusal {
+    /// Le message affiché à l'utilisateur.
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::LastAdmin => "Il faut au moins un administrateur.",
+            Refusal::LastCabinet => "Il faut au moins un cabinet.",
+            Refusal::SelfRetirement => "Vous ne pouvez pas vous retirer vous-même.",
+            Refusal::CabinetInUse => "Changez d'abord de cabinet : vous travaillez dans celui-ci.",
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// `Refusal` → erreur rusqlite, pour l'opérateur `?`.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Error::ToSqlConversionFailure(Box::new(refusal))
+    }
+}
+
+/// Le refus métier contenu dans cette erreur, s'il y en a un.
+pub fn refusal(error: &Error) -> Option<Refusal> {
+    match error {
+        Error::ToSqlConversionFailure(inner) => inner.downcast_ref::<Refusal>().copied(),
+        _ => None,
+    }
+}
+
+/// Le texte à afficher pour une erreur : le message du refus s'il y en a un,
+/// sinon l'erreur technique précédée de `context` (« Retrait impossible »…).
+pub fn describe(error: &Error, context: &str) -> String {
+    match refusal(error) {
+        Some(refusal) => refusal.message().to_string(),
+        None => format!("{context} : {error}"),
+    }
+}
+
 pub use backup::{BackupInfo, inspect_backup};
+pub use cabinets::{CabinetRemoval, CabinetSummary};
 pub use invoices::{NewInvoice, Numbering};
 pub use patients::DeletionSummary;
+pub use practitioners::RetirementSummary;
 
 pub struct Db {
     conn: Connection,

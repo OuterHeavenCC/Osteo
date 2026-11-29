@@ -5,9 +5,12 @@
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
-use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{
+    Column, button, checkbox, column, container, row, scrollable, space, text, text_input,
+};
 use iced::{Alignment, Element, Length};
 
+use super::admin::AdminMessage;
 use super::{avatar, style};
 use crate::auth;
 use crate::db::BackupInfo;
@@ -51,7 +54,12 @@ pub enum SettingsMessage {
     CloseCabinet,
     // Praticiens.
     NewPractitionerChanged(NewPractitionerField, String),
+    /// Case « Administrateur » du formulaire d'ajout.
+    NewPractitionerAdmin(bool),
     AddPractitioner,
+    // Administration (statut, retrait, suppression de cabinet) : traitée par
+    // l'application.
+    Admin(AdminMessage),
     // Réglages des sauvegardes.
     BackupChanged(BackupField, String),
     SaveBackupSettings,
@@ -65,6 +73,36 @@ pub enum SettingsMessage {
     OpenBackupDir,
     // Import d'une base d'un autre logiciel (traité par l'application).
     StartImport,
+}
+
+impl SettingsMessage {
+    /// Ce message est-il réservé aux administrateurs ? Pas de `_` : chaque
+    /// nouvelle variante oblige à trancher. Ouvert à tous : consulter la
+    /// fiche d'un cabinet et y enregistrer son propre SIRET.
+    pub fn requires_admin(&self) -> bool {
+        match self {
+            SettingsMessage::EditCabinet(_)
+            | SettingsMessage::CabinetChanged(CabinetField::Siret, _)
+            | SettingsMessage::SaveCabinet
+            | SettingsMessage::CloseCabinet => false,
+            SettingsMessage::NewCabinet
+            | SettingsMessage::CabinetChanged(_, _)
+            | SettingsMessage::NewPractitionerChanged(_, _)
+            | SettingsMessage::NewPractitionerAdmin(_)
+            | SettingsMessage::AddPractitioner
+            | SettingsMessage::Admin(_)
+            | SettingsMessage::BackupChanged(_, _)
+            | SettingsMessage::SaveBackupSettings
+            | SettingsMessage::BackupNow
+            | SettingsMessage::ExportBackup
+            | SettingsMessage::PickRestore
+            | SettingsMessage::ConfirmRestore
+            | SettingsMessage::AbortRestore
+            | SettingsMessage::PickBackupDir
+            | SettingsMessage::OpenBackupDir
+            | SettingsMessage::StartImport => true,
+        }
+    }
 }
 
 /// Le cabinet en cours de modification (ou de création si `id` est `None`).
@@ -126,6 +164,7 @@ impl CabinetEditor {
             address_city: trim(&c.address_city),
             phone: trim(&c.phone),
             email: trim(&c.email),
+            deleted_at: c.deleted_at,
         };
         if cabinet.name.is_empty() && cabinet.address_city.is_empty() {
             return Err("Donnez au moins un nom ou une ville au cabinet.".into());
@@ -141,6 +180,8 @@ pub struct NewPractitionerForm {
     family_name: String,
     password: String,
     confirm: String,
+    /// Case « Administrateur » (décochée par défaut).
+    admin: bool,
     pub error: Option<String>,
     /// Nom du dernier praticien ajouté, pour le confirmer à l'écran.
     pub added: Option<String>,
@@ -152,10 +193,9 @@ impl NewPractitionerForm {
             return Err("Le nom est obligatoire.".into());
         }
         auth::validate_new(&self.password, &self.confirm)?;
-        Ok((
-            Practitioner::new(&self.first_name, &self.family_name),
-            self.password.clone(),
-        ))
+        let mut practitioner = Practitioner::new(&self.first_name, &self.family_name);
+        practitioner.is_admin = self.admin;
+        Ok((practitioner, self.password.clone()))
     }
 }
 
@@ -205,6 +245,10 @@ impl SettingsForm {
                 };
                 *target = value;
                 f.added = None;
+            }
+            SettingsMessage::NewPractitionerAdmin(admin) => {
+                self.new_practitioner.admin = admin;
+                self.new_practitioner.added = None;
             }
             SettingsMessage::BackupChanged(field, value) => {
                 match field {
@@ -265,6 +309,11 @@ pub struct SettingsData<'a> {
     pub current_cabinet: Option<i64>,
     pub practitioners: &'a [Practitioner],
     pub backups: BackupStatus<'a>,
+    /// Le praticien connecté (pour « Vous » et pour ne pas se retirer soi-même).
+    pub me: Option<i64>,
+    /// Le praticien connecté est-il administrateur ? Sinon, la page se
+    /// réduit à la consultation des cabinets et à son SIRET.
+    pub is_admin: bool,
 }
 
 // ───────────────────────────── Affichage ─────────────────────────────
@@ -280,10 +329,9 @@ pub fn view<'a>(
                 text("Paramètres").size(22).font(BOLD).color(c.text),
                 text("Réglages communs à tous les praticiens. Vos réglages personnels (tarifs, tampon, mot de passe…) sont dans « Mon profil », en cliquant sur votre nom en bas à gauche.")
                     .color(c.muted),
+                restricted_banner(c, &data),
                 cabinets_card(c, form, &data),
-                practitioners_card(c, form, data.practitioners),
-                backups_card(c, form, &data.backups),
-                import_card(c),
+                reserved_cards(c, form, &data),
             ]
             .spacing(20)
             .max_width(900),
@@ -294,49 +342,98 @@ pub fn view<'a>(
     .into()
 }
 
+/// Les cartes de l'administrateur seulement : praticiens, sauvegardes, import.
+fn reserved_cards<'a>(
+    c: &'static Colors,
+    form: &'a SettingsForm,
+    data: &SettingsData<'a>,
+) -> Element<'a, SettingsMessage> {
+    if !data.is_admin {
+        return space().into();
+    }
+    column![
+        practitioners_card(c, form, data.practitioners, data.me),
+        backups_card(c, form, &data.backups),
+        import_card(c),
+    ]
+    .spacing(20)
+    .into()
+}
+
+/// Pour un non-administrateur : qui administre, et ce qui lui reste ouvert.
+fn restricted_banner<'a>(
+    c: &'static Colors,
+    data: &SettingsData<'a>,
+) -> Element<'a, SettingsMessage> {
+    if data.is_admin {
+        return space().into();
+    }
+    let admins: Vec<String> = data
+        .practitioners
+        .iter()
+        .filter(|p| p.is_admin && p.is_active())
+        .map(|p| p.full_name())
+        .collect();
+    container(
+        text(format!(
+            "Les réglages du cabinet sont réservés à l'administrateur ({}). Vous pouvez \
+             consulter les cabinets et y enregistrer votre SIRET.",
+            admins.join(", ")
+        ))
+        .size(13)
+        .color(c.text),
+    )
+    .padding([10, 14])
+    .width(Length::Fill)
+    .style(style::filled(c.surface_alt))
+    .into()
+}
+
 fn cabinets_card<'a>(
     c: &'static Colors,
     form: &'a SettingsForm,
     data: &SettingsData<'a>,
 ) -> Element<'a, SettingsMessage> {
-    let list = Column::with_children(data.cabinets.iter().filter_map(|cabinet| {
-        let id = cabinet.id?;
-        let editing = form
-            .cabinet
-            .as_ref()
-            .is_some_and(|e| e.draft.id == Some(id));
-        let mut label = column![text(cabinet.display_name()).font(SEMIBOLD).color(c.text)];
-        let address = format!(
-            "{} {} {}",
-            cabinet.address_street, cabinet.address_zipcode, cabinet.address_city
-        );
-        if !address.trim().is_empty() {
-            label = label.push(text(address.trim().to_string()).size(12).color(c.muted));
-        }
-        let mut line = row![label.width(Length::Fill)]
-            .spacing(10)
-            .align_y(Alignment::Center);
-        if data.current_cabinet == Some(id) {
-            line = line.push(
-                container(
-                    text("Cabinet actuel")
-                        .size(12)
-                        .font(SEMIBOLD)
-                        .color(c.accent_text),
-                )
-                .padding([3, 8])
-                .style(style::tag(c, c.accent_soft)),
+    let list = Column::with_children(data.cabinets.iter().filter(|c| c.is_active()).filter_map(
+        |cabinet| {
+            let id = cabinet.id?;
+            let editing = form
+                .cabinet
+                .as_ref()
+                .is_some_and(|e| e.draft.id == Some(id));
+            let mut label = column![text(cabinet.display_name()).font(SEMIBOLD).color(c.text)];
+            let address = format!(
+                "{} {} {}",
+                cabinet.address_street, cabinet.address_zipcode, cabinet.address_city
             );
-        }
-        Some(
-            button(line)
-                .width(Length::Fill)
-                .padding([10, 12])
-                .style(style::list_item(c, editing))
-                .on_press(SettingsMessage::EditCabinet(id))
-                .into(),
-        )
-    }))
+            if !address.trim().is_empty() {
+                label = label.push(text(address.trim().to_string()).size(12).color(c.muted));
+            }
+            let mut line = row![label.width(Length::Fill)]
+                .spacing(10)
+                .align_y(Alignment::Center);
+            if data.current_cabinet == Some(id) {
+                line = line.push(
+                    container(
+                        text("Cabinet actuel")
+                            .size(12)
+                            .font(SEMIBOLD)
+                            .color(c.accent_text),
+                    )
+                    .padding([3, 8])
+                    .style(style::tag(c, c.accent_soft)),
+                );
+            }
+            Some(
+                button(line)
+                    .width(Length::Fill)
+                    .padding([10, 12])
+                    .style(style::list_item(c, editing))
+                    .on_press(SettingsMessage::EditCabinet(id))
+                    .into(),
+            )
+        },
+    ))
     .spacing(4);
 
     let mut content = column![
@@ -348,8 +445,14 @@ fn cabinets_card<'a>(
     .spacing(12);
 
     match &form.cabinet {
-        Some(editor) => content = content.push(cabinet_editor(c, editor)),
-        None => {
+        Some(editor) => {
+            // On ne supprime pas le cabinet où l'on travaille.
+            let deletable = data.is_admin
+                && editor.draft.id.is_some()
+                && editor.draft.id != data.current_cabinet;
+            content = content.push(cabinet_editor(c, editor, data.is_admin, deletable))
+        }
+        None if data.is_admin => {
             content = content.push(
                 button(text("+ Ajouter un cabinet").font(SEMIBOLD))
                     .padding([8, 14])
@@ -357,23 +460,84 @@ fn cabinets_card<'a>(
                     .on_press(SettingsMessage::NewCabinet),
             )
         }
+        None => {}
+    }
+
+    // Les cabinets supprimés, que l'administrateur peut rétablir.
+    let deleted: Vec<&Cabinet> = data.cabinets.iter().filter(|c| !c.is_active()).collect();
+    if data.is_admin && !deleted.is_empty() {
+        let rows = Column::with_children(deleted.into_iter().filter_map(|cabinet| {
+            let id = cabinet.id?;
+            let since = cabinet
+                .deleted_at
+                .map(|d| format!(" · supprimé le {}", d.format("%d/%m/%Y")))
+                .unwrap_or_default();
+            Some(
+                row![
+                    text(format!("{}{since}", cabinet.display_name()))
+                        .color(c.muted)
+                        .width(Length::Fill),
+                    button(text("Rétablir").size(13))
+                        .padding([5, 10])
+                        .style(style::secondary_button(c))
+                        .on_press(SettingsMessage::Admin(AdminMessage::RestoreCabinet(id))),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            )
+        }))
+        .spacing(6);
+        content = content.push(super::hline(c)).push(
+            column![
+                text("Cabinets supprimés").font(SEMIBOLD).color(c.text),
+                text("Ils ne sont plus proposés ; leurs consultations et factures les gardent.")
+                    .size(12)
+                    .color(c.muted),
+                rows,
+            ]
+            .spacing(8),
+        );
     }
 
     card(c, "Cabinets", content)
 }
 
+/// « Supprimer… » dans la fiche d'un cabinet, si c'est permis.
+fn delete_button<'a>(
+    c: &'static Colors,
+    editor: &CabinetEditor,
+    deletable: bool,
+) -> Element<'a, SettingsMessage> {
+    match editor.draft.id.filter(|_| deletable) {
+        Some(id) => button(text("Supprimer…").font(SEMIBOLD))
+            .padding([8, 14])
+            .style(style::alert_button(c, false))
+            .on_press(SettingsMessage::Admin(AdminMessage::AskDeleteCabinet(id)))
+            .into(),
+        None => space().width(0).into(),
+    }
+}
+
+/// La fiche d'un cabinet. Un non-administrateur (`is_admin` faux) ne peut y
+/// modifier que son SIRET ; `deletable` affiche « Supprimer… ».
 fn cabinet_editor<'a>(
     c: &'static Colors,
     editor: &'a CabinetEditor,
+    is_admin: bool,
+    deletable: bool,
 ) -> Element<'a, SettingsMessage> {
     let input = |field: CabinetField,
                  label: &'a str,
                  placeholder: &'a str|
      -> Element<'a, SettingsMessage> {
+        let editable = is_admin || field == CabinetField::Siret;
         column![
             text(label).size(13).font(SEMIBOLD).color(c.text),
             text_input(placeholder, editor.value(field))
-                .on_input(move |v| SettingsMessage::CabinetChanged(field, v))
+                .on_input_maybe(
+                    editable.then_some(move |v| SettingsMessage::CabinetChanged(field, v))
+                )
                 .padding([10, 12])
                 .style(style::input(c)),
         ]
@@ -422,15 +586,20 @@ fn cabinet_editor<'a>(
                 .color(c.muted),
             row![
                 container(status).width(Length::Fill),
+                delete_button(c, editor, deletable),
+            ]
+            .push(
                 button(text("Fermer").font(SEMIBOLD))
                     .padding([8, 14])
                     .style(style::secondary_button(c))
                     .on_press(SettingsMessage::CloseCabinet),
+            )
+            .push(
                 button(text("Enregistrer").font(SEMIBOLD))
                     .padding([8, 16])
                     .style(style::primary_button(c))
                     .on_press_maybe(editor.dirty.then_some(SettingsMessage::SaveCabinet)),
-            ]
+            )
             .spacing(10)
             .align_y(Alignment::Center),
         ]
@@ -446,15 +615,73 @@ fn practitioners_card<'a>(
     c: &'static Colors,
     form: &'a SettingsForm,
     practitioners: &'a [Practitioner],
+    me: Option<i64>,
 ) -> Element<'a, SettingsMessage> {
-    let list = Column::with_children(practitioners.iter().map(|p| {
-        row![
-            avatar(c, p.initials(), 32.0),
-            text(p.full_name()).color(c.text)
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
+    // Les actifs d'abord, puis les retirés.
+    let ordered = practitioners
+        .iter()
+        .filter(|p| p.is_active())
+        .chain(practitioners.iter().filter(|p| !p.is_active()));
+    let list = Column::with_children(ordered.filter_map(|p| {
+        let id = p.id?;
+        let admin = |message| SettingsMessage::Admin(message);
+        let mut line = row![avatar(c, p.initials(), 32.0)]
+            .spacing(12)
+            .align_y(Alignment::Center);
+        let mut name =
+            row![text(p.full_name()).color(if p.is_active() { c.text } else { c.muted })]
+                .spacing(8)
+                .align_y(Alignment::Center);
+        if Some(id) == me {
+            name = name.push(text("Vous").size(12).color(c.muted));
+        }
+        if p.is_admin {
+            name = name.push(
+                container(
+                    text("Administrateur")
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(c.accent_text),
+                )
+                .padding([3, 8])
+                .style(style::tag(c, c.accent_soft)),
+            );
+        }
+        line = line.push(name.width(Length::Fill));
+        match p.retired_at {
+            None => {
+                line = line.push(
+                    checkbox(p.is_admin)
+                        .label("Administrateur")
+                        .on_toggle(move |on| admin(AdminMessage::ToggleAdmin(id, on)))
+                        .size(16)
+                        .text_size(13),
+                );
+                if Some(id) != me {
+                    line = line.push(
+                        button(text("Retirer…").size(13))
+                            .padding([5, 10])
+                            .style(style::alert_button(c, false))
+                            .on_press(admin(AdminMessage::AskRetire(id))),
+                    );
+                }
+            }
+            Some(at) => {
+                line = line
+                    .push(
+                        text(format!("Accès retiré le {}", at.format("%d/%m/%Y")))
+                            .size(12)
+                            .color(c.muted),
+                    )
+                    .push(
+                        button(text("Réintégrer").size(13))
+                            .padding([5, 10])
+                            .style(style::secondary_button(c))
+                            .on_press(admin(AdminMessage::Reinstate(id))),
+                    );
+            }
+        }
+        Some(line.into())
     }))
     .spacing(8);
 
@@ -505,6 +732,11 @@ fn practitioners_card<'a>(
                 input(NewPractitionerField::Confirm, "Confirmation *", &f.confirm, true),
             ]
             .spacing(16),
+            checkbox(f.admin)
+                .label("Administrateur (réglages du cabinet, praticiens, sauvegardes)")
+                .on_toggle(SettingsMessage::NewPractitionerAdmin)
+                .size(16)
+                .text_size(13),
             text("Les dossiers patients sont communs à tous les praticiens ; les factures et tarifs restent propres à chacun.")
                 .size(12)
                 .color(c.muted),

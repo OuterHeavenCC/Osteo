@@ -4,6 +4,7 @@
 //! `view(...) -> Element<Message>`. Ces fonctions ne font que *décrire*
 //! l'interface : elles lisent l'état, ne le modifient jamais.
 
+pub mod admin;
 pub mod auth;
 pub mod billing;
 pub mod calendar;

@@ -211,6 +211,41 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     Sql("
     ALTER TABLE patients ADD COLUMN deleted_at TEXT;
     "),
+    // 10 — Administrateurs, praticiens retirés, cabinets supprimés. Un
+    // praticien ou un cabinet auquel renvoient des factures ne peut pas
+    // disparaître : on le marque (NULL = actif). Le praticien le plus ancien
+    // devient administrateur ; les triggers garantissent ensuite qu'il reste
+    // toujours un administrateur actif et un cabinet actif.
+    Sql("
+    ALTER TABLE practitioners ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0
+        CHECK (is_admin IN (0, 1));
+    ALTER TABLE practitioners ADD COLUMN retired_at TEXT;
+    ALTER TABLE cabinets ADD COLUMN deleted_at TEXT;
+
+    UPDATE practitioners SET is_admin = 1
+     WHERE id = (SELECT MIN(id) FROM practitioners);
+
+    CREATE TRIGGER practitioners_keep_an_admin
+    AFTER UPDATE OF is_admin, retired_at ON practitioners
+    WHEN NOT EXISTS (SELECT 1 FROM practitioners WHERE is_admin = 1 AND retired_at IS NULL)
+    BEGIN
+        SELECT RAISE(ABORT, 'il faut au moins un administrateur');
+    END;
+
+    CREATE TRIGGER cabinets_keep_one_on_update
+    AFTER UPDATE OF deleted_at ON cabinets
+    WHEN NOT EXISTS (SELECT 1 FROM cabinets WHERE deleted_at IS NULL)
+    BEGIN
+        SELECT RAISE(ABORT, 'il faut au moins un cabinet');
+    END;
+
+    CREATE TRIGGER cabinets_keep_one_on_delete
+    AFTER DELETE ON cabinets
+    WHEN NOT EXISTS (SELECT 1 FROM cabinets WHERE deleted_at IS NULL)
+    BEGIN
+        SELECT RAISE(ABORT, 'il faut au moins un cabinet');
+    END;
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -371,6 +406,7 @@ impl LegacySettings {
             address_city: self.address_city.clone(),
             phone: self.phone.clone(),
             email: self.email.clone(),
+            deleted_at: None,
         }
     }
 }
@@ -748,12 +784,97 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert!(version >= 9);
         let deleted: Option<String> = conn
             .query_row("SELECT deleted_at FROM patients WHERE id = 1", [], |r| {
                 r.get(0)
             })
             .unwrap();
         assert_eq!(deleted, None, "un patient existant reste actif");
+    }
+
+    #[test]
+    fn migration_10_le_plus_ancien_devient_administrateur() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_until(&mut conn, 9).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at)
+                 VALUES (3, 'Leroy', '{}', '2026-03-01'),
+                        (1, 'Dupont', '{}', '2026-01-01'),
+                        (2, 'Martin', '{}', '2026-02-01');
+             INSERT INTO cabinets (id, data) VALUES (1, '{}'), (2, '{}');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let admins: Vec<i64> = conn
+            .prepare("SELECT id FROM practitioners WHERE is_admin = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(admins, vec![1]);
+        let marked: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM practitioners WHERE retired_at IS NOT NULL)
+                      + (SELECT COUNT(*) FROM cabinets WHERE deleted_at IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 0, "personne n'est retiré, aucun cabinet supprimé");
+
+        // Base vide : aucun administrateur, et aucune erreur.
+        let mut empty = Connection::open_in_memory().unwrap();
+        run(&mut empty).unwrap();
+        let count: i64 = empty
+            .query_row(
+                "SELECT COUNT(*) FROM practitioners WHERE is_admin = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn les_triggers_gardent_un_administrateur_et_un_cabinet() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at, is_admin)
+                 VALUES (1, 'Dupont', '{}', '', 1), (2, 'Martin', '{}', '', 0);
+             INSERT INTO cabinets (id, data) VALUES (1, '{}'), (2, '{}');",
+        )
+        .unwrap();
+        let err = conn
+            .execute("UPDATE practitioners SET is_admin = 0 WHERE id = 1", [])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("il faut au moins un administrateur")
+        );
+        assert!(
+            conn.execute("UPDATE practitioners SET retired_at = 'x' WHERE id = 1", [])
+                .is_err()
+        );
+        // Retirer un non-administrateur reste possible.
+        conn.execute("UPDATE practitioners SET retired_at = 'x' WHERE id = 2", [])
+            .unwrap();
+
+        conn.execute("UPDATE cabinets SET deleted_at = 'x' WHERE id = 1", [])
+            .unwrap();
+        let err = conn
+            .execute("UPDATE cabinets SET deleted_at = 'x' WHERE id = 2", [])
+            .unwrap_err();
+        assert!(err.to_string().contains("il faut au moins un cabinet"));
+        assert!(
+            conn.execute("DELETE FROM cabinets WHERE id = 2", [])
+                .is_err()
+        );
+        conn.execute("DELETE FROM cabinets WHERE id = 1", [])
+            .unwrap();
     }
 }

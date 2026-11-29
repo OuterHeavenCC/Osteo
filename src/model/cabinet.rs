@@ -1,5 +1,6 @@
 //! Les cabinets (lieux d'exercice).
 
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
 /// Un cabinet. Les champs sont stockés en JSON (voir `db/cabinets.rs`).
@@ -16,9 +17,19 @@ pub struct Cabinet {
     pub address_city: String,
     pub phone: String,
     pub email: String,
+    /// Pas dans le JSON non plus : date de suppression (colonne
+    /// `deleted_at`). Un cabinet supprimé n'est plus proposé, mais les
+    /// consultations et factures qui y ont été faites le gardent.
+    #[serde(skip)]
+    pub deleted_at: Option<NaiveDateTime>,
 }
 
 impl Cabinet {
+    /// Le cabinet est-il encore proposé (connexion, changement de cabinet) ?
+    pub fn is_active(&self) -> bool {
+        self.deleted_at.is_none()
+    }
+
     /// Le nom affiché : le nom donné, sinon la ville, sinon « Cabinet ».
     pub fn display_name(&self) -> String {
         [self.name.trim(), self.address_city.trim()]
