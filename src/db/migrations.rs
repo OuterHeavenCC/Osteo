@@ -246,6 +246,67 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         SELECT RAISE(ABORT, 'il faut au moins un cabinet');
     END;
     "),
+    // 11 — Sexe « non binaire » ('N'). SQLite ne sait pas modifier une
+    // contrainte CHECK : on reconstruit la table à l'identique (mêmes
+    // colonnes, même ordre, mêmes id), seule la contrainte de `sex` change.
+    // Les tables filles désignent `patients` par son nom : après le
+    // renommage, leurs clés étrangères visent la nouvelle table. Les clés
+    // sont coupées pendant les migrations, et vérifiées avant le commit
+    // (voir `apply`).
+    Sql("
+    CREATE TABLE patients_v11 (
+        id                 INTEGER PRIMARY KEY,
+        family_name        TEXT NOT NULL,
+        birth_name         TEXT NOT NULL DEFAULT '',
+        first_name         TEXT NOT NULL DEFAULT '',
+        birth_date         TEXT NOT NULL,             -- AAAA-MM-JJ
+        sex                TEXT CHECK (sex IN ('F', 'M', 'N')),
+        laterality         TEXT CHECK (laterality IN ('L', 'R')),
+
+        mobile_phone       TEXT NOT NULL DEFAULT '',
+        phone              TEXT NOT NULL DEFAULT '',
+        email              TEXT NOT NULL DEFAULT '',
+        address_street     TEXT NOT NULL DEFAULT '',
+        address_complement TEXT NOT NULL DEFAULT '',
+        address_zipcode    TEXT NOT NULL DEFAULT '',
+        address_city       TEXT NOT NULL DEFAULT '',
+
+        job                TEXT NOT NULL DEFAULT '',
+        hobbies            TEXT NOT NULL DEFAULT '',
+        smoker             INTEGER NOT NULL DEFAULT 0,
+        doctor_id          INTEGER REFERENCES doctors(id) ON DELETE SET NULL,
+        important_info     TEXT NOT NULL DEFAULT '',
+
+        current_treatment  TEXT NOT NULL DEFAULT '',
+        surgical_history   TEXT NOT NULL DEFAULT '',
+        medical_history    TEXT NOT NULL DEFAULT '',
+        family_history     TEXT NOT NULL DEFAULT '',
+        trauma_history     TEXT NOT NULL DEFAULT '',
+        medical_reports    TEXT NOT NULL DEFAULT '',
+
+        consent_date       TEXT,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT,
+        deleted_at         TEXT
+    );
+
+    INSERT INTO patients_v11 (id, family_name, birth_name, first_name, birth_date, sex,
+        laterality, mobile_phone, phone, email, address_street, address_complement,
+        address_zipcode, address_city, job, hobbies, smoker, doctor_id, important_info,
+        current_treatment, surgical_history, medical_history, family_history, trauma_history,
+        medical_reports, consent_date, created_at, updated_at, deleted_at)
+    SELECT id, family_name, birth_name, first_name, birth_date, sex,
+        laterality, mobile_phone, phone, email, address_street, address_complement,
+        address_zipcode, address_city, job, hobbies, smoker, doctor_id, important_info,
+        current_treatment, surgical_history, medical_history, family_history, trauma_history,
+        medical_reports, consent_date, created_at, updated_at, deleted_at
+    FROM patients;
+
+    DROP TABLE patients;
+    ALTER TABLE patients_v11 RENAME TO patients;
+
+    CREATE INDEX patients_by_name ON patients (family_name COLLATE NOCASE, first_name COLLATE NOCASE);
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -510,23 +571,68 @@ pub fn run(conn: &mut Connection) -> Result<()> {
 /// Applique les migrations jusqu'à la version `target` incluse (les tests
 /// s'en servent pour fabriquer une base d'une ancienne version).
 pub(super) fn run_until(conn: &mut Connection, target: usize) -> Result<()> {
+    apply(conn, MIGRATIONS, target)
+}
+
+/// Applique `migrations[current..target]`, où `current` est la version de la
+/// base. Séparée de `run_until` pour que les tests puissent lui passer leur
+/// propre liste.
+///
+/// Les clés étrangères sont désactivées pendant les migrations : c'est la
+/// procédure officielle de SQLite pour reconstruire une table à laquelle
+/// d'autres renvoient (https://sqlite.org/lang_altertable.html#otheralter).
+/// Clés actives, `DROP TABLE patients` serait refusé par les `ON DELETE
+/// RESTRICT` des consultations et factures. En échange, chaque migration
+/// passe `PRAGMA foreign_key_check` avant son `commit` : si elle a cassé une
+/// référence, elle est annulée en entier.
+fn apply(conn: &mut Connection, migrations: &[Migration], target: usize) -> Result<()> {
     // SQLite ne connaît que des entiers signés : on lit un `i64`, puis on le
     // convertit en `usize` (le type des indices de tableau en Rust).
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let current = current as usize;
+    if current >= target.min(migrations.len()) {
+        return Ok(());
+    }
 
+    // `PRAGMA foreign_keys` est sans effet dans une transaction : on le
+    // change avant d'ouvrir la première.
+    let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = apply_each(conn, migrations, current, target);
+    // On rétablit la valeur d'origine même si une migration a échoué ; la
+    // première erreur reste celle qu'on renvoie.
+    let restored = conn.pragma_update(None, "foreign_keys", foreign_keys);
+    result.and(restored)
+}
+
+fn apply_each(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    current: usize,
+    target: usize,
+) -> Result<()> {
     // `skip(current)` saute les migrations déjà appliquées.
-    for (index, migration) in MIGRATIONS
-        .iter()
-        .enumerate()
-        .take(target)
-        .skip(current as usize)
-    {
+    for (index, migration) in migrations.iter().enumerate().take(target).skip(current) {
         // Une transaction par migration : soit tout passe, soit rien.
         let tx = conn.transaction()?;
         match migration {
             Sql(sql) => tx.execute_batch(sql)?,
             // `&tx` : une `Transaction` s'utilise comme une `Connection`.
             Code(step) => step(&tx)?,
+        }
+        // Une ligne renvoyée = une référence cassée. Abandonner `tx` sans
+        // `commit` (en sortant par `?`) annule la migration.
+        let broken: Option<String> = tx
+            .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
+            .optional()?;
+        if let Some(table) = broken {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                Some(format!(
+                    "la migration {} casse une clé étrangère de la table {table}",
+                    index + 1
+                )),
+            ));
         }
         tx.pragma_update(None, "user_version", index as i64 + 1)?;
         tx.commit()?;
@@ -876,5 +982,175 @@ mod tests {
         );
         conn.execute("DELETE FROM cabinets WHERE id = 1", [])
             .unwrap();
+    }
+
+    fn foreign_keys(conn: &Connection) -> bool {
+        conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn les_migrations_retablissent_les_cles_etrangeres() {
+        let mut on = Connection::open_in_memory().unwrap();
+        on.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut on).unwrap();
+        assert!(foreign_keys(&on));
+
+        // La SQLite embarquée par rusqlite les active par défaut : on les
+        // coupe explicitement.
+        let mut off = Connection::open_in_memory().unwrap();
+        off.pragma_update(None, "foreign_keys", false).unwrap();
+        run(&mut off).unwrap();
+        assert!(!foreign_keys(&off));
+    }
+
+    #[test]
+    fn une_migration_qui_casse_une_reference_est_annulee() {
+        const STEPS: &[Migration] = &[
+            Sql("CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (parent_id INTEGER NOT NULL REFERENCES parent(id));
+                 INSERT INTO parent (id) VALUES (1);
+                 INSERT INTO child (parent_id) VALUES (1);"),
+            Sql("DELETE FROM parent;"),
+        ];
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let err = apply(&mut conn, STEPS, STEPS.len()).unwrap_err();
+        assert!(err.to_string().contains("migration 2"), "{err}");
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1, "seule la première migration est passée");
+        let parents: i64 = conn
+            .query_row("SELECT COUNT(*) FROM parent", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(parents, 1, "la suppression a été annulée");
+        assert!(foreign_keys(&conn), "les clés étrangères sont rétablies");
+    }
+
+    /// Toutes les lignes de `patients`, chaque colonne lue comme texte.
+    fn patients_rows(conn: &Connection) -> Vec<Vec<Option<String>>> {
+        let mut stmt = conn.prepare("SELECT * FROM patients ORDER BY id").unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |row| {
+            (0..n)
+                .map(|i| {
+                    let value: rusqlite::types::Value = row.get(i)?;
+                    Ok(match value {
+                        rusqlite::types::Value::Null => None,
+                        rusqlite::types::Value::Integer(v) => Some(v.to_string()),
+                        rusqlite::types::Value::Text(v) => Some(v),
+                        other => Some(format!("{other:?}")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    fn patients_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM pragma_table_info('patients')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migration_11_non_binaire_sans_perte() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_until(&mut conn, 10).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at, is_admin)
+                 VALUES (1, 'Dupont', '{}', '', 1);
+             INSERT INTO cabinets (id, data) VALUES (1, '{}');
+             INSERT INTO doctors (id, family_name) VALUES (1, 'Durand');
+             INSERT INTO patients (id, family_name, first_name, birth_date, sex, laterality,
+                 smoker, doctor_id, important_info, consent_date, created_at)
+                 VALUES (1, 'Martin', 'Léa', '1992-03-12', 'F', 'R', 1, 1, 'Allergie',
+                         '2026-01-01', '2026-01-01');
+             INSERT INTO patients (id, family_name, birth_date, sex, created_at)
+                 VALUES (2, 'Petit', '1980-01-01', 'M', '2026-01-02');
+             INSERT INTO patients (id, family_name, birth_date, created_at, deleted_at)
+                 VALUES (3, '', '0001-01-01', '2026-01-03', '2026-06-01');
+             INSERT INTO consultations (id, patient_id, date, kind, status)
+                 VALUES (1, 1, '2026-11-27 10:00:00', 'normal', 'closed'),
+                        (2, 3, '2026-11-28 10:00:00', 'normal', 'closed');
+             INSERT INTO documents (patient_id, name, document_date, format, data, added_at)
+                 VALUES (2, 'Radio', '2026-03-12', 'pdf', X'25504446', '');
+             INSERT INTO invoices (id, kind, practitioner_id, year, sequence, date, patient_id,
+                 consultation_id, amount_cents, payment_method, cancels, snapshot)
+                 VALUES (1, 'invoice', 1, 2026, 1, '', 1, 1, 5500, 'card', NULL, '{}'),
+                        (2, 'credit_note', 1, 2026, 2, '', 1, 1, -5500, 'card', 1, '{}');",
+        )
+        .unwrap();
+        let columns = patients_columns(&conn);
+        let before = patients_rows(&conn);
+
+        run(&mut conn).unwrap();
+
+        assert_eq!(
+            patients_columns(&conn),
+            columns,
+            "mêmes colonnes, même ordre"
+        );
+        assert_eq!(patients_rows(&conn), before, "aucune valeur ne change");
+        assert!(foreign_keys(&conn));
+        let broken: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'patients_by_name'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+
+        // La contrainte accepte désormais 'N', et seulement F, M, N.
+        conn.execute("UPDATE patients SET sex = 'N' WHERE id = 2", [])
+            .unwrap();
+        assert!(
+            conn.execute("UPDATE patients SET sex = 'Z' WHERE id = 2", [])
+                .is_err()
+        );
+        // Les clés étrangères des tables filles visent la nouvelle table.
+        assert!(
+            conn.execute("DELETE FROM patients WHERE id = 1", [])
+                .is_err(),
+            "un patient facturé ne peut pas disparaître"
+        );
+        assert!(
+            conn.execute("DELETE FROM patients WHERE id = 2", [])
+                .is_err(),
+            "un patient avec un document non plus"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO consultations (patient_id, date, kind, status)
+                 VALUES (99, '2026-11-29 10:00:00', 'normal', 'closed')",
+                []
+            )
+            .is_err(),
+            "une consultation doit viser un patient existant"
+        );
+        // Les factures restent immuables.
+        assert!(
+            conn.execute("DELETE FROM invoices WHERE id = 2", [])
+                .is_err()
+        );
+        let invoices: i64 = conn
+            .query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(invoices, 2);
     }
 }

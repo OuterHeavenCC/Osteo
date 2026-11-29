@@ -337,6 +337,36 @@ mod tests {
     }
 
     #[test]
+    fn non_binaire_aller_retour() {
+        let db = Db::open_in_memory().unwrap();
+        let mut p = Patient::new(
+            "Martin",
+            "Camille",
+            NaiveDate::from_ymd_opt(1992, 3, 12).unwrap(),
+        );
+        p.sex = Some(Sex::NonBinary);
+        db.insert_patient(&p).unwrap();
+        assert_eq!(db.patients().unwrap()[0].sex, Some(Sex::NonBinary));
+
+        let mut autre = Patient::new(
+            "Petit",
+            "Alex",
+            NaiveDate::from_ymd_opt(1980, 1, 1).unwrap(),
+        );
+        autre.sex = Some(Sex::Female);
+        let id = db.insert_patient(&autre).unwrap();
+        autre.id = Some(id);
+        autre.sex = Some(Sex::NonBinary);
+        db.update_patient(&autre).unwrap();
+        let lu = db
+            .patients()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == Some(id));
+        assert_eq!(lu.unwrap().sex, Some(Sex::NonBinary));
+    }
+
+    #[test]
     fn tri_par_nom_sans_casse() {
         let mut db = Db::open_in_memory().unwrap();
         db.insert_demo_patients().unwrap();
@@ -548,5 +578,20 @@ mod tests {
             dump(&db, "documents"),
         );
         assert_eq!(after, before, "rien n'a changé");
+    }
+
+    #[test]
+    fn suppression_d_un_patient_non_binaire_facture() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = patient_facture(&db);
+        db.conn
+            .execute("UPDATE patients SET sex = 'N' WHERE id = ?1", [id])
+            .unwrap();
+        db.delete_patient(id, now()).unwrap();
+        let sex: Option<String> = db
+            .conn
+            .query_row("SELECT sex FROM patients WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sex, None, "la fiche gardée pour les factures perd son sexe");
     }
 }

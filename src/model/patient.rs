@@ -1,19 +1,23 @@
 use chrono::{Datelike, Local, NaiveDate};
 
-/// Sexe du patient, tel qu'enregistré en base (`'F'` ou `'M'`).
+/// Sexe du patient, tel qu'enregistré en base (`'F'`, `'M'` ou `'N'`).
+/// L'absence de valeur (`None` côté `Patient`) veut dire « non renseigné ».
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sex {
     Female,
     Male,
+    NonBinary,
 }
 
 impl Sex {
-    pub const ALL: [Sex; 2] = [Sex::Female, Sex::Male];
+    /// Dans l'ordre des boutons du formulaire.
+    pub const ALL: [Sex; 3] = [Sex::Female, Sex::Male, Sex::NonBinary];
 
     pub fn code(self) -> &'static str {
         match self {
             Sex::Female => "F",
             Sex::Male => "M",
+            Sex::NonBinary => "N",
         }
     }
 
@@ -21,6 +25,7 @@ impl Sex {
         match code {
             "F" => Some(Sex::Female),
             "M" => Some(Sex::Male),
+            "N" => Some(Sex::NonBinary),
             _ => None,
         }
     }
@@ -29,6 +34,7 @@ impl Sex {
         match self {
             Sex::Female => "Femme",
             Sex::Male => "Homme",
+            Sex::NonBinary => "Non binaire",
         }
     }
 }
@@ -292,6 +298,18 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn codes_et_libelles_du_sexe() {
+        assert_eq!(Sex::ALL, [Sex::Female, Sex::Male, Sex::NonBinary]);
+        for sex in Sex::ALL {
+            assert_eq!(Sex::from_code(sex.code()), Some(sex));
+        }
+        assert_eq!(Sex::NonBinary.code(), "N");
+        assert_eq!(Sex::NonBinary.label(), "Non binaire");
+        assert_eq!(Sex::from_code(""), None);
+        assert_eq!(Sex::from_code("X"), None);
     }
 
     #[test]

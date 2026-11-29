@@ -4768,6 +4768,31 @@ mod tests {
     }
 
     #[test]
+    fn creer_un_patient_non_binaire() {
+        use crate::model::patient::Sex;
+        use crate::ui::patient_form::Field;
+        let mut app = app();
+        let _ = app.update(Message::NewPatient);
+        for (field, value) in [
+            (Field::FamilyName, "Lambert"),
+            (Field::FirstName, "Sacha"),
+            (Field::BirthDate, "01/01/2000"),
+        ] {
+            let _ = app.update(Message::Form(FormMessage::Changed(field, value.into())));
+        }
+        let _ = app.update(Message::Form(FormMessage::SexPicked(Sex::NonBinary)));
+        let _ = app.update(Message::Form(FormMessage::Save));
+        assert!(app.form.is_none(), "{:?}", app.error());
+
+        let in_state = app.patients.iter().find(|p| p.family_name == "Lambert");
+        assert_eq!(in_state.unwrap().sex, Some(Sex::NonBinary));
+        let in_db = app.db.patients().unwrap();
+        let in_db = in_db.iter().find(|p| p.family_name == "Lambert").unwrap();
+        assert_eq!(in_db.sex, Some(Sex::NonBinary));
+        assert_eq!(in_db.sex.unwrap().label(), "Non binaire");
+    }
+
+    #[test]
     fn exporter_puis_restaurer() {
         let mut app = app();
         let file = app.dirs.backups.join("export-manuel");

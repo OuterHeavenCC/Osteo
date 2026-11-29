@@ -487,11 +487,7 @@ fn tiles<'a>(
             "Âge moyen",
             s.average_age
                 .map_or("—".into(), |a| format!("{} ans", decimal(a))),
-            [
-                format!("{} F · {} H", s.women, s.men),
-                unknown_sex(s.sex_unknown),
-                String::new(),
-            ],
+            [sex_summary(s), unknown_sex(s.sex_unknown), String::new()],
         ),
         tile(
             c,
@@ -519,6 +515,15 @@ fn lowercase_first(s: &str) -> String {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// « 2 F · 1 H », suivi de « · 1 NB » s'il y a des patients non binaires.
+fn sex_summary(s: &Stats) -> String {
+    let mut summary = format!("{} F · {} H", s.women, s.men);
+    if s.non_binary > 0 {
+        summary.push_str(&format!(" · {} NB", s.non_binary));
+    }
+    summary
 }
 
 fn unknown_sex(n: usize) -> String {
@@ -745,6 +750,7 @@ fn patients_card<'a>(c: &'static Colors, s: &Stats) -> Element<'a, DashboardMess
     let sexes = [
         ("Femmes", s.women),
         ("Hommes", s.men),
+        ("Non binaire", s.non_binary),
         ("Non renseigné", s.sex_unknown),
     ];
     let mut by_sex = Column::new().spacing(10);
@@ -938,6 +944,18 @@ fn percent(n: usize, total: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_par_sexe() {
+        let mut s = Stats {
+            women: 2,
+            men: 1,
+            ..Stats::default()
+        };
+        assert_eq!(sex_summary(&s), "2 F · 1 H");
+        s.non_binary = 1;
+        assert_eq!(sex_summary(&s), "2 F · 1 H · 1 NB");
+    }
 
     #[test]
     fn remplissage_en_part_du_total() {

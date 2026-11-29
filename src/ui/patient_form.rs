@@ -384,7 +384,8 @@ fn input<'a>(
     .into()
 }
 
-/// Un groupe de boutons à choix unique (« Femme / Homme »).
+/// Un groupe de boutons à choix unique (« Femme / Homme / Non binaire »).
+/// Les boutons passent à la ligne quand la place manque.
 ///
 /// Générique : fonctionne pour n'importe quel type `T` copiable et
 /// comparable, comme `Sex` ou `Laterality`.
@@ -406,7 +407,10 @@ where
             .on_press(on_pick(option))
             .into()
     }))
-    .spacing(8);
+    .spacing(8)
+    // `wrap()` rend la rangée repliable : dans un formulaire étroit, le
+    // dernier bouton passe dessous au lieu d'être tronqué.
+    .wrap();
 
     column![text(label).size(13).font(SEMIBOLD).color(c.text), buttons]
         .spacing(6)
@@ -483,6 +487,16 @@ mod tests {
         let mut f = rempli();
         f.update(FormMessage::SexPicked(Sex::Female));
         f.update(FormMessage::SexPicked(Sex::Female));
+        assert_eq!(f.validate().unwrap().sex, None);
+    }
+
+    #[test]
+    fn non_binaire_puis_recliquer() {
+        let mut f = rempli();
+        f.update(FormMessage::SexPicked(Sex::NonBinary));
+        assert_eq!(f.draft.sex, Some(Sex::NonBinary));
+        assert_eq!(f.validate().unwrap().sex, Some(Sex::NonBinary));
+        f.update(FormMessage::SexPicked(Sex::NonBinary));
         assert_eq!(f.validate().unwrap().sex, None);
     }
 }

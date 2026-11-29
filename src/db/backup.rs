@@ -160,6 +160,7 @@ impl Db {
 mod tests {
     use super::*;
     use crate::model::Patient;
+    use crate::model::patient::Sex;
     use chrono::NaiveDate;
     use std::path::PathBuf;
 
@@ -299,5 +300,53 @@ mod tests {
         assert_eq!(db.patients().unwrap().len(), 1);
         // Les tables des versions suivantes existent maintenant.
         assert!(db.invoices().unwrap().is_empty());
+    }
+
+    #[test]
+    fn une_sauvegarde_v10_garde_les_sexes() {
+        let dir = tmp_dir("v10");
+        let file = dir.join("v10.osteo");
+        let mut conn = Connection::open(&file).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrations::run_until(&mut conn, 10).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at, is_admin)
+                 VALUES (1, 'Dupont', '{}', '', 1);
+             INSERT INTO patients (id, family_name, birth_date, sex, created_at)
+                 VALUES (1, 'Martin', '1992-03-12', 'F', '2026-01-01'),
+                        (2, 'Petit', '1980-01-01', 'M', '2026-01-01'),
+                        (3, 'Durand', '2000-01-01', NULL, '2026-01-01');
+             INSERT INTO consultations (id, patient_id, date, kind, status)
+                 VALUES (1, 1, '2026-11-27 10:00:00', 'normal', 'closed');
+             INSERT INTO invoices (id, kind, practitioner_id, year, sequence, date, patient_id,
+                 consultation_id, amount_cents, payment_method, snapshot)
+                 VALUES (1, 'invoice', 1, 2026, 1, '', 1, 1, 5500, 'card', '{}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut db = db_with(&[]);
+        let info = db.restore_from(&file).unwrap();
+        assert_eq!(info.version, 10);
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, migrations::current_version());
+        let sexes: Vec<Option<Sex>> = db.patients().unwrap().iter().map(|p| p.sex).collect();
+        // `patients()` trie par nom : Durand, Martin, Petit.
+        assert_eq!(sexes, vec![None, Some(Sex::Female), Some(Sex::Male)]);
+        let foreign_keys: bool = db
+            .conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(foreign_keys);
+        let broken: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
     }
 }

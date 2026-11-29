@@ -1314,6 +1314,25 @@ mod tests {
         assert!(!base.path().join("db.sqlite3-journal").exists());
     }
 
+    #[test]
+    fn sexe_inconnu_non_renseigne() {
+        let base = TestBase::new("sexe");
+        base.user("Camille", "Dupont");
+        let inconnu = base.patient("Martin", "Léa", "1985-04-12");
+        let vide = base.patient("Petit", "Zoé", "2001-09-30");
+        base.exec(
+            "UPDATE libreosteoweb_patient SET sex = 'X' WHERE id = ?1",
+            &[&inconnu],
+        );
+        base.exec(
+            "UPDATE libreosteoweb_patient SET sex = '' WHERE id = ?1",
+            &[&vide],
+        );
+        let plan = analyze(base.path()).unwrap();
+        assert_eq!(plan.patients.len(), 2);
+        assert!(plan.patients.iter().all(|p| p.patient.sex.is_none()));
+    }
+
     /// Une base type : 2 praticiens, 1 cabinet, 1 médecin, 3 patients,
     /// 5 consultations.
     fn sample() -> (TestBase, [i64; 3]) {

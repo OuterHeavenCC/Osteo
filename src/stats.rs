@@ -387,6 +387,7 @@ pub struct Stats {
     pub age_groups: Vec<Share>,
     pub women: usize,
     pub men: usize,
+    pub non_binary: usize,
     pub sex_unknown: usize,
 
     // Motifs, du plus fréquent au moins fréquent.
@@ -519,6 +520,7 @@ fn patientele(
         match p.sex {
             Some(Sex::Female) => stats.women += 1,
             Some(Sex::Male) => stats.men += 1,
+            Some(Sex::NonBinary) => stats.non_binary += 1,
             None => stats.sex_unknown += 1,
         }
     }
@@ -887,6 +889,40 @@ mod tests {
         );
         assert_eq!(s.reasons[1].label, "Cervicalgie");
         assert_eq!(s.without_reason, 1);
+    }
+
+    #[test]
+    fn repartition_par_sexe_avec_non_binaire() {
+        let today = d(2026, 11, 27);
+        let sexes = [
+            Some(Sex::Female),
+            Some(Sex::Female),
+            Some(Sex::Male),
+            Some(Sex::NonBinary),
+            None,
+        ];
+        let patients: Vec<Patient> = (1..)
+            .zip(sexes)
+            .map(|(id, sex)| patient(id, d(1990, 1, 1), sex))
+            .collect();
+        let visits: Vec<_> = (1..=5)
+            .map(|id| visit(id, id, d(2026, 11, 3), "Lombalgie"))
+            .collect();
+        let s = compute(
+            Period::Month,
+            today,
+            today,
+            None,
+            &visits,
+            &[],
+            &patients,
+            None,
+        );
+        assert_eq!((s.women, s.men, s.non_binary, s.sex_unknown), (2, 1, 1, 1));
+        assert_eq!(
+            s.women + s.men + s.non_binary + s.sex_unknown,
+            s.patients_seen
+        );
     }
 
     #[test]
