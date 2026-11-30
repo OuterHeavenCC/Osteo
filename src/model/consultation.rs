@@ -65,7 +65,7 @@ impl Status {
 ///
 /// Un `enum` plutôt que des chaînes : le compilateur vérifie qu'on n'oublie
 /// aucun cas dans les `match`, et une faute de frappe est impossible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextField {
     Anamnesis,
     GeneralState,

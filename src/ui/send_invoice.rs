@@ -10,12 +10,16 @@ use super::style;
 use crate::mail;
 use crate::model::invoice_email::InvoiceEmail;
 use crate::theme::{BOLD, Colors, SEMIBOLD};
+use crate::ui::vim::{mode_indicator, vim_editor};
+use crate::vim::{VimKey, VimTarget, VimView};
 
 #[derive(Debug, Clone)]
 pub enum SendMessage {
     To(String),
     Subject(String),
     Body(text_editor::Action),
+    /// Une touche pour le mode Vim (traitée par l'application).
+    BodyVim(VimKey),
     SaveAddress(bool),
     Password(String),
     Send,
@@ -53,7 +57,7 @@ impl SendForm {
             SendMessage::SaveAddress(on) => self.save_address = on,
             SendMessage::Password(value) => self.password = value,
             // Traités par l'application.
-            SendMessage::Send | SendMessage::Close => {}
+            SendMessage::Send | SendMessage::Close | SendMessage::BodyVim(_) => {}
         }
     }
 
@@ -74,6 +78,7 @@ pub fn view<'a>(
     c: &'static Colors,
     form: &'a SendForm,
     window_height: f32,
+    vim: &VimView,
 ) -> Element<'a, SendMessage> {
     let label = |t: &'a str| text(t).size(13).font(SEMIBOLD).color(c.text);
     let mut col = column![text(form.title.as_str()).size(18).font(BOLD).color(c.text)].spacing(12);
@@ -113,12 +118,23 @@ pub fn view<'a>(
         )
         .push(
             column![
-                label("Message"),
-                text_editor(&form.body)
-                    .on_action(SendMessage::Body)
-                    .min_height(140)
-                    .padding(10)
-                    .style(style::editor(c)),
+                row![
+                    label("Message"),
+                    space::horizontal(),
+                    mode_indicator(c, vim, VimTarget::InvoiceEmailBody),
+                ]
+                .align_y(Alignment::Center),
+                vim_editor(
+                    c,
+                    &form.body,
+                    vim,
+                    VimTarget::InvoiceEmailBody,
+                    None,
+                    SendMessage::Body,
+                    SendMessage::BodyVim,
+                )
+                .min_height(140)
+                .padding(10),
             ]
             .spacing(6),
         )

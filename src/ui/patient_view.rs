@@ -19,6 +19,7 @@ use crate::model::invoice_email::EmailStatus;
 use crate::model::patient::HistoryField;
 use crate::model::{Consultation, Invoice, Patient};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
+use crate::vim::VimView;
 
 /// Tout ce qu'il faut pour afficher le dossier ouvert.
 ///
@@ -58,6 +59,8 @@ pub struct Dossier<'a> {
     /// La disposition de l'écran (séances, champs, largeurs maximales, et
     /// bouton « ‹ Patients » en fenêtre étroite).
     pub layout: Layout,
+    /// Le mode Vim des zones de texte (consultation, antécédents, documents).
+    pub vim: VimView,
 }
 
 // Marges horizontales du corps du dossier et des cartes de factures.
@@ -115,7 +118,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
     let body: Element<'a, Message> = match d.tab {
         Tab::Informations => informations(c, p, max_width),
         Tab::History => match d.history_form {
-            Some(form) => history_form::view(c, form).map(Message::History),
+            Some(form) => history_form::view(c, form, &d.vim).map(Message::History),
             None => history(c, p, max_width),
         },
         Tab::Consultations => {
@@ -132,6 +135,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
                 d.billing,
                 author,
                 d.layout,
+                &d.vim,
             )
         }
         Tab::Documents => documents(
@@ -140,6 +144,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
             d.document_form,
             d.confirm_delete_document,
             max_width,
+            &d.vim,
         ),
         Tab::Invoices => patient_invoices(c, &d),
     };
@@ -157,6 +162,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consultations<'a>(
     c: &'static Colors,
     list: &'a [Consultation],
@@ -165,6 +171,7 @@ fn consultations<'a>(
     billing: Option<Billing<'a>>,
     author: impl Fn(&Consultation) -> Option<String>,
     layout: Layout,
+    vim: &VimView,
 ) -> Element<'a, Message> {
     let open = editor.and_then(|e| e.id());
     // Le formulaire de clôture est ouvert : « Clôturer » est déjà en cours.
@@ -177,13 +184,14 @@ fn consultations<'a>(
             closing,
             layout.fields,
             layout.editor_width,
+            vim,
         )
         .map(Message::Editor),
         None => consultation_editor::empty(c),
     }]
     .spacing(20);
     if let Some(billing) = billing {
-        main = main.push(billing::view(c, billing).map(Message::Billing));
+        main = main.push(billing::view(c, billing, vim).map(Message::Billing));
     }
     // Assez de place : les séances en colonne, à gauche de l'éditeur ;
     // sinon, repliées en barre au-dessus, et l'éditeur garde la largeur.
@@ -430,9 +438,10 @@ fn documents<'a>(
     form: Option<&'a DocumentForm>,
     confirm_delete: Option<i64>,
     max_width: f32,
+    vim: &VimView,
 ) -> Element<'a, Message> {
     if let Some(form) = form {
-        return document_form::view(c, form).map(Message::Document);
+        return document_form::view(c, form, vim).map(Message::Document);
     }
 
     let header = row![

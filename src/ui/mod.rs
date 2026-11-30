@@ -28,6 +28,7 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod style;
 pub mod toast;
+pub mod vim;
 
 use std::sync::LazyLock;
 

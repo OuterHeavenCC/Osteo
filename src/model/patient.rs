@@ -73,7 +73,7 @@ impl Laterality {
 }
 
 /// Les rubriques d'antécédents, modifiables dans l'onglet du même nom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HistoryField {
     CurrentTreatment,
     Surgical,

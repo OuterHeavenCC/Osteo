@@ -16,6 +16,7 @@ mod pdf;
 mod stats;
 mod theme;
 mod ui;
+mod vim;
 mod window_state;
 
 use app::Osteo;

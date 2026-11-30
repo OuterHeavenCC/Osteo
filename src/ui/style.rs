@@ -341,6 +341,28 @@ pub fn editor(c: &'static Colors) -> impl Fn(&Theme, text_editor::Status) -> tex
     }
 }
 
+/// Zone de texte avec le mode Vim : `block` vrai quand le curseur « bloc »
+/// est affiché (zone active en mode Normal). Le bloc est la sélection d'un
+/// caractère, peinte en couleur du texte ; la lettre est repeinte en couleur
+/// du fond par `ui::vim::BlockCursor` (paire « texte sur carte »).
+pub fn editor_with_block(
+    c: &'static Colors,
+    block: bool,
+) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    let base = editor(c);
+    move |theme, status| {
+        let style = base(theme, status);
+        if block {
+            text_editor::Style {
+                selection: c.text,
+                ..style
+            }
+        } else {
+            style
+        }
+    }
+}
+
 /// Menu déroulant, assorti aux champs de saisie.
 pub fn dropdown(c: &'static Colors) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
     move |_, status| pick_list::Style {
