@@ -1,0 +1,130 @@
+# Osteo
+
+Logiciel de gestion de cabinet d'ostéopathie, pour ordinateur de bureau.
+C'est une réécriture en Rust de [LibreOsteo](https://github.com/libreosteo/Libreosteo) :
+une application native et locale, sans serveur ni navigateur.
+
+> **Projet en cours de développement et de test.** Il n'existe pas encore de
+> version stable : ne l'utilisez pas avec de vraies données de patients.
+
+## Fonctionnalités
+
+**Patients**
+- Dossier patient complet : état civil, coordonnées, mode de vie, antécédents, note importante.
+- Recherche instantanée par nom, prénom, nom de naissance ou téléphone (sans tenir compte des accents ni de la casse).
+- Documents joints (PDF, JPEG, PNG) stockés dans la base, donc inclus dans les sauvegardes.
+- Suppression conforme au RGPD : tout ce qu'aucune facture ne référence est effacé, le reste est anonymisé.
+
+**Consultations**
+- Saisie libre par rubriques, avec enregistrement automatique.
+- Clôture de la séance avec décision de facturation (facturée ou non facturée, avec motif).
+- Raccourcis Vim facultatifs dans toutes les zones de texte.
+
+**Facturation** (règles françaises)
+- Numérotation `AAAA-NNNN` continue, par praticien.
+- Factures immuables une fois émises, corrections par avoir.
+- PDF générés avec [Typst](https://typst.app), avec tampon et signature.
+- Envoi des factures par e-mail (SMTP ; le mot de passe reste dans le trousseau du système).
+- Liste filtrable par période, suivi des encaissements, exports CSV (dont un export anonymisé).
+
+**Cabinet**
+- Plusieurs praticiens (mot de passe Argon2) et plusieurs cabinets, avec un SIRET par lieu d'exercice.
+- Rôle administrateur, mise en retrait d'un praticien, archivage d'un cabinet.
+- Tarifs propres à chaque praticien.
+- Tableau de bord : activité, chiffre d'affaires, encaissements, comparaison avec une période passée.
+
+**Données**
+- Base SQLite locale, en un seul fichier.
+- Sauvegardes automatiques avec rotation, export et restauration manuels.
+- Import d'une base LibreOsteo existante (patients, consultations, factures, documents).
+
+**Interface**
+- Thèmes : Clair, Gruvbox, Nord, Catppuccin Latte et Mocha (contrastes WCAG AA vérifiés par les tests).
+- Mise en page adaptée à la taille de la fenêtre.
+- Navigation complète au clavier (Tab / Maj+Tab).
+
+## Installation
+
+Il n'existe pas encore de binaire publié : il faut compiler le programme.
+
+### Prérequis
+
+- [Rust](https://www.rust-lang.org/tools/install) (édition 2024, donc Rust 1.85 ou plus récent).
+- Sous Linux : les bibliothèques graphiques habituelles (Wayland ou X11, Vulkan ou OpenGL),
+  et `xdg-desktop-portal` pour les fenêtres de choix de fichier.
+
+SQLite est compilé avec le programme : aucune bibliothèque système n'est nécessaire.
+
+### Compiler et lancer
+
+```sh
+git clone https://github.com/OuterHeavenCC/Osteo.git
+cd Osteo
+cargo run --release
+```
+
+### Sous NixOS
+
+Le fichier `shell.nix` fournit la chaîne de compilation et rend visibles les
+bibliothèques graphiques chargées au démarrage :
+
+```sh
+nix-shell
+cargo run
+```
+
+Avec [direnv](https://direnv.net), l'environnement se charge tout seul après un `direnv allow`.
+
+## Utilisation
+
+Au premier lancement, Osteo demande de créer le premier praticien (qui devient
+administrateur) et le premier cabinet.
+
+| Donnée | Emplacement par défaut |
+| --- | --- |
+| Base de données | `~/.local/share/osteo/osteo.db` |
+| Sauvegardes | à côté de la base |
+| Factures PDF | `~/Documents/Osteo/Factures/<année>/` |
+
+Pour essayer le programme sans toucher à vos données, utilisez une base temporaire :
+
+```sh
+OSTEO_DB=/tmp/essai.db cargo run
+```
+
+> La base n'est pas chiffrée : les mots de passe protègent l'accès à l'interface,
+> pas le fichier. Protégez votre session et vos sauvegardes.
+
+## Développement
+
+```sh
+cargo test       # tests unitaires et tests de comportement de l'interface
+cargo clippy
+cargo fmt
+```
+
+Aperçu du modèle de facture :
+
+```sh
+OSTEO_PDF=/tmp/facture.pdf cargo test apercu_facture -- --ignored
+```
+
+### Organisation du code
+
+| Dossier | Rôle |
+| --- | --- |
+| `src/app.rs` | État de l'application et boucle de messages ([Iced](https://iced.rs), architecture Elm) |
+| `src/ui/` | Un fichier par écran ou composant |
+| `src/model/` | Types métier, sans dépendance à l'interface |
+| `src/db/` | Accès SQLite et migrations |
+| `src/invoicing/`, `src/pdf.rs`, `src/mail/` | Facturation, PDF, envoi des e-mails |
+| `src/import/` | Import depuis LibreOsteo |
+| `src/vim/` | Moteur des raccourcis Vim |
+| `assets/` | Modèle de facture Typst, polices Inter, icônes Lucide |
+| `specs/` | Spécifications de chaque fonctionnalité |
+
+## Crédits
+
+- [LibreOsteo](https://github.com/libreosteo/Libreosteo), dont ce projet reprend le domaine métier.
+- Police [Inter](https://rsms.me/inter/) (SIL Open Font License 1.1).
+- Icônes [Lucide](https://lucide.dev) (licence ISC).

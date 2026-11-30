@@ -1,0 +1,12 @@
+# Statistiques de langages de GitHub (Linguist) : seul le code du programme compte.
+
+# Outillage de spec-kit et de Claude Code (scripts Bash/Python, gabarits).
+.specify/** linguist-vendored
+.claude/** linguist-vendored
+
+# Documentation : spécifications des fonctionnalités et notes pour Claude.
+specs/** linguist-documentation
+CLAUDE.md linguist-documentation
+
+# Environnement de développement NixOS.
+shell.nix linguist-vendored
