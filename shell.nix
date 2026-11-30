@@ -15,6 +15,9 @@ let
     libxcursor
     libxi
     libxrandr
+    # rfd (dialogues de fichiers) charge libdbus au moment d'ouvrir un
+    # dialogue pour parler au portail xdg-desktop-portal.
+    dbus
   ];
 in
 pkgs.mkShell {
