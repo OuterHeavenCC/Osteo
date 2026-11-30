@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text};
+use iced::widget::{Column, Row, button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Alignment, Color, Element, Font, Length};
 
 use super::billing::{self, Billing};
@@ -17,6 +17,7 @@ use crate::invoicing::{Pager, PagerTarget, total};
 use crate::model::document::{Document, human_size, kind_label};
 use crate::model::invoice_email::EmailStatus;
 use crate::model::patient::HistoryField;
+use crate::model::text::excerpt;
 use crate::model::{Consultation, Invoice, Patient};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 use crate::vim::VimView;
@@ -62,6 +63,13 @@ pub struct Dossier<'a> {
     /// Le mode Vim des zones de texte (consultation, antécédents, documents).
     pub vim: VimView,
 }
+
+/// Longueur maximale (en caractères, « … » compris) de la note importante
+/// dans l'en-tête : le bandeau partage sa ligne avec deux boutons.
+pub const NOTE_MAX: usize = 60;
+/// Longueur maximale de la profession dans la ligne d'informations sous le
+/// nom (elle la partage avec l'âge et le téléphone).
+pub const JOB_MAX: usize = 40;
 
 // Marges horizontales du corps du dossier et des cartes de factures.
 pub(crate) const BODY_PADDING_X: f32 = 32.0;
@@ -259,7 +267,7 @@ fn header<'a>(
             p.age(),
             p.birth_date.format("%d/%m/%Y")
         ),
-        p.job.clone(),
+        excerpt(&p.job, JOB_MAX).text,
         p.mobile_phone.clone(),
     ];
     let infos = Row::with_children(
@@ -278,18 +286,36 @@ fn header<'a>(
     .align_y(Alignment::Center);
 
     // À droite : la note importante en rouge, puis le bouton « Modifier ».
+    // Une note longue ou de plusieurs lignes est réduite à sa première ligne
+    // (« … ») : elle ne doit jamais pousser les boutons ni agrandir l'en-tête.
+    // La note complète s'affiche au survol, et dans l'onglet « Informations ».
     let mut actions = Row::new().spacing(8).align_y(Alignment::Center);
-    if !p.important_info.is_empty() {
-        actions = actions.push(
-            container(
-                text(format!("⚠ {}", p.important_info))
-                    .size(12)
-                    .font(SEMIBOLD)
-                    .color(c.danger),
+    let note = excerpt(&p.important_info, NOTE_MAX);
+    if !note.text.is_empty() {
+        let banner = container(
+            text(format!("⚠ {}", note.text))
+                .size(12)
+                .font(SEMIBOLD)
+                .color(c.danger)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([5, 10])
+        .style(style::danger_banner(c));
+        actions = actions.push(if note.truncated {
+            Element::from(
+                tooltip(
+                    banner,
+                    container(text(p.important_info.trim()).size(13))
+                        .padding([6, 10])
+                        .max_width(480)
+                        .style(style::tooltip(c)),
+                    tooltip::Position::Bottom,
+                )
+                .gap(6),
             )
-            .padding([5, 10])
-            .style(style::danger_banner(c)),
-        );
+        } else {
+            banner.into()
+        });
     }
     let actions = actions
         .push(
@@ -392,9 +418,20 @@ fn informations<'a>(c: &'static Colors, p: &'a Patient, max_width: f32) -> Eleme
             ("Adresse", address),
         ],
     );
-    let life = card(
+    // La note importante complète, avec ses retours à la ligne : c'est ici
+    // qu'on la lit en entier (l'en-tête n'en montre que le début).
+    let note = p.important_info.trim();
+    let lead = (!note.is_empty()).then(|| {
+        container(text(format!("⚠ {note}")).font(SEMIBOLD).color(c.danger))
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(style::danger_banner(c))
+            .into()
+    });
+    let life = card_with(
         c,
         "Mode de vie",
+        lead,
         vec![
             ("Profession", p.job.clone()),
             ("Loisirs", p.hobbies.clone()),
@@ -537,6 +574,16 @@ fn card<'a>(
     title: &'a str,
     rows: Vec<(&'a str, String)>,
 ) -> Element<'a, Message> {
+    card_with(c, title, None, rows)
+}
+
+/// Une carte de libellés et de valeurs, précédée d'un élément (`lead`).
+fn card_with<'a>(
+    c: &'static Colors,
+    title: &'a str,
+    lead: Option<Element<'a, Message>>,
+    rows: Vec<(&'a str, String)>,
+) -> Element<'a, Message> {
     let rows = Column::with_children(rows.into_iter().map(|(label, value)| {
         let value = if value.trim().is_empty() {
             "—".to_string()
@@ -552,7 +599,11 @@ fn card<'a>(
     }))
     .spacing(10);
 
-    container(column![text(title).size(16).font(BOLD).color(c.text), rows].spacing(14))
+    let mut body = column![text(title).size(16).font(BOLD).color(c.text)].spacing(14);
+    if let Some(lead) = lead {
+        body = body.push(lead);
+    }
+    container(body.push(rows))
         .padding([18, 22])
         .width(Length::Fill)
         .style(style::card(c))

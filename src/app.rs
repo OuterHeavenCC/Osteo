@@ -632,16 +632,22 @@ impl Osteo {
             }
 
             Message::NewPatient => {
+                self.vim.reset();
                 self.patient_list_requested = false;
                 self.form = Some(PatientForm::new_patient());
             }
             Message::EditPatient => {
+                self.vim.reset();
                 if let Some(patient) = self.selected_patient() {
                     self.form = Some(PatientForm::edit(patient));
                 }
             }
-            Message::Form(FormMessage::Cancel) => self.form = None,
+            Message::Form(FormMessage::Cancel) => {
+                self.vim.reset();
+                self.form = None;
+            }
             Message::Form(FormMessage::Abandon) => {
+                self.vim.reset();
                 let target = self.form.take().and_then(|f| f.leaving_for);
                 if let Some(id) = target
                     && self.selected != Some(id)
@@ -649,7 +655,20 @@ impl Osteo {
                     self.open_patient(id);
                 }
             }
-            Message::Form(FormMessage::Save) => self.save_form(),
+            Message::Form(FormMessage::Save) => {
+                self.vim.reset();
+                self.save_form();
+            }
+            Message::Form(FormMessage::Vim(field, key)) => {
+                return self.vim_key(VimTarget::Patient(field), key);
+            }
+            Message::Form(FormMessage::Edit(field, action)) => {
+                self.vim_widget_action(VimTarget::Patient(field), action, |app, action| {
+                    if let Some(form) = &mut app.form {
+                        form.update(FormMessage::Edit(field, action));
+                    }
+                });
+            }
             Message::Form(other) => {
                 if let Some(form) = &mut self.form {
                     form.update(other);
@@ -1536,6 +1555,7 @@ impl Osteo {
             VimTarget::ProfileMailBody => {
                 Some((self.profile_form.as_mut()?.mail_body_mut(), false))
             }
+            VimTarget::Patient(field) => Some((self.form.as_mut()?.content_mut(field), false)),
         }
     }
 
@@ -1551,6 +1571,12 @@ impl Osteo {
             VimTarget::ProfileMailBody => {
                 if let Some(form) = &mut self.profile_form {
                     form.mark_mail_edited();
+                }
+            }
+            // Le brouillon du patient suit le texte (« Abandonner la saisie ? »).
+            VimTarget::Patient(field) => {
+                if let Some(form) = &mut self.form {
+                    form.sync(field);
                 }
             }
             // Formulaires à « Enregistrer » explicite : rien à marquer.
@@ -3882,7 +3908,8 @@ impl Osteo {
         // formulaire dans un `Message` de l'application.
         match &self.form {
             Some(form) => {
-                let form = ui::patient_form::view(colors, form).map(Message::Form);
+                let form =
+                    ui::patient_form::view(colors, form, &self.vim.view()).map(Message::Form);
                 if back {
                     iced::widget::column![
                         container(ui::patient_view::back_to_list(colors))
@@ -8092,5 +8119,170 @@ mod tests {
         vim_type(&mut app, f, "<Esc>");
         vim_type(&mut app, TextField::Examination, "<FocusLost>");
         assert_eq!(app.vim.active(), Some(VimTarget::Consultation(f)));
+    }
+
+    // ───────────────────────── Textes longs du patient (spec 020) ─────────────────────────
+
+    /// Donne au patient sélectionné une valeur pour un texte du mode de vie,
+    /// directement en base, puis recharge (comme après un import).
+    fn set_long_text(app: &mut Osteo, field: crate::model::patient::LongText, value: &str) {
+        let mut patient = app.selected_patient().unwrap().clone();
+        *patient.long_text_mut(field) = value.to_string();
+        app.db.update_patient(&patient).unwrap();
+        app.reload_patients();
+    }
+
+    #[test]
+    fn texte_long_l_en_tete_garde_ses_boutons() {
+        use crate::model::patient::LongText;
+        use crate::model::text::excerpt;
+        let mut app = app();
+        let note = format!(
+            "{}\nDeuxième ligne\n\nTroisième ligne",
+            "Allergie à l'ibuprofène et aux AINS, contre-indication aux manipulations cervicales "
+                .repeat(3)
+        );
+        set_long_text(&mut app, LongText::ImportantInfo, &note);
+        assert_eq!(app.selected_patient().unwrap().important_info, note);
+
+        // L'en-tête n'en montre que le début, sur une ligne.
+        let shown = excerpt(&note, ui::patient_view::NOTE_MAX);
+        assert!(shown.truncated);
+        assert!(shown.text.ends_with('…'));
+        assert!(shown.text.chars().count() <= ui::patient_view::NOTE_MAX);
+        assert!(!shown.text.contains('\n'));
+
+        // L'affichage se construit à toutes les tailles, et « Modifier » marche.
+        for (w, h) in [(960.0, 600.0), (1500.0, 1000.0)] {
+            let _ = app.update(Message::WindowResized(iced::Size::new(w, h)));
+            for tab in [Tab::Informations, Tab::Consultations] {
+                let _ = app.update(Message::TabSelected(tab));
+                let _ = app.view();
+            }
+        }
+        let _ = app.update(Message::EditPatient);
+        assert!(app.form.is_some(), "le formulaire s'ouvre malgré la note");
+    }
+
+    /// Tape du texte dans une zone de plusieurs lignes du formulaire patient
+    /// (« \n » devient Entrée).
+    fn type_long(app: &mut Osteo, field: crate::model::patient::LongText, value: &str) {
+        for ch in value.chars() {
+            let edit = if ch == '\n' {
+                Edit::Enter
+            } else {
+                Edit::Insert(ch)
+            };
+            let _ = app.update(Message::Form(FormMessage::Edit(field, Action::Edit(edit))));
+        }
+    }
+
+    #[test]
+    fn texte_long_saisi_sur_plusieurs_lignes() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        let id = app.selected.unwrap();
+        let _ = app.update(Message::EditPatient);
+        // On vide d'abord les loisirs éventuels du patient fictif.
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::Hobbies,
+            Action::SelectAll,
+        )));
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::Hobbies,
+            Action::Edit(Edit::Delete),
+        )));
+        type_long(&mut app, LongText::Hobbies, "Course à pied\nNatation");
+        assert!(app.form.as_ref().unwrap().is_modified());
+        let _ = app.update(Message::Form(FormMessage::Save));
+        assert!(app.form.is_none(), "{:?}", app.error());
+        let stored = app.db.patients().unwrap();
+        let p = stored.iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(p.hobbies, "Course à pied\nNatation");
+
+        // Rouvert : rien de modifié, on peut changer de patient sans question.
+        let _ = app.update(Message::EditPatient);
+        assert!(!app.form.as_ref().unwrap().is_modified());
+        let other = other_patient(&app);
+        let _ = app.update(Message::PatientSelected(other));
+        assert!(
+            app.form.is_none(),
+            "formulaire intact : fermé sans question"
+        );
+    }
+
+    #[test]
+    fn texte_long_blancs_de_fin_retires() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        let id = app.selected.unwrap();
+        set_long_text(&mut app, LongText::ImportantInfo, "");
+        let _ = app.update(Message::EditPatient);
+        type_long(&mut app, LongText::ImportantInfo, "  Note   \n\n");
+        let _ = app.update(Message::Form(FormMessage::Save));
+        let stored = app.db.patients().unwrap();
+        let p = stored.iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(p.important_info, "  Note", "seule la fin est nettoyée");
+    }
+
+    #[test]
+    fn texte_long_clic_ne_modifie_pas() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        let _ = app.update(Message::EditPatient);
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::Job,
+            Action::Click(iced::Point::ORIGIN),
+        )));
+        assert!(!app.form.as_ref().unwrap().is_modified());
+    }
+
+    #[test]
+    fn texte_long_mode_vim() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        enable_vim(&mut app);
+        let id = app.selected.unwrap();
+        set_long_text(&mut app, LongText::ImportantInfo, "");
+        let _ = app.update(Message::EditPatient);
+        for key in crate::vim::keys("iAllergie<CR>Asthme<Esc>") {
+            let _ = app.update(Message::Form(FormMessage::Vim(
+                LongText::ImportantInfo,
+                key,
+            )));
+        }
+        assert!(app.form.as_ref().unwrap().is_modified());
+        // Une frappe hors Vim (IME) en mode Normal est refusée.
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::ImportantInfo,
+            Action::Edit(Edit::Insert('x')),
+        )));
+        let _ = app.update(Message::Form(FormMessage::Save));
+        let stored = app.db.patients().unwrap();
+        let p = stored.iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(p.important_info, "Allergie\nAsthme");
+        assert_eq!(app.vim.active(), None, "formulaire fermé : zone oubliée");
+    }
+
+    #[test]
+    fn texte_long_profession_complete_dans_informations() {
+        use crate::model::patient::LongText;
+        use crate::model::text::excerpt;
+        let mut app = app();
+        let job = format!(
+            "{}\nà mi-temps",
+            "Kinésithérapeute et préparatrice physique ".repeat(3)
+        );
+        set_long_text(&mut app, LongText::Job, &job);
+        assert_eq!(
+            app.selected_patient().unwrap().job,
+            job,
+            "relue à l'identique"
+        );
+        let shown = excerpt(&job, ui::patient_view::JOB_MAX);
+        assert!(shown.truncated && shown.text.ends_with('…'));
+        assert!(shown.text.chars().count() <= ui::patient_view::JOB_MAX);
+        let _ = app.update(Message::TabSelected(Tab::Informations));
+        let _ = app.view();
     }
 }

@@ -83,6 +83,18 @@ pub enum HistoryField {
     Reports,
 }
 
+/// Les textes libres du « Mode de vie », saisis sur plusieurs lignes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LongText {
+    Job,
+    Hobbies,
+    ImportantInfo,
+}
+
+impl LongText {
+    pub const ALL: [LongText; 3] = [LongText::Job, LongText::Hobbies, LongText::ImportantInfo];
+}
+
 impl HistoryField {
     pub const ALL: [HistoryField; 6] = [
         HistoryField::CurrentTreatment,
@@ -203,6 +215,22 @@ impl Patient {
         }
     }
 
+    pub fn long_text(&self, field: LongText) -> &str {
+        match field {
+            LongText::Job => &self.job,
+            LongText::Hobbies => &self.hobbies,
+            LongText::ImportantInfo => &self.important_info,
+        }
+    }
+
+    pub fn long_text_mut(&mut self, field: LongText) -> &mut String {
+        match field {
+            LongText::Job => &mut self.job,
+            LongText::Hobbies => &mut self.hobbies,
+            LongText::ImportantInfo => &mut self.important_info,
+        }
+    }
+
     pub fn full_name(&self) -> String {
         format!("{} {}", self.first_name, self.family_name)
     }
@@ -294,6 +322,18 @@ pub fn demo_patients() -> Vec<Patient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn textes_longs_du_mode_de_vie() {
+        let mut p = Patient::new("Martin", "Léa", Local::now().date_naive());
+        for (i, f) in LongText::ALL.into_iter().enumerate() {
+            *p.long_text_mut(f) = format!("texte {i}");
+        }
+        assert_eq!(p.job, "texte 0");
+        assert_eq!(p.hobbies, "texte 1");
+        assert_eq!(p.important_info, "texte 2");
+        assert_eq!(p.long_text(LongText::Hobbies), "texte 1");
+    }
     use crate::model::search::SearchQuery;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {

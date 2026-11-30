@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::model::consultation::TextField;
-use crate::model::patient::HistoryField;
+use crate::model::patient::{HistoryField, LongText};
 use edit::{Buffer, Region};
 use history::History;
 use parse::{Command, Find, InsertAt, Motion, Operator, Parsed, Target};
@@ -69,6 +69,8 @@ pub enum VimTarget {
     InvoiceEmailBody,
     /// Le modèle d'e-mail dans « Mon profil ».
     ProfileMailBody,
+    /// Profession, loisirs ou note importante, dans le formulaire du patient.
+    Patient(LongText),
 }
 
 /// Le mode de la zone active.
