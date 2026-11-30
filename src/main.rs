@@ -4,6 +4,11 @@
 //! Toute la logique vit dans `app.rs` (l'état et les messages) et dans `ui/`
 //! (l'affichage).
 
+// Sous Windows, une version de production ne doit pas ouvrir de console à
+// côté de la fenêtre. `cfg_attr` n'applique l'attribut que si la condition est
+// vraie : en mode debug (`cargo run`), la console reste pour lire les erreurs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod auth;
 mod backup;
