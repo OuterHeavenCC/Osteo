@@ -1,8 +1,7 @@
 # Osteo
 
-Logiciel de gestion de cabinet d'ostéopathie, pour ordinateur de bureau.
-C'est une réécriture en Rust de [LibreOsteo](https://github.com/libreosteo/Libreosteo) :
-une application native et locale, sans serveur ni navigateur.
+Application de gestion de patientèle pour ostéopathes, vibecodée en Rust.
+Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 
 > **Projet en cours de développement et de test.** Il n'existe pas encore de
 > version stable : ne l'utilisez pas avec de vraies données de patients.
