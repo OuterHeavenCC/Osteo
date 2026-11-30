@@ -123,6 +123,5 @@ OSTEO_PDF=/tmp/facture.pdf cargo test apercu_facture -- --ignored
 
 ## Crédits
 
-- [LibreOsteo](https://github.com/libreosteo/Libreosteo), dont ce projet reprend le domaine métier.
 - Police [Inter](https://rsms.me/inter/) (SIL Open Font License 1.1).
 - Icônes [Lucide](https://lucide.dev) (licence ISC).

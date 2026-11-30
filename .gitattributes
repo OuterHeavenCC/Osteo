@@ -1,7 +1,4 @@
 # Statistiques de langages de GitHub (Linguist) : seul le code du programme compte.
 
-# Notes pour Claude.
-CLAUDE.md linguist-documentation
-
 # Environnement de développement NixOS.
 shell.nix linguist-vendored
