@@ -6,13 +6,15 @@
 
 use chrono::{Local, NaiveDate};
 use iced::widget::{
-    Row, button, checkbox, column, container, row, scrollable, space, text, text_input,
+    Row, button, checkbox, column, container, row, scrollable, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
 
 use super::style;
-use crate::model::patient::{Laterality, Patient, Sex};
+use crate::model::patient::{Laterality, LongText, Patient, Sex};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
+use crate::ui::vim::{mode_indicator, vim_editor};
+use crate::vim::{VimKey, VimTarget, VimView};
 
 /// Les champs texte du formulaire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +30,6 @@ pub enum Field {
     Complement,
     Zipcode,
     City,
-    Job,
-    Hobbies,
-    ImportantInfo,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +38,10 @@ pub enum FormMessage {
     SexPicked(Sex),
     LateralityPicked(Laterality),
     SmokerToggled(bool),
+    /// Profession, loisirs, note : zones de plusieurs lignes.
+    Edit(LongText, text_editor::Action),
+    /// Une touche pour le mode Vim (traitée par l'application).
+    Vim(LongText, VimKey),
     Save,
     Cancel,
     /// Réponses à « Abandonner la saisie ? » (clic sur un autre patient).
@@ -62,6 +65,10 @@ pub struct PatientForm {
     /// Patient cliqué dans la liste pendant une saisie : on attend la réponse
     /// à « Abandonner la saisie ? ».
     pub leaving_for: Option<i64>,
+    /// Les zones de plusieurs lignes, dans l'ordre de `LongText::ALL`. Le
+    /// texte est recopié dans `draft` à chaque modification (`sync`), si
+    /// bien que `is_modified` compare toujours le brouillon.
+    long: Vec<text_editor::Content>,
 }
 
 impl PatientForm {
@@ -80,12 +87,17 @@ impl PatientForm {
     }
 
     fn with(draft: Patient, birth_date: String) -> Self {
+        let long = LongText::ALL
+            .iter()
+            .map(|&f| text_editor::Content::with_text(draft.long_text(f)))
+            .collect();
         Self {
             original: (draft.clone(), birth_date.clone()),
             draft,
             birth_date,
             error: None,
             leaving_for: None,
+            long,
         }
     }
 
@@ -122,9 +134,6 @@ impl PatientForm {
             Field::Complement => &mut d.address_complement,
             Field::Zipcode => &mut d.address_zipcode,
             Field::City => &mut d.address_city,
-            Field::Job => &mut d.job,
-            Field::Hobbies => &mut d.hobbies,
-            Field::ImportantInfo => &mut d.important_info,
         }
     }
 
@@ -142,10 +151,17 @@ impl PatientForm {
             Field::Complement => &d.address_complement,
             Field::Zipcode => &d.address_zipcode,
             Field::City => &d.address_city,
-            Field::Job => &d.job,
-            Field::Hobbies => &d.hobbies,
-            Field::ImportantInfo => &d.important_info,
         }
+    }
+
+    /// Le contenu d'une zone de plusieurs lignes (mode Vim).
+    pub fn content_mut(&mut self, field: LongText) -> &mut text_editor::Content {
+        &mut self.long[field as usize]
+    }
+
+    /// Recopie le texte d'une zone dans le brouillon, après une modification.
+    pub fn sync(&mut self, field: LongText) {
+        *self.draft.long_text_mut(field) = self.long[field as usize].text();
     }
 
     /// Applique les messages qui ne concernent que le formulaire.
@@ -169,8 +185,20 @@ impl PatientForm {
                 };
             }
             FormMessage::SmokerToggled(smoker) => self.draft.smoker = smoker,
+            FormMessage::Edit(field, action) => {
+                // Un clic ou une sélection ne modifient rien : pas de
+                // « Abandonner la saisie ? » pour si peu.
+                let edit = action.is_edit();
+                self.long[field as usize].perform(action);
+                if edit {
+                    self.sync(field);
+                }
+            }
             FormMessage::KeepEditing => self.leaving_for = None,
-            FormMessage::Save | FormMessage::Cancel | FormMessage::Abandon => {}
+            FormMessage::Save
+            | FormMessage::Cancel
+            | FormMessage::Abandon
+            | FormMessage::Vim(..) => {}
         }
     }
 
@@ -187,6 +215,12 @@ impl PatientForm {
             &mut p.email,
         ] {
             *field = field.trim().to_string();
+        }
+        // Textes de plusieurs lignes : seulement les blancs et lignes vides
+        // de la fin, comme les antécédents.
+        for field in LongText::ALL {
+            let value = p.long_text_mut(field);
+            *value = value.trim_end().to_string();
         }
 
         if p.family_name.is_empty() {
@@ -212,7 +246,11 @@ impl PatientForm {
 
 // ───────────────────────────── Affichage ─────────────────────────────
 
-pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMessage> {
+pub fn view<'a>(
+    c: &'static Colors,
+    form: &'a PatientForm,
+    vim: &VimView,
+) -> Element<'a, FormMessage> {
     let title = if form.is_new() {
         "Nouveau patient".to_string()
     } else {
@@ -298,16 +336,17 @@ pub fn view<'a>(c: &'static Colors, form: &'a PatientForm) -> Element<'a, FormMe
         "Mode de vie",
         column![
             pair(
-                input(c, form, Field::Job, "Profession", ""),
-                input(c, form, Field::Hobbies, "Loisirs, sports", "")
+                long_input(c, form, vim, LongText::Job, "Profession", ""),
+                long_input(c, form, vim, LongText::Hobbies, "Loisirs, sports", "")
             ),
             checkbox(form.draft.smoker)
                 .label("Fumeur")
                 .on_toggle(FormMessage::SmokerToggled),
-            input(
+            long_input(
                 c,
                 form,
-                Field::ImportantInfo,
+                vim,
+                LongText::ImportantInfo,
                 "Note importante (affichée en évidence)",
                 "Allergie, contre-indication…"
             ),
@@ -389,6 +428,40 @@ fn input<'a>(
             .on_input(move |value| FormMessage::Changed(field, value))
             .padding([10, 12])
             .style(style::input(c)),
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// Une zone de texte de plusieurs lignes (Entrée va à la ligne), avec le
+/// mode Vim si l'option est active.
+fn long_input<'a>(
+    c: &'static Colors,
+    form: &'a PatientForm,
+    vim: &VimView,
+    field: LongText,
+    label: &'a str,
+    placeholder: &'static str,
+) -> Element<'a, FormMessage> {
+    column![
+        row![
+            text(label).size(13).font(SEMIBOLD).color(c.text),
+            space::horizontal(),
+            mode_indicator(c, vim, VimTarget::Patient(field)),
+        ]
+        .align_y(Alignment::Center),
+        vim_editor(
+            c,
+            &form.long[field as usize],
+            vim,
+            VimTarget::Patient(field),
+            None,
+            move |action| FormMessage::Edit(field, action),
+            move |key| FormMessage::Vim(field, key),
+        )
+        .placeholder(placeholder)
+        .min_height(60)
+        .padding(10),
     ]
     .spacing(6)
     .into()

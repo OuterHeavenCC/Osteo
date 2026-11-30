@@ -18,12 +18,16 @@ use super::layout::{self, FieldsMode};
 use super::style;
 use crate::model::consultation::{Consultation, Kind, Status, TextField};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
+use crate::ui::vim::{mode_indicator, vim_editor};
+use crate::vim::{VimKey, VimTarget, VimView};
 
 #[derive(Debug, Clone)]
 pub enum EditorMessage {
     ReasonChanged(String),
     KindPicked(Kind),
     Edit(TextField, text_editor::Action),
+    /// Une touche pour le mode Vim (traitée par l'application).
+    Vim(TextField, VimKey),
     ToggleSpheres,
     /// Demande de clôture : l'application ouvre le formulaire de clôture
     /// (facturée ou non) ; l'éditeur ne change rien lui-même.
@@ -127,6 +131,17 @@ impl ConsultationEditor {
         }
     }
 
+    /// Le contenu d'un champ, pour le mode Vim.
+    pub fn content_mut(&mut self, field: TextField) -> &mut text_editor::Content {
+        &mut self.contents[field as usize]
+    }
+
+    /// Un texte a été modifié hors de `update` (mode Vim).
+    pub fn mark_edited(&mut self, field: TextField) {
+        self.last_field = Some(field);
+        self.dirty = true;
+    }
+
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.last_saved = Some(Local::now().time());
@@ -164,7 +179,7 @@ impl ConsultationEditor {
             // Seule une consultation en cours peut être supprimée.
             EditorMessage::AskDelete => self.confirm_delete = !self.consultation.is_closed(),
             EditorMessage::AbortDelete => self.confirm_delete = false,
-            EditorMessage::Delete => {}
+            EditorMessage::Delete | EditorMessage::Vim(..) => {}
             // Les gardes `if !closed` ci-dessus laissent passer ces cas.
             EditorMessage::ReasonChanged(_) | EditorMessage::KindPicked(_) => {}
         }
@@ -185,6 +200,7 @@ pub fn view<'a>(
     closing: bool,
     fields: FieldsMode,
     max_width: f32,
+    vim: &VimView,
 ) -> Element<'a, EditorMessage> {
     let consultation = &editor.consultation;
     let closed = editor.read_only();
@@ -223,7 +239,7 @@ pub fn view<'a>(
     .spacing(16)
     .align_y(Alignment::End);
 
-    let field = |f: TextField| field(c, editor, f, closed);
+    let field = |f: TextField| field(c, editor, f, closed, vim);
 
     // Les champs vont toujours par lignes (jamais en colonnes
     // indépendantes) : l'ordre de Tab suit ainsi l'ordre de lecture.
@@ -299,17 +315,28 @@ fn field<'a>(
     editor: &'a ConsultationEditor,
     field: TextField,
     closed: bool,
+    vim: &VimView,
 ) -> Element<'a, EditorMessage> {
     let placeholder = if closed { "—" } else { "…" };
     column![
-        text(field.label()).size(13).font(SEMIBOLD).color(c.text),
-        text_editor(&editor.contents[field as usize])
-            .placeholder(placeholder)
-            .id(field_id(field))
-            .on_action(move |action| EditorMessage::Edit(field, action))
-            .min_height(72)
-            .padding(10)
-            .style(style::editor(c)),
+        row![
+            text(field.label()).size(13).font(SEMIBOLD).color(c.text),
+            space::horizontal(),
+            mode_indicator(c, vim, VimTarget::Consultation(field)),
+        ]
+        .align_y(Alignment::Center),
+        vim_editor(
+            c,
+            &editor.contents[field as usize],
+            vim,
+            VimTarget::Consultation(field),
+            Some(field_id(field)),
+            move |action| EditorMessage::Edit(field, action),
+            move |key| EditorMessage::Vim(field, key),
+        )
+        .placeholder(placeholder)
+        .min_height(72)
+        .padding(10),
     ]
     .spacing(6)
     .width(Length::Fill)

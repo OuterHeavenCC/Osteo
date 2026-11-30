@@ -16,6 +16,8 @@ use crate::model::Invoice;
 use crate::model::invoice::PaymentMethod;
 use crate::model::practitioner::{Profile, Rate};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
+use crate::ui::vim::{mode_indicator, vim_editor};
+use crate::vim::{VimKey, VimTarget, VimView};
 
 #[derive(Debug, Clone)]
 pub enum BillingMessage {
@@ -25,6 +27,8 @@ pub enum BillingMessage {
     Choice(Choice),
     /// Édition du motif de non-facturation.
     ReasonEdit(text_editor::Action),
+    /// Une touche pour le mode Vim (traitée par l'application).
+    ReasonVim(VimKey),
     /// Applique un tarif prédéfini (position dans la liste des tarifs).
     RatePicked(usize),
     LabelChanged(String),
@@ -183,7 +187,11 @@ pub enum Billing<'a> {
     },
 }
 
-pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, BillingMessage> {
+pub fn view<'a>(
+    c: &'static Colors,
+    billing: Billing<'a>,
+    vim: &VimView,
+) -> Element<'a, BillingMessage> {
     let title = match &billing {
         Billing::Form { form, .. } if form.mode == ClosingMode::Closing => {
             "Clôture de la consultation"
@@ -251,7 +259,7 @@ pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, Billing
             form,
             rates,
             missing,
-        } => form_view(c, form, rates, missing),
+        } => form_view(c, form, rates, missing, vim),
     };
 
     container(column![text(title).size(16).font(BOLD).color(c.text), content].spacing(14))
@@ -266,6 +274,7 @@ fn form_view<'a>(
     form: &'a ClosingForm,
     rates: &'a [Rate],
     missing: Vec<&'static str>,
+    vim: &VimView,
 ) -> Element<'a, BillingMessage> {
     let choices = Row::with_children([Choice::Billed, Choice::NotBilled].map(|choice| {
         let label = match choice {
@@ -300,16 +309,27 @@ fn form_view<'a>(
         .into(),
         Choice::Billed => draft_view(c, &form.draft, rates),
         Choice::NotBilled => column![
-            text("Motif de non-facturation *")
-                .size(13)
-                .font(SEMIBOLD)
-                .color(c.text),
-            text_editor(&form.reason)
-                .placeholder("Séance offerte, contrôle à 15 jours…")
-                .on_action(BillingMessage::ReasonEdit)
-                .min_height(72)
-                .padding(10)
-                .style(style::editor(c)),
+            row![
+                text("Motif de non-facturation *")
+                    .size(13)
+                    .font(SEMIBOLD)
+                    .color(c.text),
+                space::horizontal(),
+                mode_indicator(c, vim, VimTarget::NotBilledReason),
+            ]
+            .align_y(Alignment::Center),
+            vim_editor(
+                c,
+                &form.reason,
+                vim,
+                VimTarget::NotBilledReason,
+                None,
+                BillingMessage::ReasonEdit,
+                BillingMessage::ReasonVim,
+            )
+            .placeholder("Séance offerte, contrôle à 15 jours…")
+            .min_height(72)
+            .padding(10),
         ]
         .spacing(6)
         .into(),

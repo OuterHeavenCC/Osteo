@@ -75,9 +75,82 @@ pub fn digits(s: &str) -> String {
     s.chars().filter(char::is_ascii_digit).collect()
 }
 
+/// Le début d'un texte, pour l'afficher sur une ligne (en-tête du dossier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excerpt {
+    pub text: String,
+    /// Une partie du texte n'est pas montrée (texte coupé ou autres lignes) :
+    /// `text` finit alors par « … ».
+    pub truncated: bool,
+}
+
+/// La première ligne non vide de `s`, limitée à `max_chars` caractères
+/// (« … » compris). Si le texte est plus long, ou s'il a d'autres lignes
+/// non vides, l'extrait finit par « … ». On compte des caractères, pas des
+/// octets : un « é » compte pour un, et n'est jamais coupé en deux.
+pub fn excerpt(s: &str, max_chars: usize) -> Excerpt {
+    let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return Excerpt {
+            text: String::new(),
+            truncated: false,
+        };
+    };
+    let more_lines = lines.next().is_some();
+    let too_long = first.chars().count() > max_chars;
+    if !too_long && !more_lines {
+        return Excerpt {
+            text: first.to_string(),
+            truncated: false,
+        };
+    }
+    let kept: String = if too_long {
+        // On garde de quoi loger « … » dans la limite.
+        first.chars().take(max_chars.saturating_sub(1)).collect()
+    } else {
+        first.to_string()
+    };
+    Excerpt {
+        text: format!("{}…", kept.trim_end()),
+        truncated: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ex(s: &str, max: usize) -> (String, bool) {
+        let e = excerpt(s, max);
+        (e.text, e.truncated)
+    }
+
+    #[test]
+    fn extrait_d_un_texte() {
+        // Vide, ou seulement des blancs : rien.
+        assert_eq!(ex("", 10), (String::new(), false));
+        assert_eq!(ex("  \n \n", 10), (String::new(), false));
+        // Ligne courte : telle quelle, sans blancs autour.
+        assert_eq!(ex("  Allergie  ", 10), ("Allergie".into(), false));
+        // Pile à la limite : pas coupée.
+        assert_eq!(ex("abcdefghij", 10), ("abcdefghij".into(), false));
+        // Un caractère de trop : coupée, « … » compris dans la limite.
+        assert_eq!(ex("abcdefghijk", 10), ("abcdefghi…".into(), true));
+        // Première ligne courte, d'autres lignes : « … ».
+        assert_eq!(ex("Allergie\nAsthme", 60), ("Allergie…".into(), true));
+        // Lignes vides en tête (import LibreOsteo).
+        assert_eq!(ex("\n\nAllergie", 60), ("Allergie".into(), false));
+        assert_eq!(ex("Allergie\n\n  \n", 60), ("Allergie".into(), false));
+    }
+
+    #[test]
+    fn extrait_sans_couper_de_caractere_ni_finir_par_un_blanc() {
+        // Des accents : on compte des caractères, pas des octets.
+        assert_eq!(ex("éééééé", 4), ("ééé…".into(), true));
+        assert_eq!(ex("œuf", 3), ("œuf".into(), false));
+        // L'espace avant « … » est retiré.
+        assert_eq!(ex("Allergie à l'iode", 10), ("Allergie…".into(), true));
+    }
 
     #[test]
     fn repli_des_motifs() {

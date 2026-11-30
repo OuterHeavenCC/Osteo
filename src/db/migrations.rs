@@ -453,6 +453,7 @@ impl LegacySettings {
             default_cabinet: None,
             invoice_resume: None,
             mail: crate::mail::MailSettings::default(),
+            vim_keys: false,
         }
         .normalize()
     }
@@ -643,6 +644,13 @@ fn apply_each(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L'option Vim (spec 018) vit dans le JSON du profil : elle n'ajoute
+    /// aucune migration à une base déjà utilisée en production.
+    #[test]
+    fn aucune_migration_ajoutee() {
+        assert_eq!(current_version(), 11);
+    }
 
     #[test]
     fn migrations_idempotentes() {

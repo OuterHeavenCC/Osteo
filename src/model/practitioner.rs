@@ -66,6 +66,11 @@ pub struct Profile {
 
     /// Messagerie d'envoi des factures (le mot de passe est dans le trousseau).
     pub mail: crate::mail::MailSettings,
+
+    /// Raccourcis Vim dans les zones de texte multilignes. Absent des
+    /// profils enregistrés avant cette option : `serde(default)` le lit
+    /// alors « désactivé », sans migration de la base.
+    pub vim_keys: bool,
 }
 
 /// Après l'import d'une base d'un autre logiciel : pendant l'année `year`,
@@ -95,6 +100,7 @@ impl Default for Profile {
             default_cabinet: None,
             invoice_resume: None,
             mail: crate::mail::MailSettings::default(),
+            vim_keys: false,
         }
     }
 }
@@ -204,5 +210,23 @@ mod tests {
         .normalize();
         assert_eq!(p.rates.len(), 1);
         assert_eq!(p.default_rate, 0);
+    }
+    /// Un profil enregistré avant l'option Vim (sans la clé `vim_keys`) se
+    /// relit à l'identique, avec l'option désactivée : pas de migration.
+    #[test]
+    fn profil_sans_vim_keys_se_lit_desactive() {
+        let original = Profile {
+            theme: "gruvbox".into(),
+            professional_id: "123456789".into(),
+            invoice_start_number: 42,
+            stamp_image: Some(7),
+            ..Profile::default()
+        };
+        let mut json = serde_json::to_value(&original).unwrap();
+        let removed = json.as_object_mut().unwrap().remove("vim_keys");
+        assert_eq!(removed, Some(serde_json::Value::Bool(false)));
+        let read: Profile = serde_json::from_value(json).unwrap();
+        assert!(!read.vim_keys);
+        assert_eq!(read, original);
     }
 }

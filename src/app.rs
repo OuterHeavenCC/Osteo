@@ -62,6 +62,7 @@ use crate::ui::settings_view::{
 };
 use crate::ui::sidebar::UserBlock;
 use crate::ui::toast::{ToastKind, Toasts};
+use crate::vim::{Vim, VimKey, VimTarget};
 use crate::window_state::{self, WindowState};
 
 /// Délai entre deux enregistrements automatiques d'une consultation.
@@ -210,8 +211,11 @@ pub enum Message {
     /// Tab / Maj+Tab : champ de saisie suivant ou précédent.
     FocusNext,
     FocusPrevious,
-    /// Échap : ferme la fenêtre ouverte.
+    /// Échap : ferme la fenêtre ouverte (ou fait repasser une zone de
+    /// texte en mode Normal, avec les raccourcis Vim).
     Escape,
+    /// Le contenu du presse-papiers, pour un collage Vim (`p`, Ctrl+V).
+    VimPaste(VimTarget, crate::vim::PasteRequest, Option<String>),
     // Envoi des factures par e-mail.
     OpenSendInvoice(i64),
     SendForm(SendMessage),
@@ -274,6 +278,8 @@ pub struct Osteo {
     cabinets: Vec<Cabinet>,
     user_menu_open: bool,
     theme: ThemeName,
+    /// Raccourcis Vim du praticien connecté (`Profile::vim_keys`).
+    vim: Vim,
     page: Page,
     dashboard: Dashboard,
     /// Consultations du praticien connecté, en résumé (pour le tableau de bord).
@@ -425,6 +431,7 @@ impl Osteo {
             cabinets: Vec::new(),
             user_menu_open: false,
             theme: ThemeName::default(),
+            vim: Self::new_vim(false),
             page: Page::Patients,
             dashboard: Dashboard::new(Local::now().date_naive()),
             visits: Vec::new(),
@@ -530,6 +537,7 @@ impl Osteo {
 
             Message::Navigate(page) => {
                 self.save_editor();
+                self.vim.reset();
                 self.patient_list_requested = false;
                 self.confirm_cancel = None;
                 self.confirm_paid = None;
@@ -580,6 +588,7 @@ impl Osteo {
             Message::ShowPatientList => {
                 // Comme tout départ de la consultation affichée.
                 self.save_editor();
+                self.vim.reset();
                 self.patient_list_requested = true;
                 // La liste est reconstruite : on la remet où elle était.
                 return iced::widget::operation::scroll_to(
@@ -613,6 +622,7 @@ impl Osteo {
             }
             Message::TabSelected(tab) => {
                 self.save_editor();
+                self.vim.reset();
                 // Un ajout de document en cours est abandonné.
                 self.document_form = None;
                 self.confirm_delete_document = None;
@@ -622,16 +632,22 @@ impl Osteo {
             }
 
             Message::NewPatient => {
+                self.vim.reset();
                 self.patient_list_requested = false;
                 self.form = Some(PatientForm::new_patient());
             }
             Message::EditPatient => {
+                self.vim.reset();
                 if let Some(patient) = self.selected_patient() {
                     self.form = Some(PatientForm::edit(patient));
                 }
             }
-            Message::Form(FormMessage::Cancel) => self.form = None,
+            Message::Form(FormMessage::Cancel) => {
+                self.vim.reset();
+                self.form = None;
+            }
             Message::Form(FormMessage::Abandon) => {
+                self.vim.reset();
                 let target = self.form.take().and_then(|f| f.leaving_for);
                 if let Some(id) = target
                     && self.selected != Some(id)
@@ -639,7 +655,20 @@ impl Osteo {
                     self.open_patient(id);
                 }
             }
-            Message::Form(FormMessage::Save) => self.save_form(),
+            Message::Form(FormMessage::Save) => {
+                self.vim.reset();
+                self.save_form();
+            }
+            Message::Form(FormMessage::Vim(field, key)) => {
+                return self.vim_key(VimTarget::Patient(field), key);
+            }
+            Message::Form(FormMessage::Edit(field, action)) => {
+                self.vim_widget_action(VimTarget::Patient(field), action, |app, action| {
+                    if let Some(form) = &mut app.form {
+                        form.update(FormMessage::Edit(field, action));
+                    }
+                });
+            }
             Message::Form(other) => {
                 if let Some(form) = &mut self.form {
                     form.update(other);
@@ -647,16 +676,28 @@ impl Osteo {
             }
 
             Message::EditHistory => {
+                self.vim.reset();
                 if let Some(patient) = self.selected_patient() {
                     self.history_form = Some(HistoryForm::new(patient));
                 }
             }
-            Message::History(HistoryMessage::Cancel) => self.history_form = None,
-            Message::History(HistoryMessage::Save) => self.save_history(),
-            Message::History(other) => {
-                if let Some(form) = &mut self.history_form {
-                    form.update(other);
-                }
+            Message::History(HistoryMessage::Cancel) => {
+                self.vim.reset();
+                self.history_form = None;
+            }
+            Message::History(HistoryMessage::Save) => {
+                self.vim.reset();
+                self.save_history();
+            }
+            Message::History(HistoryMessage::Vim(field, key)) => {
+                return self.vim_key(VimTarget::History(field), key);
+            }
+            Message::History(HistoryMessage::Edit(field, action)) => {
+                self.vim_widget_action(VimTarget::History(field), action, |app, action| {
+                    if let Some(form) = &mut app.history_form {
+                        form.update(HistoryMessage::Edit(field, action));
+                    }
+                });
             }
 
             Message::AddDocument => {
@@ -678,6 +719,7 @@ impl Osteo {
             }
             Message::DocumentPicked(None) => {}
             Message::DocumentPicked(Some((name, data))) => {
+                self.vim.reset();
                 if self.selected.is_some() {
                     match DocumentFile::from_file_bytes(data) {
                         Ok(file) => {
@@ -692,14 +734,31 @@ impl Osteo {
                     }
                 }
             }
-            Message::Document(DocumentMessage::Cancel) => self.document_form = None,
-            Message::Document(DocumentMessage::Save) => self.save_document(),
+            Message::Document(DocumentMessage::Cancel) => {
+                self.vim.reset();
+                self.document_form = None;
+            }
+            Message::Document(DocumentMessage::Save) => {
+                self.vim.reset();
+                self.save_document();
+            }
+            Message::Document(DocumentMessage::DescriptionVim(key)) => {
+                return self.vim_key(VimTarget::DocumentDescription, key);
+            }
+            Message::Document(DocumentMessage::Description(action)) => {
+                self.vim_widget_action(VimTarget::DocumentDescription, action, |app, action| {
+                    if let Some(form) = &mut app.document_form {
+                        form.update(DocumentMessage::Description(action));
+                    }
+                });
+            }
             Message::Document(other) => {
                 if let Some(form) = &mut self.document_form {
                     form.update(other);
                 }
             }
             Message::EditDocument(id) => {
+                self.vim.reset();
                 if let Some(doc) = self.documents.iter().find(|d| d.id == id) {
                     self.confirm_delete_document = None;
                     self.document_form = Some(DocumentForm::edit(doc));
@@ -729,7 +788,18 @@ impl Osteo {
             Message::Editor(EditorMessage::Delete) => self.delete_open_consultation(),
             // « Clôturer la consultation » : on ouvre le formulaire de
             // clôture, rien n'est enregistré avant sa validation.
+            Message::Editor(EditorMessage::Vim(field, key)) => {
+                return self.vim_key(VimTarget::Consultation(field), key);
+            }
+            Message::Editor(EditorMessage::Edit(field, action)) => {
+                self.vim_widget_action(VimTarget::Consultation(field), action, |app, action| {
+                    if let Some(editor) = &mut app.editor {
+                        editor.update(EditorMessage::Edit(field, action));
+                    }
+                });
+            }
             Message::Editor(EditorMessage::Close) => {
+                self.vim.reset();
                 let in_progress = self
                     .editor
                     .as_ref()
@@ -922,6 +992,11 @@ impl Osteo {
             Message::DismissToast(id) => self.toasts.dismiss(id),
             Message::ToastTick(now) => self.toasts.expire(now),
             Message::Escape => {
+                // Une zone en Insertion ou en Visuel garde Échap pour elle.
+                if self.vim_escape() {
+                    return Task::none();
+                }
+                self.vim.reset();
                 self.send_form = None;
                 self.delete_form = None;
                 self.admin_form = None;
@@ -935,9 +1010,28 @@ impl Osteo {
                 self.reload_invoices();
             }
             Message::DeletePatient(message) => self.update_delete(message),
-            Message::OpenSendInvoice(id) => self.open_send_invoice(id),
-            Message::SendForm(SendMessage::Close) => self.send_form = None,
-            Message::SendForm(SendMessage::Send) => return self.send_invoice(),
+            Message::OpenSendInvoice(id) => {
+                self.vim.reset();
+                self.open_send_invoice(id);
+            }
+            Message::SendForm(SendMessage::Close) => {
+                self.vim.reset();
+                self.send_form = None;
+            }
+            Message::SendForm(SendMessage::Send) => {
+                self.vim.reset();
+                return self.send_invoice();
+            }
+            Message::SendForm(SendMessage::BodyVim(key)) => {
+                return self.vim_key(VimTarget::InvoiceEmailBody, key);
+            }
+            Message::SendForm(SendMessage::Body(action)) => {
+                self.vim_widget_action(VimTarget::InvoiceEmailBody, action, |app, action| {
+                    if let Some(form) = &mut app.send_form {
+                        form.update(SendMessage::Body(action));
+                    }
+                });
+            }
             Message::SendForm(other) => {
                 if let Some(form) = &mut self.send_form {
                     form.update(other);
@@ -949,8 +1043,17 @@ impl Osteo {
                 result,
             } => self.invoice_sent(invoice_id, recipient, result),
             Message::MailTested(result) => self.mail_tested(result),
-            Message::FocusNext => return ui::focus::cycle(true),
-            Message::FocusPrevious => return ui::focus::cycle(false),
+            Message::FocusNext => {
+                self.vim.reset();
+                return ui::focus::cycle(true);
+            }
+            Message::FocusPrevious => {
+                self.vim.reset();
+                return ui::focus::cycle(false);
+            }
+            Message::VimPaste(target, request, clipboard) => {
+                return self.vim_paste(target, request, clipboard);
+            }
             Message::WindowResized(size) => {
                 let before = self.layout();
                 self.window_size = size;
@@ -1208,6 +1311,7 @@ impl Osteo {
             }
         };
         self.set_theme(ThemeName::from_code(&practitioner.profile.theme));
+        self.vim = Self::new_vim(practitioner.profile.vim_keys);
         self.session = Some(Session {
             practitioner,
             cabinet: None,
@@ -1288,6 +1392,7 @@ impl Osteo {
     /// est enregistré avant).
     fn lock(&mut self) {
         self.close_editor();
+        self.vim = Self::new_vim(false);
         self.form = None;
         self.history_form = None;
         self.document_form = None;
@@ -1423,6 +1528,220 @@ impl Osteo {
             Issuer::new(&session.practitioner, &cabinet, &siret),
             cabinet.id,
         ))
+    }
+
+    // ───────────────────────── Raccourcis Vim ─────────────────────────
+
+    /// Le contenu d'une zone de texte multiligne, et s'il est en lecture
+    /// seule (consultation clôturée). `None` : la zone n'est plus affichée.
+    fn vim_content(
+        &mut self,
+        target: VimTarget,
+    ) -> Option<(&mut iced::widget::text_editor::Content, bool)> {
+        match target {
+            VimTarget::Consultation(field) => {
+                let editor = self.editor.as_mut()?;
+                let read_only = editor.read_only();
+                Some((editor.content_mut(field), read_only))
+            }
+            VimTarget::History(field) => {
+                Some((self.history_form.as_mut()?.content_mut(field), false))
+            }
+            VimTarget::DocumentDescription => {
+                Some((self.document_form.as_mut()?.description_mut(), false))
+            }
+            VimTarget::NotBilledReason => Some((&mut self.closing.as_mut()?.reason, false)),
+            VimTarget::InvoiceEmailBody => Some((&mut self.send_form.as_mut()?.body, false)),
+            VimTarget::ProfileMailBody => {
+                Some((self.profile_form.as_mut()?.mail_body_mut(), false))
+            }
+            VimTarget::Patient(field) => Some((self.form.as_mut()?.content_mut(field), false)),
+        }
+    }
+
+    /// Un texte a été modifié par une commande Vim : comme une frappe.
+    fn vim_edited(&mut self, target: VimTarget) {
+        match target {
+            // L'enregistrement automatique s'en chargera.
+            VimTarget::Consultation(field) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.mark_edited(field);
+                }
+            }
+            VimTarget::ProfileMailBody => {
+                if let Some(form) = &mut self.profile_form {
+                    form.mark_mail_edited();
+                }
+            }
+            // Le brouillon du patient suit le texte (« Abandonner la saisie ? »).
+            VimTarget::Patient(field) => {
+                if let Some(form) = &mut self.form {
+                    form.sync(field);
+                }
+            }
+            // Formulaires à « Enregistrer » explicite : rien à marquer.
+            VimTarget::History(_)
+            | VimTarget::DocumentDescription
+            | VimTarget::NotBilledReason
+            | VimTarget::InvoiceEmailBody => {}
+        }
+    }
+
+    /// Une touche du mode Vim dans la zone `target`.
+    fn vim_key(&mut self, target: VimTarget, key: VimKey) -> Task<Message> {
+        if !self.vim.enabled {
+            return Task::none();
+        }
+        // Clic ailleurs : la zone est oubliée (sa lettre n'est plus repeinte
+        // en couleur du fond, spec 019) et elle repartira en Normal.
+        if key == VimKey::FocusLost {
+            if self.vim.active() == Some(target) {
+                self.vim.reset();
+            }
+            return Task::none();
+        }
+        // On sort l'état Vim le temps d'emprunter le contenu de la zone.
+        let mut vim = std::mem::take(&mut self.vim);
+        let effect = self.vim_content(target).map(|(content, read_only)| {
+            let s = ui::vim::content_text(content);
+            let (cursor, selection) = ui::vim::cursor_of(content, &s);
+            let effect = vim.handle(target, key, &s, cursor, selection, read_only);
+            ui::vim::apply(&effect, content);
+            effect
+        });
+        self.vim = vim;
+        match effect {
+            Some(effect) => self.vim_finish(target, effect),
+            None => Task::none(),
+        }
+    }
+
+    /// Le presse-papiers est arrivé : on colle (`p`, `P`, Ctrl+V).
+    fn vim_paste(
+        &mut self,
+        target: VimTarget,
+        request: crate::vim::PasteRequest,
+        clipboard: Option<String>,
+    ) -> Task<Message> {
+        let mut vim = std::mem::take(&mut self.vim);
+        let effect = self.vim_content(target).map(|(content, read_only)| {
+            let s = ui::vim::content_text(content);
+            let (cursor, selection) = ui::vim::cursor_of(content, &s);
+            let effect = vim.paste(target, request, clipboard, &s, cursor, selection, read_only);
+            ui::vim::apply(&effect, content);
+            effect
+        });
+        self.vim = vim;
+        match effect {
+            Some(effect) => self.vim_finish(target, effect),
+            None => Task::none(),
+        }
+    }
+
+    /// Après une commande : marquer la zone modifiée, et écrire ou lire le
+    /// presse-papiers du système.
+    fn vim_finish(&mut self, target: VimTarget, effect: crate::vim::Effect) -> Task<Message> {
+        if effect.edit.is_some() {
+            self.vim_edited(target);
+        }
+        let mut tasks = Vec::new();
+        if let Some(register) = effect.yank {
+            tasks.push(iced::clipboard::write(register.text));
+        }
+        if let Some(request) = effect.paste {
+            tasks.push(
+                iced::clipboard::read().map(move |clip| Message::VimPaste(target, request, clip)),
+            );
+        }
+        Task::batch(tasks)
+    }
+
+    /// Échap : vrai si la zone active l'a utilisé (retour au mode Normal).
+    fn vim_escape(&mut self) -> bool {
+        let Some(target) = self.vim.active() else {
+            return false;
+        };
+        let mut vim = std::mem::take(&mut self.vim);
+        let used = match self.vim_content(target) {
+            Some((content, _)) => {
+                let s = ui::vim::content_text(content);
+                let (cursor, _) = ui::vim::cursor_of(content, &s);
+                match vim.escape(&s, cursor) {
+                    Some(effect) => {
+                        ui::vim::apply(&effect, content);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            None => false,
+        };
+        self.vim = vim;
+        used
+    }
+
+    /// Une action venue du widget (clic, sélection à la souris, saisie par
+    /// l'IME). Option désactivée : elle passe telle quelle à `apply`.
+    fn vim_widget_action(
+        &mut self,
+        target: VimTarget,
+        action: iced::widget::text_editor::Action,
+        apply: impl FnOnce(&mut Self, iced::widget::text_editor::Action),
+    ) {
+        use iced::widget::text_editor::Action;
+        if !self.vim.enabled {
+            apply(self, action);
+            return;
+        }
+        match &action {
+            Action::Click(_) => self.vim.click(target),
+            // Une frappe qui n'est pas passée par Vim (IME) : seulement en
+            // Insertion, dans cette zone.
+            a if a.is_edit() && !ui::vim::accepts_widget_edit(&self.vim.view(), target) => {
+                return;
+            }
+            _ => {}
+        }
+        let selects = matches!(
+            action,
+            Action::Drag(_) | Action::SelectWord | Action::SelectLine | Action::SelectAll
+        );
+        let clicked = matches!(action, Action::Click(_));
+        apply(self, action.clone());
+        // Un clic remplace le bloc par la barre d'Iced : en Normal, on repose
+        // le bloc sur le caractère cliqué (spec 019).
+        if clicked {
+            let vim = std::mem::take(&mut self.vim);
+            if let Some((content, _)) = self.vim_content(target) {
+                let s = ui::vim::content_text(content);
+                let (cursor, _) = ui::vim::cursor_of(content, &s);
+                if let Some(effect) = vim.block_at(&s, cursor) {
+                    ui::vim::apply(&effect, content);
+                }
+            }
+            self.vim = vim;
+        }
+        if selects && let Some((content, _)) = self.vim_content(target) {
+            let s = ui::vim::content_text(content);
+            let (cursor, anchor) = ui::vim::cursor_of(content, &s);
+            // Iced ne donne pas les bornes d'un double ou triple clic : on
+            // les recalcule comme lui (le mot, la ligne, tout le texte).
+            let range = match action {
+                Action::SelectWord => crate::vim::word_at(&s, cursor),
+                Action::SelectLine => Some(crate::vim::line_at(&s, cursor)),
+                Action::SelectAll => Some(0..s.len()),
+                _ => anchor.map(|a| a..cursor),
+            };
+            if let Some(range) = range {
+                self.vim.mouse_selection(target, &s, range.start, range.end);
+            }
+        }
+    }
+
+    /// Un état Vim neuf. En test, le presse-papiers du système n'est pas
+    /// utilisé : le registre interne suffit et rien ne passe par un `Task`.
+    fn new_vim(enabled: bool) -> Vim {
+        Vim::new(enabled).with_system_clipboard(cfg!(not(test)))
     }
 
     /// Modifie le profil du praticien connecté et l'enregistre.
@@ -1942,6 +2261,7 @@ impl Osteo {
     /// Enregistre puis ferme l'éditeur. Une consultation restée vide (ouverte
     /// par erreur) est supprimée pour ne pas encombrer l'historique.
     fn close_editor(&mut self) {
+        self.vim.reset();
         self.closing = None;
         self.save_editor();
         let Some(editor) = self.editor.take() else {
@@ -2001,7 +2321,18 @@ impl Osteo {
 
     fn update_billing(&mut self, message: BillingMessage) -> Task<Message> {
         match message {
+            BillingMessage::ReasonVim(key) => {
+                return self.vim_key(VimTarget::NotBilledReason, key);
+            }
+            BillingMessage::ReasonEdit(action) => {
+                self.vim_widget_action(VimTarget::NotBilledReason, action, |app, action| {
+                    if let Some(form) = &mut app.closing {
+                        form.update(BillingMessage::ReasonEdit(action), &[]);
+                    }
+                });
+            }
             BillingMessage::Decide => {
+                self.vim.reset();
                 // Seulement pour une consultation clôturée sans facture en
                 // vigueur : une facture émise ne se défait que par un avoir.
                 let Some(consultation) = self.editor.as_ref().map(|e| e.consultation()) else {
@@ -2021,7 +2352,10 @@ impl Osteo {
                     ));
                 }
             }
-            BillingMessage::Abort => self.closing = None,
+            BillingMessage::Abort => {
+                self.vim.reset();
+                self.closing = None;
+            }
             BillingMessage::Confirm => match self.closing.as_ref().map(|f| f.choice) {
                 Some(Choice::Billed) => self.issue_invoice(),
                 Some(Choice::NotBilled) => self.confirm_not_billed(),
@@ -2453,6 +2787,20 @@ impl Osteo {
             ProfileMessage::ThemePicked(theme) => {
                 self.set_theme(theme);
                 self.change_profile(|p| p.theme = theme.code().to_string());
+            }
+            ProfileMessage::MailBodyVim(key) => {
+                return self.vim_key(VimTarget::ProfileMailBody, key);
+            }
+            ProfileMessage::MailBody(action) => {
+                self.vim_widget_action(VimTarget::ProfileMailBody, action, |app, action| {
+                    if let Some(form) = &mut app.profile_form {
+                        form.update(ProfileMessage::MailBody(action));
+                    }
+                });
+            }
+            ProfileMessage::VimKeysToggled(on) => {
+                self.vim = Self::new_vim(on);
+                self.change_profile(|p| p.vim_keys = on);
             }
             ProfileMessage::DefaultCabinetPicked(choice) => {
                 self.change_profile(|p| p.default_cabinet = Some(choice.id));
@@ -3338,8 +3686,13 @@ impl Osteo {
                 // page, sur un voile.
                 let modal: Option<Element<'_, Message>> = if let Some(form) = &self.send_form {
                     Some(
-                        ui::send_invoice::view(colors, form, self.window_size.height)
-                            .map(Message::SendForm),
+                        ui::send_invoice::view(
+                            colors,
+                            form,
+                            self.window_size.height,
+                            &self.vim.view(),
+                        )
+                        .map(Message::SendForm),
                     )
                 } else if let Some(form) = &self.admin_form {
                     Some(ui::admin::view(colors, form, self.window_size.height).map(Message::Admin))
@@ -3450,6 +3803,8 @@ impl Osteo {
                 (Some(form), Some(p)) => {
                     let status = ProfileStatus {
                         theme: self.theme,
+                        vim_keys: p.profile.vim_keys,
+                        vim: self.vim.view(),
                         stamp: self.stamp_preview.as_ref(),
                         signature: self.signature_preview.as_ref(),
                         cabinets: cabinet_choices(&self.cabinets),
@@ -3553,7 +3908,8 @@ impl Osteo {
         // formulaire dans un `Message` de l'application.
         match &self.form {
             Some(form) => {
-                let form = ui::patient_form::view(colors, form).map(Message::Form);
+                let form =
+                    ui::patient_form::view(colors, form, &self.vim.view()).map(Message::Form);
                 if back {
                     iced::widget::column![
                         container(ui::patient_view::back_to_list(colors))
@@ -3606,6 +3962,7 @@ impl Osteo {
             invoice_pager: &self.patient_invoice_pager,
             width,
             layout: self.layout(),
+            vim: self.vim.view(),
         })
     }
 
@@ -7276,5 +7633,656 @@ mod tests {
         // On tape dans la recherche : plus rien à refocaliser.
         let _ = app.update(Message::SearchChanged("a".into()));
         assert_eq!(app.editor.as_ref().unwrap().last_field, None);
+    }
+
+    // ───────────────────────── Raccourcis Vim (spec 018) ─────────────────────────
+
+    /// Ajoute une collègue (« Inès Moreau ») et rend son identifiant.
+    fn add_colleague(app: &mut Osteo) -> i64 {
+        let _ = app.update(Message::Navigate(Page::Settings));
+        for (field, value) in [
+            (NewPractitionerField::FirstName, "Inès"),
+            (NewPractitionerField::FamilyName, "Moreau"),
+            (NewPractitionerField::Password, "collegue123"),
+            (NewPractitionerField::Confirm, "collegue123"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerChanged(
+                field,
+                value.into(),
+            )));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::AddPractitioner));
+        app.practitioners
+            .iter()
+            .find(|p| p.family_name == "Moreau")
+            .and_then(|p| p.id)
+            .unwrap()
+    }
+
+    fn me(app: &Osteo) -> i64 {
+        app.session.as_ref().unwrap().practitioner.id.unwrap()
+    }
+
+    fn enable_vim(app: &mut Osteo) {
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::VimKeysToggled(true)));
+        let _ = app.update(Message::Navigate(Page::Patients));
+    }
+
+    #[test]
+    fn option_vim_par_praticien() {
+        let mut app = app();
+        let colleague = add_colleague(&mut app);
+        let mine = me(&app);
+        let before: Vec<Practitioner> = app.db.practitioners().unwrap();
+        assert!(!app.vim.enabled, "désactivée par défaut");
+
+        enable_vim(&mut app);
+        assert!(app.vim.enabled, "appliquée sans bouton Enregistrer");
+
+        // En base : seul le profil de ce praticien a changé, et seulement
+        // cette option.
+        let after: Vec<Practitioner> = app.db.practitioners().unwrap();
+        assert_eq!(before.len(), after.len());
+        for (b, a) in before.iter().zip(&after) {
+            if a.id == Some(mine) {
+                assert!(a.profile.vim_keys);
+                let mut restored = a.clone();
+                restored.profile.vim_keys = false;
+                assert_eq!(&restored, b);
+            } else {
+                assert_eq!(a, b, "les autres praticiens ne changent pas");
+            }
+        }
+
+        let _ = app.update(Message::Lock);
+        assert!(!app.vim.enabled, "verrouiller oublie l'option");
+        login(&mut app, colleague, "collegue123");
+        assert!(matches!(app.screen, Screen::Main));
+        assert!(!app.vim.enabled, "la collègue ne l'a pas");
+
+        let _ = app.update(Message::Lock);
+        login(&mut app, mine, PASSWORD);
+        assert!(app.vim.enabled, "retrouvée à la reconnexion");
+
+        // Désactiver : tout redevient comme avant.
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::VimKeysToggled(false)));
+        assert!(!app.vim.enabled);
+        assert!(!app.practitioner().unwrap().profile.vim_keys);
+    }
+
+    #[test]
+    fn option_vim_survit_a_la_sauvegarde() {
+        let mut app = app();
+        let mine = me(&app);
+        let without = app.dirs.backups.join("sans-vim");
+        let _ = app.update(Message::ExportTo(Some(without.clone())));
+        enable_vim(&mut app);
+        let with = app.dirs.backups.join("avec-vim");
+        let _ = app.update(Message::ExportTo(Some(with.clone())));
+
+        let restore = |app: &mut Osteo, file: &std::path::Path| {
+            let _ = app.update(Message::Navigate(Page::Settings));
+            let file = file.with_extension(backup::EXTENSION);
+            let _ = app.update(Message::RestoreChosen(Some(file)));
+            assert!(app.restore_candidate.is_some(), "{:?}", app.error());
+            let _ = app.update(Message::Settings(SettingsMessage::ConfirmRestore));
+            assert!(matches!(app.screen, Screen::Login(_)), "{:?}", app.error());
+            login(app, mine, PASSWORD);
+            assert!(matches!(app.screen, Screen::Main));
+        };
+        restore(&mut app, &without);
+        assert!(!app.vim.enabled, "sauvegarde d'avant : option désactivée");
+        restore(&mut app, &with);
+        assert!(app.vim.enabled, "sauvegarde d'après : option conservée");
+    }
+
+    /// Tape des touches Vim dans un texte de la consultation ouverte.
+    fn vim_type(app: &mut Osteo, field: TextField, spec: &str) {
+        for key in crate::vim::keys(spec) {
+            let _ = app.update(Message::Editor(EditorMessage::Vim(field, key)));
+        }
+    }
+
+    fn editor_text(app: &Osteo, field: TextField) -> String {
+        app.editor
+            .as_ref()
+            .unwrap()
+            .consultation()
+            .text(field)
+            .to_string()
+    }
+
+    #[test]
+    fn vim_insertion_et_normal_dans_le_motif() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        vim_type(&mut app, TextField::Anamnesis, "x");
+        assert_eq!(
+            editor_text(&app, TextField::Anamnesis),
+            "",
+            "Normal : rien d'inséré"
+        );
+        vim_type(&mut app, TextField::Anamnesis, "i");
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Insert);
+        vim_type(&mut app, TextField::Anamnesis, "Bonjour<Esc>");
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Normal);
+        vim_type(&mut app, TextField::Anamnesis, "0x");
+        assert_eq!(editor_text(&app, TextField::Anamnesis), "onjour");
+        assert!(app.editor.as_ref().unwrap().dirty, "à enregistrer");
+        let _ = app.update(Message::Autosave);
+        assert_eq!(stored(&app)[0].text(TextField::Anamnesis), "onjour");
+    }
+
+    #[test]
+    fn vim_nouvelle_zone_en_normal() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        vim_type(&mut app, TextField::Anamnesis, "iabc");
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Insert);
+        // Une touche dans un autre champ : il commence en Normal.
+        vim_type(&mut app, TextField::Examination, "x");
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Normal);
+        assert_eq!(
+            app.vim.active(),
+            Some(VimTarget::Consultation(TextField::Examination))
+        );
+        assert_eq!(editor_text(&app, TextField::Examination), "");
+        assert_eq!(editor_text(&app, TextField::Anamnesis), "abc");
+    }
+
+    #[test]
+    fn vim_option_desactivee_rien_ne_change() {
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        // Sans l'option, aucune touche Vim n'agit…
+        vim_type(&mut app, TextField::Anamnesis, "iabc");
+        assert_eq!(editor_text(&app, TextField::Anamnesis), "");
+        // … et la saisie habituelle fonctionne comme avant.
+        type_text(&mut app, TextField::Anamnesis, "Douleur");
+        assert_eq!(editor_text(&app, TextField::Anamnesis), "Douleur");
+        assert_eq!(app.vim.active(), None);
+    }
+
+    #[test]
+    fn vim_commandes_de_la_demande_dans_la_consultation() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Anamnesis;
+        vim_type(&mut app, f, "iDouleur [lombaire basse] depuis 3 jours<Esc>");
+        vim_type(&mut app, f, "0f[lci[cervicale<Esc>");
+        assert_eq!(editor_text(&app, f), "Douleur [cervicale] depuis 3 jours");
+        vim_type(&mut app, f, "0cawGêne <Esc>");
+        assert_eq!(editor_text(&app, f), "Gêne [cervicale] depuis 3 jours");
+        vim_type(&mut app, f, "u");
+        assert_eq!(editor_text(&app, f), "Douleur [cervicale] depuis 3 jours");
+        vim_type(&mut app, f, "<C-r>");
+        assert_eq!(editor_text(&app, f), "Gêne [cervicale] depuis 3 jours");
+        vim_type(&mut app, f, "o<CR>Second paragraphe<Esc>ggdap");
+        assert_eq!(editor_text(&app, f), "Second paragraphe");
+    }
+
+    #[test]
+    fn vim_copier_coller_entre_deux_champs() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        vim_type(&mut app, TextField::Anamnesis, "iLombalgie<Esc>yy");
+        vim_type(&mut app, TextField::Examination, "ix<Esc>p");
+        assert_eq!(editor_text(&app, TextField::Examination), "x\nLombalgie");
+        assert!(app.editor.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn vim_visuel_dans_la_consultation() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Treatment;
+        vim_type(&mut app, f, "iun deux trois<Esc>0veed");
+        assert_eq!(editor_text(&app, f), " trois");
+        // Une sélection à la souris (double-clic sur un mot) passe en Visuel.
+        vim_type(&mut app, f, "u0");
+        let _ = app.update(Message::Editor(EditorMessage::Edit(f, Action::SelectWord)));
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Visual);
+        vim_type(&mut app, f, "d");
+        assert_eq!(editor_text(&app, f), " deux trois");
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Normal);
+    }
+
+    #[test]
+    fn vim_echap_dans_la_fenetre_d_envoi() {
+        let mut app = app();
+        configure(&mut app);
+        connect_mail(&mut app);
+        bill_new_consultation(&mut app);
+        enable_vim(&mut app);
+        let id = app.invoices[0].id.unwrap();
+        let _ = app.update(Message::OpenSendInvoice(id));
+        assert!(app.send_form.is_some());
+        let body = |app: &Osteo| app.send_form.as_ref().unwrap().body.text();
+        let before = body(&app);
+        for key in crate::vim::keys("ggOBonjour,") {
+            let _ = app.update(Message::SendForm(SendMessage::BodyVim(key)));
+        }
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Insert);
+        let _ = app.update(Message::Escape);
+        assert!(
+            app.send_form.is_some(),
+            "Échap en Insertion garde la fenêtre"
+        );
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Normal);
+        assert_eq!(body(&app), format!("Bonjour,\n{before}"));
+        let _ = app.update(Message::Escape);
+        assert!(app.send_form.is_none(), "Échap en Normal ferme la fenêtre");
+    }
+
+    #[test]
+    fn vim_enregistrement_auto_en_quittant() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let patient = app.selected.unwrap();
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Anamnesis;
+        vim_type(&mut app, f, "iDouleur lombaire<Esc>ciwcervicale<Esc>");
+        // Changer de patient enregistre, sans attendre l'enregistrement auto.
+        let other = other_patient(&app);
+        let _ = app.update(Message::PatientSelected(other));
+        let saved = app.db.consultations_of(patient).unwrap();
+        assert_eq!(saved[0].text(f), "Douleur cervicale");
+        assert_eq!(app.vim.active(), None, "la zone est oubliée");
+
+        // Verrouiller enregistre aussi.
+        let _ = app.update(Message::PatientSelected(patient));
+        let id = saved[0].id.unwrap();
+        let _ = app.update(Message::ConsultationSelected(id));
+        vim_type(&mut app, f, "A aiguë<Esc>");
+        let _ = app.update(Message::Lock);
+        assert_eq!(
+            app.db.consultations_of(patient).unwrap()[0].text(f),
+            "Douleur cervicale aiguë"
+        );
+    }
+
+    #[test]
+    fn vim_tab_remet_en_normal() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        vim_type(&mut app, TextField::Anamnesis, "2d");
+        assert_eq!(app.vim.view().pending, "2d");
+        let _ = app.update(Message::FocusNext);
+        assert_eq!(app.vim.view().pending, "");
+        vim_type(&mut app, TextField::Anamnesis, "i");
+        let _ = app.update(Message::FocusPrevious);
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Normal);
+        // La touche suivante n'est pas insérée.
+        vim_type(&mut app, TextField::Anamnesis, "x");
+        assert_eq!(editor_text(&app, TextField::Anamnesis), "");
+    }
+
+    #[test]
+    fn vim_consultation_cloturee_lecture_seule() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Conclusion;
+        vim_type(&mut app, f, "iRevoir dans un mois<Esc>");
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::Choice(Choice::NotBilled)));
+        for key in crate::vim::keys("iSéance offerte<Esc>") {
+            let _ = app.update(Message::Billing(BillingMessage::ReasonVim(key)));
+        }
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert!(stored(&app)[0].is_closed(), "{:?}", app.error());
+        vim_type(&mut app, f, "0dd");
+        vim_type(&mut app, f, "ciwX<Esc>");
+        let _ = app.update(Message::Autosave);
+        assert_eq!(stored(&app)[0].text(f), "Revoir dans un mois");
+        // Se déplacer et copier restent possibles.
+        vim_type(&mut app, f, "0wyiw");
+        assert_eq!(app.vim.register().text, "dans");
+        // « Éditer la consultation » lève la lecture seule.
+        let _ = app.update(Message::Editor(EditorMessage::StartEdit));
+        vim_type(&mut app, f, "ciwsous<Esc>");
+        let _ = app.update(Message::Editor(EditorMessage::EndEdit));
+        assert_eq!(stored(&app)[0].text(f), "Revoir sous un mois");
+    }
+
+    #[test]
+    fn vim_antecedents_description_et_motif_non_facture() {
+        let mut app = app();
+        enable_vim(&mut app);
+        // Antécédents : bouton « Enregistrer ».
+        let _ = app.update(Message::TabSelected(Tab::History));
+        let _ = app.update(Message::EditHistory);
+        for key in crate::vim::keys("ggdGiAppendicite (2010)<Esc>F(ci(2012<Esc>") {
+            let _ = app.update(Message::History(HistoryMessage::Vim(
+                crate::model::patient::HistoryField::Surgical,
+                key,
+            )));
+        }
+        let _ = app.update(Message::History(HistoryMessage::Save));
+        assert_eq!(
+            app.selected_patient()
+                .unwrap()
+                .history(crate::model::patient::HistoryField::Surgical),
+            "Appendicite (2012)"
+        );
+
+        // Motif de non-facturation.
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        vim_type(&mut app, TextField::Conclusion, "iOK<Esc>");
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::Choice(Choice::NotBilled)));
+        for key in crate::vim::keys("iSéance offerte<Esc>bcwgratuite<Esc>") {
+            let _ = app.update(Message::Billing(BillingMessage::ReasonVim(key)));
+        }
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert_eq!(stored(&app)[0].not_billed_reason, "Séance gratuite");
+    }
+
+    #[test]
+    fn vim_description_de_document() {
+        let mut app = documents_tab();
+        enable_vim(&mut app);
+        let _ = app.update(Message::TabSelected(Tab::Documents));
+        let _ = app.update(Message::DocumentPicked(Some((
+            "radio.pdf".into(),
+            PDF.to_vec(),
+        ))));
+        for key in crate::vim::keys("iRadio du rachis<Esc>bcwgenou<Esc>") {
+            let _ = app.update(Message::Document(DocumentMessage::DescriptionVim(key)));
+        }
+        let _ = app.update(Message::Document(DocumentMessage::Save));
+        assert_eq!(app.documents[0].description, "Radio du genou");
+    }
+
+    #[test]
+    fn vim_modele_d_email_du_profil() {
+        let mut app = app();
+        connect_mail(&mut app);
+        enable_vim(&mut app);
+        let _ = app.update(Message::Navigate(Page::Profile));
+        for key in crate::vim::keys("ggdGiBonjour {prénom},<Esc>") {
+            let _ = app.update(Message::Profile(ProfileMessage::MailBodyVim(key)));
+        }
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Mail)));
+        assert_eq!(
+            app.practitioner().unwrap().profile.mail.body_template,
+            "Bonjour {prénom},"
+        );
+    }
+
+    // ───────────────────────── Curseur visible (spec 019) ─────────────────────────
+
+    /// Le curseur du contenu d'un champ de la consultation : (colonne,
+    /// sélection éventuelle en (ligne, colonne)).
+    fn editor_cursor(app: &mut Osteo, field: TextField) -> (usize, Option<(usize, usize)>) {
+        let cursor = app.editor.as_mut().unwrap().content_mut(field).cursor();
+        (
+            cursor.position.column,
+            cursor.selection.map(|p| (p.line, p.column)),
+        )
+    }
+
+    #[test]
+    fn vim_insertion_garde_le_curseur_visible() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Anamnesis;
+        vim_type(&mut app, f, "iBonjour<Left><Left>");
+        // Aucune sélection : Iced dessine la barre (spec 018 : elle disparaissait).
+        assert_eq!(editor_cursor(&mut app, f), (5, None));
+        vim_type(&mut app, f, "<CR>");
+        assert_eq!(editor_cursor(&mut app, f), (0, None));
+        vim_type(&mut app, f, "<BS>");
+        assert_eq!(editor_cursor(&mut app, f), (5, None));
+        vim_type(&mut app, f, "<Esc>yiwA<C-v>");
+        assert_eq!(editor_text(&app, f), "BonjourBonjour");
+        assert_eq!(editor_cursor(&mut app, f), (14, None));
+    }
+
+    #[test]
+    fn vim_bloc_en_normal() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Anamnesis;
+        vim_type(&mut app, f, "iun deux trois<Esc>0w");
+        // Le bloc : la sélection d'un caractère, le « d ».
+        assert_eq!(editor_cursor(&mut app, f), (3, Some((0, 4))));
+        vim_type(&mut app, f, "e");
+        assert_eq!(editor_cursor(&mut app, f), (6, Some((0, 7))));
+        // Ligne vide : pas de bloc, la barre.
+        vim_type(&mut app, f, "o<Esc>");
+        assert_eq!(editor_cursor(&mut app, f), (0, None));
+
+        // Consultation clôturée : le bloc est posé aussi.
+        vim_type(&mut app, f, "dd");
+        let _ = app.update(Message::Editor(EditorMessage::Close));
+        let _ = app.update(Message::Billing(BillingMessage::Choice(Choice::NotBilled)));
+        for key in crate::vim::keys("iOffert<Esc>") {
+            let _ = app.update(Message::Billing(BillingMessage::ReasonVim(key)));
+        }
+        let _ = app.update(Message::Billing(BillingMessage::Confirm));
+        assert!(stored(&app)[0].is_closed(), "{:?}", app.error());
+        vim_type(&mut app, f, "0l");
+        assert_eq!(editor_cursor(&mut app, f), (1, Some((0, 2))));
+    }
+
+    #[test]
+    fn vim_clic_en_normal_repose_le_bloc() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Anamnesis;
+        vim_type(&mut app, f, "iabc<Esc>");
+        let _ = app.update(Message::Editor(EditorMessage::Edit(
+            f,
+            Action::Click(iced::Point::ORIGIN),
+        )));
+        let (column, selection) = editor_cursor(&mut app, f);
+        assert_eq!(
+            selection,
+            Some((0, column + 1)),
+            "un caractère sous le bloc"
+        );
+        // En Insertion, un clic laisse la barre.
+        vim_type(&mut app, f, "i");
+        let _ = app.update(Message::Editor(EditorMessage::Edit(
+            f,
+            Action::Click(iced::Point::ORIGIN),
+        )));
+        assert_eq!(editor_cursor(&mut app, f).1, None);
+    }
+
+    #[test]
+    fn vim_zone_quittee_est_oubliee() {
+        let mut app = app();
+        enable_vim(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        let f = TextField::Anamnesis;
+        vim_type(&mut app, f, "iabc");
+        // Clic dans un autre champ (le motif, d'une ligne) : la zone a perdu
+        // le focus, elle est oubliée et repartira en Normal.
+        vim_type(&mut app, f, "<FocusLost>");
+        assert_eq!(app.vim.active(), None);
+        assert_eq!(app.vim.mode(), crate::vim::Mode::Normal);
+        // Le signal d'une autre zone ne touche pas la zone active.
+        vim_type(&mut app, f, "<Esc>");
+        vim_type(&mut app, TextField::Examination, "<FocusLost>");
+        assert_eq!(app.vim.active(), Some(VimTarget::Consultation(f)));
+    }
+
+    // ───────────────────────── Textes longs du patient (spec 020) ─────────────────────────
+
+    /// Donne au patient sélectionné une valeur pour un texte du mode de vie,
+    /// directement en base, puis recharge (comme après un import).
+    fn set_long_text(app: &mut Osteo, field: crate::model::patient::LongText, value: &str) {
+        let mut patient = app.selected_patient().unwrap().clone();
+        *patient.long_text_mut(field) = value.to_string();
+        app.db.update_patient(&patient).unwrap();
+        app.reload_patients();
+    }
+
+    #[test]
+    fn texte_long_l_en_tete_garde_ses_boutons() {
+        use crate::model::patient::LongText;
+        use crate::model::text::excerpt;
+        let mut app = app();
+        let note = format!(
+            "{}\nDeuxième ligne\n\nTroisième ligne",
+            "Allergie à l'ibuprofène et aux AINS, contre-indication aux manipulations cervicales "
+                .repeat(3)
+        );
+        set_long_text(&mut app, LongText::ImportantInfo, &note);
+        assert_eq!(app.selected_patient().unwrap().important_info, note);
+
+        // L'en-tête n'en montre que le début, sur une ligne.
+        let shown = excerpt(&note, ui::patient_view::NOTE_MAX);
+        assert!(shown.truncated);
+        assert!(shown.text.ends_with('…'));
+        assert!(shown.text.chars().count() <= ui::patient_view::NOTE_MAX);
+        assert!(!shown.text.contains('\n'));
+
+        // L'affichage se construit à toutes les tailles, et « Modifier » marche.
+        for (w, h) in [(960.0, 600.0), (1500.0, 1000.0)] {
+            let _ = app.update(Message::WindowResized(iced::Size::new(w, h)));
+            for tab in [Tab::Informations, Tab::Consultations] {
+                let _ = app.update(Message::TabSelected(tab));
+                let _ = app.view();
+            }
+        }
+        let _ = app.update(Message::EditPatient);
+        assert!(app.form.is_some(), "le formulaire s'ouvre malgré la note");
+    }
+
+    /// Tape du texte dans une zone de plusieurs lignes du formulaire patient
+    /// (« \n » devient Entrée).
+    fn type_long(app: &mut Osteo, field: crate::model::patient::LongText, value: &str) {
+        for ch in value.chars() {
+            let edit = if ch == '\n' {
+                Edit::Enter
+            } else {
+                Edit::Insert(ch)
+            };
+            let _ = app.update(Message::Form(FormMessage::Edit(field, Action::Edit(edit))));
+        }
+    }
+
+    #[test]
+    fn texte_long_saisi_sur_plusieurs_lignes() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        let id = app.selected.unwrap();
+        let _ = app.update(Message::EditPatient);
+        // On vide d'abord les loisirs éventuels du patient fictif.
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::Hobbies,
+            Action::SelectAll,
+        )));
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::Hobbies,
+            Action::Edit(Edit::Delete),
+        )));
+        type_long(&mut app, LongText::Hobbies, "Course à pied\nNatation");
+        assert!(app.form.as_ref().unwrap().is_modified());
+        let _ = app.update(Message::Form(FormMessage::Save));
+        assert!(app.form.is_none(), "{:?}", app.error());
+        let stored = app.db.patients().unwrap();
+        let p = stored.iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(p.hobbies, "Course à pied\nNatation");
+
+        // Rouvert : rien de modifié, on peut changer de patient sans question.
+        let _ = app.update(Message::EditPatient);
+        assert!(!app.form.as_ref().unwrap().is_modified());
+        let other = other_patient(&app);
+        let _ = app.update(Message::PatientSelected(other));
+        assert!(
+            app.form.is_none(),
+            "formulaire intact : fermé sans question"
+        );
+    }
+
+    #[test]
+    fn texte_long_blancs_de_fin_retires() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        let id = app.selected.unwrap();
+        set_long_text(&mut app, LongText::ImportantInfo, "");
+        let _ = app.update(Message::EditPatient);
+        type_long(&mut app, LongText::ImportantInfo, "  Note   \n\n");
+        let _ = app.update(Message::Form(FormMessage::Save));
+        let stored = app.db.patients().unwrap();
+        let p = stored.iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(p.important_info, "  Note", "seule la fin est nettoyée");
+    }
+
+    #[test]
+    fn texte_long_clic_ne_modifie_pas() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        let _ = app.update(Message::EditPatient);
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::Job,
+            Action::Click(iced::Point::ORIGIN),
+        )));
+        assert!(!app.form.as_ref().unwrap().is_modified());
+    }
+
+    #[test]
+    fn texte_long_mode_vim() {
+        use crate::model::patient::LongText;
+        let mut app = app();
+        enable_vim(&mut app);
+        let id = app.selected.unwrap();
+        set_long_text(&mut app, LongText::ImportantInfo, "");
+        let _ = app.update(Message::EditPatient);
+        for key in crate::vim::keys("iAllergie<CR>Asthme<Esc>") {
+            let _ = app.update(Message::Form(FormMessage::Vim(
+                LongText::ImportantInfo,
+                key,
+            )));
+        }
+        assert!(app.form.as_ref().unwrap().is_modified());
+        // Une frappe hors Vim (IME) en mode Normal est refusée.
+        let _ = app.update(Message::Form(FormMessage::Edit(
+            LongText::ImportantInfo,
+            Action::Edit(Edit::Insert('x')),
+        )));
+        let _ = app.update(Message::Form(FormMessage::Save));
+        let stored = app.db.patients().unwrap();
+        let p = stored.iter().find(|p| p.id == Some(id)).unwrap();
+        assert_eq!(p.important_info, "Allergie\nAsthme");
+        assert_eq!(app.vim.active(), None, "formulaire fermé : zone oubliée");
+    }
+
+    #[test]
+    fn texte_long_profession_complete_dans_informations() {
+        use crate::model::patient::LongText;
+        use crate::model::text::excerpt;
+        let mut app = app();
+        let job = format!(
+            "{}\nà mi-temps",
+            "Kinésithérapeute et préparatrice physique ".repeat(3)
+        );
+        set_long_text(&mut app, LongText::Job, &job);
+        assert_eq!(
+            app.selected_patient().unwrap().job,
+            job,
+            "relue à l'identique"
+        );
+        let shown = excerpt(&job, ui::patient_view::JOB_MAX);
+        assert!(shown.truncated && shown.text.ends_with('…'));
+        assert!(shown.text.chars().count() <= ui::patient_view::JOB_MAX);
+        let _ = app.update(Message::TabSelected(Tab::Informations));
+        let _ = app.view();
     }
 }
