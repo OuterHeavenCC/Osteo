@@ -8,3 +8,8 @@ facture-exemple.pdf
 
 # Cache de direnv / nix-direnv.
 .direnv/
+
+# Outillage spec-kit (skills, scripts, spécifications) : gardé en local, pas publié.
+/.specify/
+/.claude/
+/specs/

@@ -120,7 +120,6 @@ OSTEO_PDF=/tmp/facture.pdf cargo test apercu_facture -- --ignored
 | `src/import/` | Import depuis LibreOsteo |
 | `src/vim/` | Moteur des raccourcis Vim |
 | `assets/` | Modèle de facture Typst, polices Inter, icônes Lucide |
-| `specs/` | Spécifications de chaque fonctionnalité |
 
 ## Crédits
 
