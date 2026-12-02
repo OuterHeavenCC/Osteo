@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Osteo
+GenericName=Gestion de cabinet d'ostéopathie
+Comment=Patients, consultations et factures
+Exec=osteo
+Icon=osteo
+Terminal=false
+Categories=Office;
+StartupWMClass=osteo

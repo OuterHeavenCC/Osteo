@@ -12,11 +12,12 @@ use rusqlite::{Connection, Row, params, params_from_iter};
 
 use super::{Db, Result};
 use crate::model::consultation::{Consultation, Kind, Status, TextField, Visit};
+use crate::model::template::AppliedTemplate;
 
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Colonnes communes, avant les textes libres.
-const BASE_COLUMNS: [&str; 8] = [
+const BASE_COLUMNS: [&str; 9] = [
     "patient_id",
     "practitioner_id",
     "cabinet_id",
@@ -25,23 +26,12 @@ const BASE_COLUMNS: [&str; 8] = [
     "status",
     "reason",
     "not_billed_reason",
+    "applied_template",
 ];
 
-/// Nom de la colonne SQL d'un champ texte.
+/// Nom de la colonne SQL d'un champ texte : son code stable.
 fn column(field: TextField) -> &'static str {
-    match field {
-        TextField::Anamnesis => "anamnesis",
-        TextField::GeneralState => "general_state",
-        TextField::Orl => "orl",
-        TextField::Visceral => "visceral",
-        TextField::CardioPulmo => "cardio_pulmo",
-        TextField::UroGyneco => "uro_gyneco",
-        TextField::Periphery => "periphery",
-        TextField::Examination => "examination",
-        TextField::Diagnosis => "diagnosis",
-        TextField::Treatment => "treatment",
-        TextField::Conclusion => "conclusion",
-    }
+    field.code()
 }
 
 /// Efface les consultations d'un patient supprimé (RGPD). Celles qu'aucune
@@ -58,7 +48,8 @@ pub(super) fn erase_of_patient(conn: &Connection, patient_id: i64, now: &str) ->
         .to_vec();
     conn.execute(
         &format!(
-            "UPDATE consultations SET reason = '', not_billed_reason = '', {}, updated_at = ?2
+            "UPDATE consultations SET reason = '', not_billed_reason = '', applied_template = NULL,
+                 {}, updated_at = ?2
              WHERE patient_id = ?1",
             texts.join(", ")
         ),
@@ -91,6 +82,10 @@ fn values(c: &Consultation) -> Vec<Value> {
         Value::Text(c.status.code().to_string()),
         Value::Text(c.reason.clone()),
         Value::Text(c.not_billed_reason.clone()),
+        // Le modèle appliqué, en JSON ; NULL s'il n'y en a pas.
+        c.template
+            .as_ref()
+            .map_or(Value::Null, |t| Value::Text(t.to_json())),
     ];
     values.extend(TextField::ALL.map(|f| Value::Text(c.text(f).to_string())));
     values
@@ -111,6 +106,8 @@ fn from_row(row: &Row) -> rusqlite::Result<Consultation> {
     c.status = Status::from_code(&status).unwrap_or(Status::InProgress);
     c.reason = row.get("reason")?;
     c.not_billed_reason = row.get("not_billed_reason")?;
+    let template: Option<String> = row.get("applied_template")?;
+    c.template = template.as_deref().and_then(AppliedTemplate::from_json);
     for field in TextField::ALL {
         c.set_text(field, row.get(column(field))?);
     }
@@ -259,6 +256,40 @@ mod tests {
 
         db.delete_consultation(id).unwrap();
         assert!(db.consultations_of(patient_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn modele_applique_aller_retour() {
+        use crate::model::template::{Answer, Level, RedFlag};
+        use std::collections::BTreeMap;
+
+        let (db, patient_id) = base_avec_patient();
+        let mut c = Consultation::new(patient_id);
+        c.reason = "Lumbago".into();
+        c.template = Some(AppliedTemplate {
+            template_id: Some(4),
+            name: "Lombalgie".into(),
+            flags: vec![RedFlag::new("Queue de cheval", Level::Urgent)],
+            inserted: BTreeMap::from([("anamnesis".to_string(), "Début : …".to_string())]),
+            answers: vec![Answer::No],
+        });
+        let id = db.insert_consultation(&c).unwrap();
+        c.id = Some(id);
+        assert_eq!(db.consultations_of(patient_id).unwrap()[0], c);
+
+        // Retrait du modèle : la colonne repasse à NULL.
+        c.template = None;
+        db.update_consultation(&c).unwrap();
+        assert_eq!(db.consultations_of(patient_id).unwrap()[0].template, None);
+        let stored: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT applied_template FROM consultations WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, None);
     }
 
     #[test]

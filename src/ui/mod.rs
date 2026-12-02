@@ -27,6 +27,7 @@ pub mod send_invoice;
 pub mod settings_view;
 pub mod sidebar;
 pub mod style;
+pub mod templates_view;
 pub mod toast;
 pub mod vim;
 

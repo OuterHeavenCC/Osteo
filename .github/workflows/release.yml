@@ -36,8 +36,17 @@ jobs:
       - name: Compilation
         run: cargo build --release --locked
 
-      - name: Archive (Linux, macOS)
-        if: runner.os != 'Windows'
+      - name: Archive (Linux)
+        if: runner.os == 'Linux'
+        # Le binaire, plus le lanceur et l'icône pour le menu des applications.
+        run: |
+          mkdir -p dist/osteo
+          cp target/release/osteo packaging/linux/osteo.desktop dist/osteo/
+          cp assets/osteo.svg assets/osteo.png dist/osteo/
+          tar -czf osteo-${{ github.ref_name }}-${{ matrix.name }}.tar.gz -C dist osteo
+
+      - name: Archive (macOS)
+        if: runner.os == 'macOS'
         run: tar -czf osteo-${{ github.ref_name }}-${{ matrix.name }}.tar.gz -C target/release osteo
 
       - name: Archive (Windows)
@@ -56,6 +65,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
+      # Pour lire les notes de version (`release-notes/<tag>.md`).
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -64,6 +76,7 @@ jobs:
         with:
           name: Osteo ${{ github.ref_name }}
           prerelease: true
+          body_path: release-notes/${{ github.ref_name }}.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: osteo-${{ github.ref_name }}-*

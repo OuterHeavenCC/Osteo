@@ -477,6 +477,13 @@ mod tests {
     fn supprimer_un_patient_facture() {
         let mut db = Db::open_in_memory().unwrap();
         let id = patient_facture(&db);
+        // Un modèle appliqué (réponses aux drapeaux rouges : données de santé).
+        db.conn
+            .execute(
+                "UPDATE consultations SET applied_template = '{\"name\":\"Lombalgie\"}'",
+                [],
+            )
+            .unwrap();
         let (invoices, emails) = (dump(&db, "invoices"), dump(&db, "invoice_emails"));
 
         assert_eq!(db.delete_patient(id, now()).unwrap(), 3);
@@ -497,7 +504,8 @@ mod tests {
             count(
                 &db,
                 "SELECT COUNT(*) FROM consultations
-                 WHERE reason <> '' OR treatment <> '' OR anamnesis <> '' OR conclusion <> ''"
+                 WHERE reason <> '' OR treatment <> '' OR anamnesis <> '' OR conclusion <> ''
+                    OR applied_template IS NOT NULL"
             ),
             0
         );

@@ -4,7 +4,9 @@
 //! cabinet où l'on travaille, et « Verrouiller » (retour à l'écran de
 //! connexion, par exemple pour laisser la place à un collègue).
 
-use iced::widget::{Column, button, column, container, row, space, text, tooltip};
+use std::sync::LazyLock;
+
+use iced::widget::{Column, button, column, container, row, space, svg, text, tooltip};
 use iced::{Alignment, Element, Length};
 
 use super::layout::{self, SidebarMode};
@@ -33,13 +35,12 @@ pub fn view(
 ) -> Element<'static, Message> {
     let compact = mode == SidebarMode::Compact && !user.menu_open;
 
-    let square = container(text("O").size(18).font(BOLD).color(c.on_accent))
-        .center(32)
-        .style(move |_: &iced::Theme| container::Style {
-            background: Some(c.accent.into()),
-            border: iced::Border::default().rounded(c.shape.radius_small),
-            ..Default::default()
-        });
+    // Le logo de l'application (`assets/osteo.svg`). Le dessin laisse une
+    // marge transparente autour du carré : 36 px affichent un carré d'environ
+    // 32 px, la taille de l'ancien « O ».
+    static LOGO: LazyLock<svg::Handle> =
+        LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../../assets/osteo.svg")));
+    let square = svg(LOGO.clone()).width(36).height(36);
     let logo: Element<'static, Message> = if compact {
         container(square)
             .center_x(Length::Fill)

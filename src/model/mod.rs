@@ -12,6 +12,8 @@ pub mod patient;
 pub mod practitioner;
 pub mod search;
 pub mod settings;
+pub mod template;
+pub mod template_examples;
 pub mod text;
 
 pub use cabinet::Cabinet;

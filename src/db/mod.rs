@@ -20,6 +20,7 @@ mod migrations;
 mod patients;
 mod practitioners;
 mod settings;
+mod templates;
 
 use std::path::PathBuf;
 
@@ -43,6 +44,10 @@ pub enum Refusal {
     SelfRetirement,
     /// On ne supprime pas le cabinet dans lequel on travaille.
     CabinetInUse,
+    /// Un modèle de consultation doit avoir un nom.
+    TemplateNameEmpty,
+    /// Le praticien a déjà un modèle de ce nom.
+    TemplateNameTaken,
 }
 
 impl Refusal {
@@ -53,6 +58,8 @@ impl Refusal {
             Refusal::LastCabinet => "Il faut au moins un cabinet.",
             Refusal::SelfRetirement => "Vous ne pouvez pas vous retirer vous-même.",
             Refusal::CabinetInUse => "Changez d'abord de cabinet : vous travaillez dans celui-ci.",
+            Refusal::TemplateNameEmpty => "Donnez un nom au modèle.",
+            Refusal::TemplateNameTaken => "Vous avez déjà un modèle de ce nom.",
         }
     }
 }

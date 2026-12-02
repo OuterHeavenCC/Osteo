@@ -35,6 +35,7 @@ use crate::model::invoice::{Issuer, PatientSnapshot, PaymentMethod, Snapshot};
 use crate::model::invoice_email::{EmailStatus, InvoiceEmail};
 use crate::model::practitioner::Profile;
 use crate::model::search::SearchQuery;
+use crate::model::template::Template;
 use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
 use crate::pdf;
 use crate::stats;
@@ -61,6 +62,7 @@ use crate::ui::settings_view::{
     BackupStatus, CabinetEditor, SettingsData, SettingsForm, SettingsMessage,
 };
 use crate::ui::sidebar::UserBlock;
+use crate::ui::templates_view::{TemplateForm, TemplatesMessage};
 use crate::ui::toast::{ToastKind, Toasts};
 use crate::vim::{Vim, VimKey, VimTarget};
 use crate::window_state::{self, WindowState};
@@ -160,6 +162,8 @@ pub enum Message {
     Profile(ProfileMessage),
     /// Page « Paramètres ».
     Settings(SettingsMessage),
+    /// Page « Modèles de consultation ».
+    Templates(TemplatesMessage),
     // Page « Factures ».
     InvoiceFilter(Filter),
     InvoicePeriodKind(PeriodKind),
@@ -297,6 +301,9 @@ pub struct Osteo {
     consultations: Vec<Consultation>,
     /// Consultation ouverte dans l'éditeur.
     editor: Option<ConsultationEditor>,
+    /// Les modèles de consultation du praticien connecté (proposés d'après
+    /// le motif, et listés dans la page « Modèles de consultation »).
+    templates: Vec<Template>,
     /// Formulaire patient ouvert (création ou modification), s'il y en a un.
     form: Option<PatientForm>,
     /// Antécédents en cours de modification.
@@ -308,6 +315,8 @@ pub struct Osteo {
     /// Document dont on demande confirmation de la suppression.
     confirm_delete_document: Option<i64>,
     profile_form: Option<ProfileForm>,
+    /// Le modèle ouvert dans la page « Modèles de consultation ».
+    templates_form: Option<TemplateForm>,
     settings_form: Option<SettingsForm>,
     /// Factures et avoirs **du praticien connecté**, du plus récent au plus ancien.
     invoices: Vec<Invoice>,
@@ -446,12 +455,14 @@ impl Osteo {
             tab: Tab::default(),
             consultations: Vec::new(),
             editor: None,
+            templates: Vec::new(),
             form: None,
             history_form: None,
             documents: Vec::new(),
             document_form: None,
             confirm_delete_document: None,
             profile_form: None,
+            templates_form: None,
             settings_form: None,
             invoices: Vec::new(),
             closing: None,
@@ -566,6 +577,10 @@ impl Osteo {
                 }
                 if page == Page::Dashboard {
                     self.refresh_dashboard();
+                }
+                // Premier passage : on ouvre le premier modèle de la liste.
+                if page == Page::Templates && self.templates_form.is_none() {
+                    self.templates_form = self.templates.first().cloned().map(TemplateForm::new);
                 }
                 self.page = page;
             }
@@ -798,6 +813,17 @@ impl Osteo {
                     }
                 });
             }
+            Message::Editor(EditorMessage::ApplyTemplate(id)) => self.apply_template(id),
+            Message::Editor(EditorMessage::ReasonSubmitted) => {
+                // Entrée dans le motif : on applique le modèle s'il est seul.
+                let only = match self.editor.as_ref().map(|e| e.suggestions(&self.templates)) {
+                    Some(found) if found.len() == 1 => Some(found[0].template_id),
+                    _ => None,
+                };
+                if let Some(id) = only {
+                    self.apply_template(id);
+                }
+            }
             Message::Editor(EditorMessage::Close) => {
                 self.vim.reset();
                 let in_progress = self
@@ -823,6 +849,7 @@ impl Osteo {
             Message::Billing(message) => return self.update_billing(message),
             Message::Profile(message) => return self.update_profile(message),
             Message::Settings(message) => return self.update_settings(message),
+            Message::Templates(message) => return self.update_templates(message),
 
             // `None` : l'utilisateur a fermé le dialogue sans choisir.
             Message::ExportTo(None)
@@ -1331,13 +1358,31 @@ impl Osteo {
         self.user_menu_open = false;
         self.profile_form = None;
         self.settings_form = None;
+        self.templates_form = None;
         self.reload_invoices();
+        self.reload_templates();
         self.dashboard = Dashboard::new(Local::now().date_naive());
         self.refresh_dashboard();
         self.refresh_image_previews();
         self.selected = None;
         if let Some(id) = self.patients.first().and_then(|p| p.id) {
             self.open_patient(id);
+        }
+    }
+
+    /// Relit les modèles de consultation du praticien connecté (après lui
+    /// avoir fourni les modèles d'exemple s'il ne les a jamais reçus).
+    fn reload_templates(&mut self) {
+        let Some(practitioner_id) = self.practitioner_id() else {
+            self.templates.clear();
+            return;
+        };
+        if let Err(e) = self.db.seed_example_templates(practitioner_id) {
+            self.notify_error(format!("Création des modèles d'exemple impossible : {e}"));
+        }
+        match self.db.templates_of(practitioner_id) {
+            Ok(templates) => self.templates = templates,
+            Err(e) => self.notify_error(format!("Lecture des modèles impossible : {e}")),
         }
     }
 
@@ -1399,6 +1444,7 @@ impl Osteo {
         self.confirm_delete_document = None;
         self.profile_form = None;
         self.settings_form = None;
+        self.templates_form = None;
         self.closing = None;
         self.import = None;
         self.send_form = None;
@@ -1414,6 +1460,7 @@ impl Osteo {
         self.patient_invoice_pager.page = 0;
         self.session = None;
         self.invoices.clear();
+        self.templates.clear();
         self.user_menu_open = false;
         self.patient_list_requested = false;
         self.toasts.clear();
@@ -1556,6 +1603,9 @@ impl Osteo {
                 Some((self.profile_form.as_mut()?.mail_body_mut(), false))
             }
             VimTarget::Patient(field) => Some((self.form.as_mut()?.content_mut(field), false)),
+            VimTarget::Template(field) => {
+                Some((self.templates_form.as_mut()?.content_mut(field), false))
+            }
         }
     }
 
@@ -1577,6 +1627,12 @@ impl Osteo {
             VimTarget::Patient(field) => {
                 if let Some(form) = &mut self.form {
                     form.sync(field);
+                }
+            }
+            // « Modifications non enregistrées » dans le formulaire du modèle.
+            VimTarget::Template(_) => {
+                if let Some(form) = &mut self.templates_form {
+                    form.mark_edited();
                 }
             }
             // Formulaires à « Enregistrer » explicite : rien à marquer.
@@ -2228,6 +2284,16 @@ impl Osteo {
     fn open_consultation(&mut self, id: i64) {
         if let Some(c) = self.consultations.iter().find(|c| c.id == Some(id)) {
             self.editor = Some(ConsultationEditor::open(c.clone()));
+        }
+    }
+
+    /// Applique à la consultation ouverte le modèle `id` du praticien.
+    fn apply_template(&mut self, id: i64) {
+        let Some(model) = self.templates.iter().find(|t| t.id == Some(id)) else {
+            return;
+        };
+        if let Some(editor) = &mut self.editor {
+            editor.apply_template(model);
         }
     }
 
@@ -2952,6 +3018,111 @@ impl Osteo {
     }
 
     // ───────────────────────── Paramètres ─────────────────────────
+
+    // ───────────────────── Modèles de consultation ─────────────────────
+
+    fn update_templates(&mut self, message: TemplatesMessage) -> Task<Message> {
+        match message {
+            TemplatesMessage::Vim(field, key) => {
+                return self.vim_key(VimTarget::Template(field), key);
+            }
+            TemplatesMessage::Edit(field, action) => {
+                self.vim_widget_action(VimTarget::Template(field), action, |app, action| {
+                    if let Some(form) = &mut app.templates_form {
+                        form.update(TemplatesMessage::Edit(field, action));
+                    }
+                });
+            }
+            TemplatesMessage::Select(id) => {
+                if let Some(t) = self.templates.iter().find(|t| t.id == Some(id)).cloned() {
+                    self.open_template_form(t);
+                }
+            }
+            TemplatesMessage::New => {
+                if let Some(practitioner_id) = self.practitioner_id() {
+                    self.open_template_form(Template::new(practitioner_id, ""));
+                }
+            }
+            TemplatesMessage::Save => self.save_template(),
+            TemplatesMessage::Duplicate => self.duplicate_template(),
+            TemplatesMessage::Delete => self.delete_template(),
+            message => {
+                if let Some(form) = &mut self.templates_form {
+                    form.update(message);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Ouvre un modèle dans le formulaire, sauf si celui qui est ouvert a des
+    /// modifications non enregistrées : on ne les jette pas en silence.
+    fn open_template_form(&mut self, template: Template) {
+        self.vim.reset();
+        if let Some(form) = &mut self.templates_form
+            && form.dirty
+        {
+            form.error =
+                Some("Enregistrez ou annulez d'abord les modifications de ce modèle.".to_string());
+            return;
+        }
+        self.templates_form = Some(TemplateForm::new(template));
+    }
+
+    fn save_template(&mut self) {
+        let Some(form) = &mut self.templates_form else {
+            return;
+        };
+        let template = form.to_template();
+        if let Err(e) = template.validate() {
+            form.error = Some(e.message());
+            return;
+        }
+        let result = match template.id {
+            Some(id) => self.db.update_template(&template).map(|()| id),
+            None => self.db.insert_template(&template),
+        };
+        match result.and_then(|id| self.db.template(id)) {
+            Ok(saved) => {
+                self.templates_form = Some(TemplateForm::new(saved));
+                self.reload_templates();
+                self.notify("Modèle enregistré.".to_string());
+            }
+            Err(e) => form.error = Some(db::describe(&e, "Enregistrement impossible")),
+        }
+    }
+
+    fn duplicate_template(&mut self) {
+        let Some(id) = self.templates_form.as_ref().and_then(TemplateForm::id) else {
+            return;
+        };
+        match self
+            .db
+            .duplicate_template(id)
+            .and_then(|copy| self.db.template(copy))
+        {
+            Ok(copy) => {
+                self.notify(format!("Copie créée : « {} ».", copy.name));
+                self.templates_form = Some(TemplateForm::new(copy));
+                self.reload_templates();
+            }
+            Err(e) => self.notify_error(format!("Copie impossible : {e}")),
+        }
+    }
+
+    fn delete_template(&mut self) {
+        let Some(id) = self.templates_form.as_ref().and_then(TemplateForm::id) else {
+            return;
+        };
+        match self.db.delete_template(id) {
+            Ok(()) => {
+                self.reload_templates();
+                self.templates_form = self.templates.first().cloned().map(TemplateForm::new);
+                self.notify("Modèle supprimé.".to_string());
+            }
+            Err(e) => self.notify_error(format!("Suppression impossible : {e}")),
+        }
+    }
 
     fn update_settings(&mut self, message: SettingsMessage) -> Task<Message> {
         match message {
@@ -3815,7 +3986,14 @@ impl Osteo {
                 }
                 _ => ui::placeholder(colors, Page::Profile.label()),
             },
-            other => ui::placeholder(colors, other.label()),
+            Page::Templates => ui::templates_view::view(
+                colors,
+                &self.templates,
+                self.templates_form.as_ref(),
+                &self.vim.view(),
+                self.layout(),
+            )
+            .map(Message::Templates),
         };
 
         row![
@@ -3947,6 +4125,11 @@ impl Osteo {
             tab: self.tab,
             consultations: &self.consultations,
             editor: self.editor.as_ref(),
+            suggestions: self
+                .editor
+                .as_ref()
+                .map(|e| e.suggestions(&self.templates))
+                .unwrap_or_default(),
             consultation_deletable: self.consultation_deletable(),
             history_form: self.history_form.as_ref(),
             documents: &self.documents,
@@ -4157,7 +4340,490 @@ mod tests {
         let _ = app.update(Message::Billing(BillingMessage::Confirm));
     }
 
+    // ─────────────── Modèles de consultation ───────────────
+
+    /// Supprime les modèles du praticien connecté (dont les exemples fournis
+    /// à la connexion), pour partir d'une liste vide.
+    fn clear_templates(app: &mut Osteo) {
+        for t in app.db.templates_of(app.practitioner_id().unwrap()).unwrap() {
+            app.db.delete_template(t.id.unwrap()).unwrap();
+        }
+        app.reload_templates();
+        app.templates_form = None;
+    }
+
+    /// Enregistre un modèle « Lombalgie » actif pour le praticien connecté
+    /// (seul modèle) et le recharge dans l'application. Renvoie son numéro.
+    fn add_lombalgie(app: &mut Osteo) -> i64 {
+        use crate::model::template::{Level, RedFlag};
+        clear_templates(app);
+        let mut t = Template::new(app.practitioner_id().unwrap(), "Lombalgie");
+        t.active = true;
+        t.body.add_keyword("lumbago").unwrap();
+        t.body.add_keyword("tour de rein").unwrap();
+        t.body.set_text(TextField::Anamnesis, "Début : …".into());
+        t.body
+            .set_text(TextField::Examination, "Lasègue : …".into());
+        t.body
+            .set_text(TextField::Conclusion, "Rester actif.".into());
+        t.body.flags = vec![
+            RedFlag::new("Queue de cheval", Level::Urgent),
+            RedFlag::new("Fièvre", Level::Medical),
+        ];
+        let id = app.db.insert_template(&t).unwrap();
+        app.reload_templates();
+        id
+    }
+
+    fn suggested(app: &Osteo) -> Vec<String> {
+        app.editor
+            .as_ref()
+            .unwrap()
+            .suggestions(&app.templates)
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    fn set_reason(app: &mut Osteo, reason: &str) {
+        let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(reason.into())));
+    }
+
+    #[test]
+    fn modele_propose_puis_applique_sans_ecraser() {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Conclusion, "Revoir dans 15 jours");
+
+        set_reason(&mut app, "Entorse cheville");
+        assert!(suggested(&app).is_empty());
+        set_reason(&mut app, "Lumbago depuis hier");
+        assert_eq!(suggested(&app), ["Lombalgie"]);
+
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+        assert!(suggested(&app).is_empty(), "plus proposé une fois appliqué");
+        let _ = app.update(Message::Autosave);
+
+        let c = &stored(&app)[0];
+        assert_eq!(c.text(TextField::Anamnesis), "Début : …");
+        assert_eq!(c.text(TextField::Examination), "Lasègue : …");
+        assert_eq!(c.text(TextField::Conclusion), "Revoir dans 15 jours");
+        let applied = c.template.as_ref().unwrap();
+        assert_eq!(applied.name, "Lombalgie");
+        assert_eq!(applied.template_id, Some(id));
+        assert_eq!(applied.flags.len(), 2);
+    }
+
+    #[test]
+    fn entree_dans_le_motif_applique_le_modele_seul() {
+        let mut app = app();
+        add_lombalgie(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Tour de reins");
+        let _ = app.update(Message::Editor(EditorMessage::ReasonSubmitted));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.applied_template().unwrap().name, "Lombalgie");
+        assert_eq!(
+            editor.consultation().text(TextField::Anamnesis),
+            "Début : …"
+        );
+    }
+
+    #[test]
+    fn modele_ignore_pour_la_consultation() {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        let _ = app.update(Message::Editor(EditorMessage::IgnoreTemplate(id)));
+        assert!(suggested(&app).is_empty());
+        set_reason(&mut app, "Lumbago aigu");
+        assert!(suggested(&app).is_empty(), "toujours ignoré");
+        // Entrée n'applique rien non plus.
+        let _ = app.update(Message::Editor(EditorMessage::ReasonSubmitted));
+        assert!(app.editor.as_ref().unwrap().applied_template().is_none());
+    }
+
+    #[test]
+    fn retirer_le_modele_garde_les_champs_modifies() {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+        // Le praticien complète l'examen (curseur en fin de texte).
+        let _ = app.update(Message::Editor(EditorMessage::Edit(
+            TextField::Examination,
+            Action::Move(iced::widget::text_editor::Motion::DocumentEnd),
+        )));
+        type_text(&mut app, TextField::Examination, " négatif");
+
+        let _ = app.update(Message::Editor(EditorMessage::RemoveTemplate));
+        let _ = app.update(Message::Autosave);
+        let c = &stored(&app)[0];
+        assert_eq!(c.text(TextField::Anamnesis), "");
+        assert_eq!(c.text(TextField::Conclusion), "");
+        assert_eq!(c.text(TextField::Examination), "Lasègue : … négatif");
+        assert!(c.template.is_none());
+        assert_eq!(suggested(&app), ["Lombalgie"], "de nouveau proposé");
+    }
+
+    #[test]
+    fn aucun_modele_propose_sur_une_consultation_cloturee() {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        close_not_billed(&mut app, "Séance offerte");
+        assert!(app.editor.as_ref().unwrap().is_closed());
+        assert!(suggested(&app).is_empty());
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+        assert!(app.editor.as_ref().unwrap().applied_template().is_none());
+    }
+
+    #[test]
+    fn modele_retrouve_apres_changement_de_patient() {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let patient = app.selected.unwrap();
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+
+        let other = app
+            .patients
+            .iter()
+            .filter_map(|p| p.id)
+            .find(|&p| p != patient)
+            .unwrap();
+        let _ = app.update(Message::PatientSelected(other));
+        let _ = app.update(Message::PatientSelected(patient));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.applied_template().unwrap().name, "Lombalgie");
+    }
+
+    /// Une consultation avec le modèle « Lombalgie » appliqué.
+    fn with_flags() -> Osteo {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+        app
+    }
+
+    fn answer(app: &mut Osteo, i: usize, a: crate::model::template::Answer) {
+        let _ = app.update(Message::Editor(EditorMessage::Answer(i, a)));
+    }
+
+    fn verdict_of(app: &Osteo) -> crate::model::template::Verdict {
+        let t = app.editor.as_ref().unwrap().applied_template().unwrap();
+        crate::model::template::verdict(&t.flags, &t.answers)
+    }
+
+    #[test]
+    fn drapeaux_rouges_conduite_a_tenir() {
+        use crate::model::template::{Answer::*, Verdict};
+        let mut app = with_flags();
+        assert_eq!(verdict_of(&app), Verdict::Pending(2));
+        answer(&mut app, 0, No);
+        answer(&mut app, 1, No);
+        assert_eq!(verdict_of(&app), Verdict::Clear);
+        answer(&mut app, 1, Yes);
+        assert_eq!(verdict_of(&app), Verdict::Medical);
+        answer(&mut app, 0, Yes);
+        assert_eq!(verdict_of(&app), Verdict::Urgent);
+        // Recliquer « Oui » revient à « sans réponse ».
+        answer(&mut app, 0, Yes);
+        answer(&mut app, 1, Yes);
+        assert_eq!(verdict_of(&app), Verdict::Pending(2));
+    }
+
+    #[test]
+    fn consigner_deux_fois_une_seule_ligne() {
+        use crate::model::template::Answer::*;
+        let mut app = with_flags();
+        // Rien tant qu'il reste des points à vérifier.
+        let _ = app.update(Message::Editor(EditorMessage::LogFlags));
+        let anamnesis = |app: &Osteo| {
+            app.editor
+                .as_ref()
+                .unwrap()
+                .consultation()
+                .text(TextField::Anamnesis)
+                .to_string()
+        };
+        assert_eq!(anamnesis(&app), "Début : …");
+
+        answer(&mut app, 0, No);
+        answer(&mut app, 1, No);
+        let _ = app.update(Message::Editor(EditorMessage::LogFlags));
+        answer(&mut app, 1, Yes);
+        let _ = app.update(Message::Editor(EditorMessage::LogFlags));
+        let text = anamnesis(&app);
+        assert_eq!(text.matches("Drapeaux rouges recherchés").count(), 1);
+        assert!(text.starts_with("Début : …\n\nDrapeaux rouges recherchés (2) le "));
+        assert!(text.ends_with(": présents — Fièvre. Avis médical avant de traiter."));
+    }
+
+    #[test]
+    fn reponses_retrouvees_et_figees_une_fois_cloturee() {
+        use crate::model::template::{Answer::*, Verdict};
+        let mut app = with_flags();
+        answer(&mut app, 0, No);
+        let _ = app.update(Message::Autosave);
+        let id = stored(&app)[0].id.unwrap();
+
+        // Fermer (changer de patient) puis rouvrir la consultation.
+        let patient = app.selected.unwrap();
+        let other = app
+            .patients
+            .iter()
+            .filter_map(|p| p.id)
+            .find(|&p| p != patient)
+            .unwrap();
+        let _ = app.update(Message::PatientSelected(other));
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::ConsultationSelected(id));
+        assert_eq!(verdict_of(&app), Verdict::Pending(1));
+
+        answer(&mut app, 1, No);
+        close_not_billed(&mut app, "Séance offerte");
+        assert_eq!(verdict_of(&app), Verdict::Clear);
+        answer(&mut app, 0, Yes);
+        assert_eq!(verdict_of(&app), Verdict::Clear, "clôturée : lecture seule");
+        let t = stored(&app)[0].template.clone().unwrap();
+        assert_eq!(t.answers, [No, No]);
+    }
+
+    fn tpl(app: &mut Osteo, message: TemplatesMessage) {
+        let _ = app.update(Message::Templates(message));
+    }
+
+    /// Crée « Dorsalgie » par la page Modèles, comme l'utilisateur.
+    fn create_dorsalgie(app: &mut Osteo) {
+        use crate::model::template::Level;
+        clear_templates(app);
+        let _ = app.update(Message::Navigate(Page::Templates));
+        tpl(app, TemplatesMessage::New);
+        tpl(app, TemplatesMessage::NameChanged("Dorsalgie".into()));
+        tpl(app, TemplatesMessage::KeywordInput("do".into()));
+        tpl(app, TemplatesMessage::AddKeyword);
+        assert!(
+            app.templates_form.as_ref().unwrap().error.is_some(),
+            "trop court"
+        );
+        tpl(app, TemplatesMessage::KeywordInput("dorsalgie".into()));
+        tpl(app, TemplatesMessage::AddKeyword);
+        for ch in "Point dorsal : …".chars() {
+            tpl(
+                app,
+                TemplatesMessage::Edit(TextField::Anamnesis, Action::Edit(Edit::Insert(ch))),
+            );
+        }
+        tpl(app, TemplatesMessage::AddFlag);
+        tpl(
+            app,
+            TemplatesMessage::FlagLabel(0, "Douleur thoracique".into()),
+        );
+        tpl(app, TemplatesMessage::FlagLevel(0, Level::Urgent));
+        tpl(app, TemplatesMessage::ActiveToggled(true));
+        tpl(app, TemplatesMessage::Save);
+    }
+
+    #[test]
+    fn creer_un_modele_puis_le_voir_propose() {
+        let mut app = app();
+        create_dorsalgie(&mut app);
+        assert_eq!(app.notice(), Some("Modèle enregistré."));
+        let form = app.templates_form.as_ref().unwrap();
+        assert!(!form.dirty);
+        assert!(form.id().is_some());
+        let saved = &app.templates[0];
+        assert_eq!(saved.name, "Dorsalgie");
+        assert_eq!(saved.body.keywords, ["dorsalgie"]);
+        assert_eq!(saved.body.text(TextField::Anamnesis), "Point dorsal : …");
+        assert_eq!(saved.body.flags.len(), 1);
+
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Dorsalgie haute");
+        assert_eq!(suggested(&app), ["Dorsalgie"]);
+
+        // En brouillon : plus proposé.
+        let _ = app.update(Message::Navigate(Page::Templates));
+        tpl(&mut app, TemplatesMessage::ActiveToggled(false));
+        tpl(&mut app, TemplatesMessage::Save);
+        let _ = app.update(Message::Navigate(Page::Patients));
+        assert!(suggested(&app).is_empty());
+    }
+
+    #[test]
+    fn nom_en_double_refuse_dans_le_formulaire() {
+        let mut app = app();
+        create_dorsalgie(&mut app);
+        tpl(&mut app, TemplatesMessage::New);
+        tpl(&mut app, TemplatesMessage::NameChanged("DORSALGIE".into()));
+        tpl(&mut app, TemplatesMessage::Save);
+        let form = app.templates_form.as_ref().unwrap();
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Vous avez déjà un modèle de ce nom.")
+        );
+        assert!(form.id().is_none());
+        assert_eq!(app.templates.len(), 1, "rien en base");
+
+        // Un drapeau sans libellé est refusé aussi.
+        tpl(
+            &mut app,
+            TemplatesMessage::NameChanged("Cervicalgie".into()),
+        );
+        tpl(&mut app, TemplatesMessage::AddFlag);
+        tpl(&mut app, TemplatesMessage::Save);
+        assert!(
+            app.templates_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("n° 1")
+        );
+        assert_eq!(app.templates.len(), 1);
+    }
+
+    #[test]
+    fn modifications_non_enregistrees_protegees() {
+        let mut app = app();
+        create_dorsalgie(&mut app);
+        let id = app.templates[0].id.unwrap();
+        tpl(
+            &mut app,
+            TemplatesMessage::NameChanged("Dorsalgie basse".into()),
+        );
+        // Changer de modèle est refusé tant que rien n'est enregistré.
+        tpl(&mut app, TemplatesMessage::New);
+        let form = app.templates_form.as_ref().unwrap();
+        assert_eq!(form.id(), Some(id));
+        assert!(form.error.is_some());
+        // Changer de page garde le brouillon.
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::Navigate(Page::Templates));
+        assert_eq!(
+            app.templates_form.as_ref().unwrap().draft().name,
+            "Dorsalgie basse"
+        );
+        // Annuler les modifications.
+        tpl(&mut app, TemplatesMessage::Revert);
+        let form = app.templates_form.as_ref().unwrap();
+        assert_eq!(form.draft().name, "Dorsalgie");
+        assert!(!form.dirty);
+    }
+
+    #[test]
+    fn dupliquer_et_supprimer_un_modele() {
+        let mut app = app();
+        create_dorsalgie(&mut app);
+        let id = app.templates[0].id.unwrap();
+
+        // Une consultation qui a utilisé le modèle.
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Dorsalgie");
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+        let _ = app.update(Message::Autosave);
+        let before = stored(&app);
+
+        let _ = app.update(Message::Navigate(Page::Templates));
+        tpl(&mut app, TemplatesMessage::Duplicate);
+        assert_eq!(app.templates.len(), 2);
+        let copy = app.templates_form.as_ref().unwrap();
+        assert_eq!(copy.draft().name, "Dorsalgie (copie)");
+        assert!(!copy.draft().active);
+
+        tpl(&mut app, TemplatesMessage::Select(id));
+        tpl(&mut app, TemplatesMessage::AskDelete);
+        tpl(&mut app, TemplatesMessage::Delete);
+        assert_eq!(app.notice(), Some("Modèle supprimé."));
+        let names: Vec<&str> = app.templates.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Dorsalgie (copie)"]);
+        assert_eq!(stored(&app), before, "la consultation ne change pas");
+    }
+
+    #[test]
+    fn exemples_fournis_en_brouillon_a_la_premiere_connexion() {
+        let mut app = app();
+        let _ = app.update(Message::Navigate(Page::Templates));
+        let names: Vec<&str> = app.templates.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Cervicalgie", "Lombalgie"]);
+        assert!(app.templates.iter().all(|t| t.is_example && !t.active));
+        // Le premier de la liste est ouvert.
+        assert_eq!(
+            app.templates_form.as_ref().unwrap().draft().name,
+            "Cervicalgie"
+        );
+
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        assert!(suggested(&app).is_empty(), "pas proposé avant activation");
+
+        // Activation de « Lombalgie » : la mention disparaît, il est proposé.
+        let lombalgie = app.templates[1].id.unwrap();
+        let _ = app.update(Message::Navigate(Page::Templates));
+        tpl(&mut app, TemplatesMessage::Select(lombalgie));
+        tpl(&mut app, TemplatesMessage::ActiveToggled(true));
+        tpl(&mut app, TemplatesMessage::Save);
+        let saved = app
+            .templates
+            .iter()
+            .find(|t| t.id == Some(lombalgie))
+            .unwrap();
+        assert!(saved.active && !saved.is_example);
+        let _ = app.update(Message::Navigate(Page::Patients));
+        assert_eq!(suggested(&app), ["Lombalgie"]);
+
+        // Supprimés puis reconnexion : pas recréés.
+        clear_templates(&mut app);
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert!(app.templates.is_empty());
+    }
+
     // ─────────────── Premier démarrage, connexion, cabinets ───────────────
+
+    #[test]
+    fn modeles_du_praticien_connecte_charges() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        app.db
+            .conn_for_tests()
+            .execute(
+                "INSERT INTO practitioners (id, family_name, profile, created_at)
+                 VALUES (99, 'Durand', '{}', '')",
+                [],
+            )
+            .unwrap();
+        app.db
+            .insert_template(&Template::new(me, "Dorsalgie"))
+            .unwrap();
+        app.db
+            .insert_template(&Template::new(99, "Hallux valgus"))
+            .unwrap();
+
+        // Rechargés à la connexion suivante.
+        let _ = app.update(Message::Lock);
+        assert!(app.templates.is_empty(), "vidés au verrouillage");
+        login(&mut app, me, PASSWORD);
+        let names: Vec<&str> = app.templates.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Cervicalgie", "Dorsalgie", "Lombalgie"],
+            "les siens et ses exemples, pas ceux d'un autre praticien"
+        );
+    }
 
     #[test]
     fn premier_demarrage_cree_praticien_et_cabinet() {

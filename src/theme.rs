@@ -67,6 +67,9 @@ pub struct Colors {
     /// Drapeaux rouges et alertes.
     pub danger: Color,
     pub danger_soft: Color,
+    /// Mise en garde moins grave qu'une alerte (drapeau rouge « avis médical »).
+    pub warning: Color,
+    pub warning_soft: Color,
     /// Fond neutre des pastilles (avatars, étiquettes).
     pub chip: Color,
     pub shape: Shape,
@@ -96,6 +99,8 @@ pub const CLAIR: Colors = Colors {
     focus: hex(0x0E6B5C),
     danger: hex(0x9A1C12),
     danger_soft: hex(0xFEF3F2),
+    warning: hex(0x8A4B00),
+    warning_soft: hex(0xFFF4E0),
     chip: hex(0xEEF0F3),
     shape: SOFT,
 };
@@ -117,6 +122,8 @@ pub const GRUVBOX: Colors = Colors {
     focus: hex(0xD79921),
     danger: hex(0xFF8A7A),
     danger_soft: hex(0x48302B),
+    warning: hex(0xFE8019),
+    warning_soft: hex(0x4A3424),
     chip: hex(0x45403D),
     shape: SOFT,
 };
@@ -138,6 +145,8 @@ pub const NORD: Colors = Colors {
     focus: hex(0x88C0D0),
     danger: hex(0xF0A0A6),
     danger_soft: hex(0x4F3F4A),
+    warning: hex(0xEBCB8B),
+    warning_soft: hex(0x4C4A42),
     chip: hex(0x434C5E),
     shape: SOFT,
 };
@@ -162,6 +171,8 @@ pub const CATPPUCCIN_LATTE: Colors = Colors {
     focus: hex(0x8839EF),
     danger: hex(0xB80D32),
     danger_soft: hex(0xF6DCE2),
+    warning: hex(0x9A4300),
+    warning_soft: hex(0xFBE4D2),
     chip: hex(0xDCE0E8),
     shape: SOFT,
 };
@@ -183,6 +194,8 @@ pub const CATPPUCCIN_MOCHA: Colors = Colors {
     focus: hex(0xCBA6F7),
     danger: hex(0xF38BA8),
     danger_soft: hex(0x3E2535),
+    warning: hex(0xFAB387),
+    warning_soft: hex(0x3E2F2A),
     chip: hex(0x313244),
     shape: SOFT,
 };
@@ -257,7 +270,7 @@ impl ThemeName {
                 text: c.text,
                 primary: c.accent,
                 success: c.accent,
-                warning: hex(0xB4531A),
+                warning: c.warning,
                 danger: c.danger,
             },
         )
@@ -327,6 +340,8 @@ mod tests {
                 (c.accent_text, c.surface, "texte d'accent sur carte"),
                 (c.danger, c.danger_soft, "alerte"),
                 (c.danger, c.surface, "erreur sur carte"),
+                (c.warning, c.warning_soft, "mise en garde"),
+                (c.warning, c.surface, "mise en garde sur carte"),
                 (c.text, c.chip, "pastille"),
                 // Bulle du menu réduit ; les icônes du menu reprennent les
                 // couleurs de texte de `nav_item` (paires déjà listées).

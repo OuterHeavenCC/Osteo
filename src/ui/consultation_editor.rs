@@ -8,7 +8,9 @@
 //! (`dirty`), et l'application l'enregistre toutes les deux secondes, ainsi
 //! qu'à chaque changement de patient, d'onglet ou à la fermeture.
 
-use chrono::{Local, NaiveTime};
+use std::collections::HashSet;
+
+use chrono::{Local, NaiveDate, NaiveTime};
 use iced::widget::{
     Column, Row, button, column, container, pick_list, row, space, text, text_editor, text_input,
 };
@@ -17,6 +19,9 @@ use iced::{Alignment, Element, Length};
 use super::layout::{self, FieldsMode};
 use super::style;
 use crate::model::consultation::{Consultation, Kind, Status, TextField};
+use crate::model::template::{
+    self, Answer, Level, STEPS, StepState, Suggestion, Template, Verdict,
+};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 use crate::ui::vim::{mode_indicator, vim_editor};
 use crate::vim::{VimKey, VimTarget, VimView};
@@ -41,6 +46,21 @@ pub enum EditorMessage {
     AbortDelete,
     /// Traité par l'application, qui seule peut toucher la base.
     Delete,
+    /// Appliquer le modèle proposé (traité par l'application, qui connaît
+    /// les modèles du praticien).
+    ApplyTemplate(i64),
+    /// Entrée dans le champ motif : l'application applique le modèle s'il
+    /// est seul proposé.
+    ReasonSubmitted,
+    /// Ne plus proposer ce modèle pendant cette consultation.
+    IgnoreTemplate(i64),
+    RemoveTemplate,
+    /// Réponse au drapeau rouge n° `.0` (cliquer la réponse déjà choisie
+    /// revient à « sans réponse »).
+    Answer(usize, Answer),
+    /// Écrire le résultat des drapeaux rouges dans l'anamnèse.
+    LogFlags,
+    ToggleFlagsPanel,
 }
 
 pub struct ConsultationEditor {
@@ -61,6 +81,14 @@ pub struct ConsultationEditor {
     /// disposition change, Iced reconstruit les champs déplacés et leur
     /// focus est perdu ; l'application le leur rend grâce à ce repère.
     pub last_field: Option<TextField>,
+    /// Les modèles que le praticien a choisi d'ignorer pour cette
+    /// consultation (oublié à la fermeture de l'éditeur).
+    ignored: HashSet<i64>,
+    /// Message bref après l'application d'un modèle (« Aucun champ vide à
+    /// remplir »), effacé à l'action suivante.
+    notice: Option<&'static str>,
+    /// Le panneau des drapeaux rouges est déplié.
+    flags_open: bool,
 }
 
 impl ConsultationEditor {
@@ -82,6 +110,9 @@ impl ConsultationEditor {
             confirm_delete: false,
             editing: false,
             last_field: None,
+            ignored: HashSet::new(),
+            notice: None,
+            flags_open: true,
         }
     }
 
@@ -147,6 +178,79 @@ impl ConsultationEditor {
         self.last_saved = Some(Local::now().time());
     }
 
+    /// Les modèles à proposer pour le motif actuel : aucun si la
+    /// consultation est clôturée ou a déjà un modèle, et sans ceux que le
+    /// praticien a ignorés.
+    pub fn suggestions(&self, templates: &[Template]) -> Vec<Suggestion> {
+        if self.consultation.is_closed() || self.consultation.template.is_some() {
+            return Vec::new();
+        }
+        template::suggestions(templates, &self.consultation.reason)
+            .into_iter()
+            .filter(|s| !self.ignored.contains(&s.template_id))
+            .collect()
+    }
+
+    /// Applique un modèle : remplit les champs vides et garde sa trace.
+    pub fn apply_template(&mut self, model: &Template) {
+        if self.read_only() || self.consultation.template.is_some() {
+            return;
+        }
+        let (applied, filled) = template::apply(model, &self.consultation());
+        for &field in &filled {
+            let text = applied.inserted(field).unwrap_or_default();
+            self.contents[field as usize] = text_editor::Content::with_text(text);
+        }
+        // Une sphère remplie par le modèle doit se voir.
+        if filled.iter().any(|f| TextField::SPHERES.contains(f)) {
+            self.show_spheres = true;
+        }
+        self.notice = filled.is_empty().then_some("Aucun champ vide à remplir");
+        self.consultation.template = Some(applied);
+        self.dirty = true;
+    }
+
+    /// Retire le modèle : les champs restés tels quels redeviennent vides,
+    /// ceux que le praticien a modifiés sont gardés.
+    fn remove_template(&mut self) {
+        let Some(applied) = self.consultation.template.take() else {
+            return;
+        };
+        for field in template::remove(&applied, &self.consultation()) {
+            self.contents[field as usize] = text_editor::Content::new();
+        }
+        // Retiré : on peut de nouveau le proposer.
+        if let Some(id) = applied.template_id {
+            self.ignored.remove(&id);
+        }
+        self.notice = None;
+        self.dirty = true;
+    }
+
+    /// Écrit (ou remplace) dans l'anamnèse la ligne qui résume les drapeaux
+    /// rouges. Rien tant que la conduite à tenir n'est pas connue.
+    fn log_flags(&mut self, date: NaiveDate) {
+        let Some(line) = self
+            .consultation
+            .template
+            .as_ref()
+            .and_then(|t| template::log_line(t, date))
+        else {
+            return;
+        };
+        let field = TextField::Anamnesis;
+        let anamnesis = self.contents[field as usize].text();
+        let updated = template::with_log(&anamnesis, &line);
+        self.contents[field as usize] = text_editor::Content::with_text(&updated);
+        self.dirty = true;
+    }
+
+    /// Le modèle appliqué à la consultation, s'il y en a un.
+    #[cfg(test)]
+    pub fn applied_template(&self) -> Option<&template::AppliedTemplate> {
+        self.consultation.template.as_ref()
+    }
+
     pub fn update(&mut self, message: EditorMessage) {
         // « closed » : en lecture seule (le mode édition lève la restriction).
         let closed = self.read_only();
@@ -169,6 +273,7 @@ impl ConsultationEditor {
                 }
                 if action.is_edit() {
                     self.dirty = true;
+                    self.notice = None;
                 }
                 self.contents[field as usize].perform(action);
             }
@@ -179,7 +284,32 @@ impl ConsultationEditor {
             // Seule une consultation en cours peut être supprimée.
             EditorMessage::AskDelete => self.confirm_delete = !self.consultation.is_closed(),
             EditorMessage::AbortDelete => self.confirm_delete = false,
-            EditorMessage::Delete | EditorMessage::Vim(..) => {}
+            EditorMessage::IgnoreTemplate(id) => {
+                self.ignored.insert(id);
+            }
+            EditorMessage::RemoveTemplate if !closed => self.remove_template(),
+            EditorMessage::Answer(i, answer) if !closed => {
+                // `let … else` en chaîne : il faut un modèle, et un drapeau n° i.
+                if let Some(applied) = &mut self.consultation.template
+                    && let Some(slot) = applied.answers.get_mut(i)
+                {
+                    *slot = if *slot == answer {
+                        Answer::Unknown
+                    } else {
+                        answer
+                    };
+                    self.dirty = true;
+                }
+            }
+            EditorMessage::LogFlags if !closed => self.log_flags(Local::now().date_naive()),
+            EditorMessage::ToggleFlagsPanel => self.flags_open = !self.flags_open,
+            EditorMessage::Delete
+            | EditorMessage::Vim(..)
+            | EditorMessage::ApplyTemplate(_)
+            | EditorMessage::ReasonSubmitted
+            | EditorMessage::RemoveTemplate
+            | EditorMessage::Answer(..)
+            | EditorMessage::LogFlags => {}
             // Les gardes `if !closed` ci-dessus laissent passer ces cas.
             EditorMessage::ReasonChanged(_) | EditorMessage::KindPicked(_) => {}
         }
@@ -193,6 +323,7 @@ impl ConsultationEditor {
 /// formulaire de clôture est déjà ouvert sous l'éditeur.
 /// `fields` : rangement des champs selon la largeur de l'éditeur, et
 /// `max_width` : sa largeur maximale (`Layout::editor_width`).
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     c: &'static Colors,
     editor: &'a ConsultationEditor,
@@ -201,6 +332,7 @@ pub fn view<'a>(
     fields: FieldsMode,
     max_width: f32,
     vim: &VimView,
+    suggestions: Vec<Suggestion>,
 ) -> Element<'a, EditorMessage> {
     let consultation = &editor.consultation;
     let closed = editor.read_only();
@@ -228,6 +360,7 @@ pub fn view<'a>(
                 &consultation.reason
             )
             .on_input_maybe((!closed).then_some(EditorMessage::ReasonChanged))
+            .on_submit(EditorMessage::ReasonSubmitted)
             .size(18)
             .padding([8, 10])
             .style(style::input(c)),
@@ -271,6 +404,12 @@ pub fn view<'a>(
     };
 
     let mut body = Column::new().spacing(18).push(header);
+    if let Some(banner) = template_banner(c, editor, suggestions, closed) {
+        body = body.push(banner);
+    }
+    if let Some(panel) = flags_panel(c, editor, closed) {
+        body = body.push(panel);
+    }
     for fs in rows {
         body = body.push(line(fs));
     }
@@ -301,6 +440,274 @@ pub fn view<'a>(
         .width(Length::Fill)
         .max_width(max_width)
         .style(style::card(c))
+        .into()
+}
+
+/// Sous le motif : les modèles proposés, ou le modèle déjà appliqué.
+fn template_banner<'a>(
+    c: &'static Colors,
+    editor: &'a ConsultationEditor,
+    suggestions: Vec<Suggestion>,
+    closed: bool,
+) -> Option<Element<'a, EditorMessage>> {
+    if let Some(applied) = &editor.consultation.template {
+        let mut line = row![
+            container(
+                text(format!("Modèle {}", applied.name))
+                    .size(12)
+                    .font(SEMIBOLD)
+                    .color(c.accent_text),
+            )
+            .padding([3, 8])
+            .style(style::tag(c, c.accent_soft)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some(notice) = editor.notice {
+            line = line.push(text(notice).size(13).color(c.muted));
+        }
+        if !closed {
+            line = line.push(space::horizontal()).push(
+                button(text("Retirer le modèle").size(13).font(SEMIBOLD))
+                    .padding([4, 10])
+                    .style(style::secondary_button(c))
+                    .on_press(EditorMessage::RemoveTemplate),
+            );
+        }
+        return Some(line.into());
+    }
+    if suggestions.is_empty() {
+        return None;
+    }
+    let lines = suggestions.into_iter().map(|s| {
+        // `row!` accepte des `text` qui possèdent leur `String` : rien
+        // n'emprunte la liste des suggestions, construite pour cet affichage.
+        row![
+            text("Modèle disponible :").size(13).color(c.accent_text),
+            text(s.name).size(13).font(SEMIBOLD).color(c.accent_text),
+            text(format!("(mot reconnu : « {} »)", s.keyword))
+                .size(13)
+                .color(c.accent_text),
+            space::horizontal(),
+            button(text("Ignorer").size(13).font(SEMIBOLD))
+                .padding([4, 10])
+                .style(style::tab(c, true))
+                .on_press(EditorMessage::IgnoreTemplate(s.template_id)),
+            button(text("Appliquer le modèle").size(13).font(SEMIBOLD))
+                .padding([4, 12])
+                .style(style::primary_button(c))
+                .on_press(EditorMessage::ApplyTemplate(s.template_id)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    });
+    Some(
+        container(Column::with_children(lines).spacing(6))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(style::tag(c, c.accent_soft))
+            .into(),
+    )
+}
+
+/// Couleurs (texte, fond) d'un niveau de drapeau ou d'une conduite à tenir.
+fn verdict_colors(c: &'static Colors, verdict: Verdict) -> (iced::Color, iced::Color) {
+    match verdict {
+        Verdict::Urgent => (c.danger, c.danger_soft),
+        Verdict::Medical => (c.warning, c.warning_soft),
+        Verdict::Clear => (c.accent_text, c.accent_soft),
+        Verdict::Pending(_) => (c.muted, c.chip),
+    }
+}
+
+fn level_colors(c: &'static Colors, level: Level) -> (iced::Color, iced::Color) {
+    match level {
+        Level::Urgent => (c.danger, c.danger_soft),
+        Level::Medical => (c.warning, c.warning_soft),
+    }
+}
+
+/// Le panneau « Drapeaux rouges » du modèle appliqué : les signes par
+/// niveau, l'arbre de décision et la conduite à tenir. Absent si le modèle
+/// n'a pas de drapeaux. Placé sous le motif (et non à droite) : il reste
+/// lisible dans une fenêtre étroite et se lit avant de traiter.
+fn flags_panel<'a>(
+    c: &'static Colors,
+    editor: &'a ConsultationEditor,
+    closed: bool,
+) -> Option<Element<'a, EditorMessage>> {
+    let applied = editor.consultation.template.as_ref()?;
+    if applied.flags.is_empty() {
+        return None;
+    }
+    let verdict = template::verdict(&applied.flags, &applied.answers);
+    let checked = applied
+        .answers
+        .iter()
+        .filter(|a| **a != Answer::Unknown)
+        .count();
+    let (verdict_fg, verdict_bg) = verdict_colors(c, verdict);
+
+    let mut header = row![
+        button(
+            text(if editor.flags_open {
+                "▾ Drapeaux rouges"
+            } else {
+                "▸ Drapeaux rouges"
+            })
+            .font(SEMIBOLD)
+            .color(c.text),
+        )
+        .padding(0)
+        .style(style::tab(c, true))
+        .on_press(EditorMessage::ToggleFlagsPanel),
+        text(format!("{checked} / {} vérifiés", applied.flags.len()))
+            .size(13)
+            .color(c.muted),
+        space::horizontal(),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if !editor.flags_open {
+        // Replié : la conduite à tenir reste visible.
+        header = header.push(
+            container(
+                text(verdict.title())
+                    .size(12)
+                    .font(SEMIBOLD)
+                    .color(verdict_fg),
+            )
+            .padding([3, 8])
+            .style(style::tag(c, verdict_bg)),
+        );
+        return Some(panel_frame(c, header.into()));
+    }
+
+    let mut panel = Column::new().spacing(14).push(header);
+    for level in Level::ALL {
+        let (fg, bg) = level_colors(c, level);
+        let mut group = Column::new().spacing(6).push(
+            row![
+                container(text(level.label()).size(12).font(SEMIBOLD).color(fg))
+                    .padding([2, 8])
+                    .style(style::tag(c, bg)),
+                text(level.hint()).size(12).color(c.muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+        let mut any = false;
+        for (i, flag) in applied.flags.iter().enumerate() {
+            if flag.level != level {
+                continue;
+            }
+            any = true;
+            let answer = applied.answers.get(i).copied().unwrap_or_default();
+            let no = button(text("Non").size(13))
+                .padding([3, 12])
+                .style(style::choice(c, answer == Answer::No))
+                .on_press_maybe((!closed).then_some(EditorMessage::Answer(i, Answer::No)));
+            let yes = button(text("Oui").size(13))
+                .padding([3, 12])
+                .on_press_maybe((!closed).then_some(EditorMessage::Answer(i, Answer::Yes)));
+            let yes = if answer == Answer::Yes {
+                yes.style(style::alert_button(c, true))
+            } else {
+                yes.style(style::choice(c, false))
+            };
+            group = group.push(
+                row![
+                    text(flag.label.clone())
+                        .size(13)
+                        .color(c.text)
+                        .width(Length::Fill),
+                    no,
+                    yes
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        if any {
+            panel = panel.push(group);
+        }
+    }
+
+    // L'arbre de décision : où le parcours s'arrête.
+    let states = template::steps(&applied.flags, &applied.answers);
+    let tree = STEPS
+        .iter()
+        .zip(states)
+        .fold(Column::new().spacing(4), |tree, (label, state)| {
+            let (mark, color) = match state {
+                StepState::Passed => ("●", c.accent_text),
+                // L'arrêt prend la couleur de la conduite (urgence ou avis).
+                StepState::Stopped => ("●", verdict_fg),
+                StepState::NotReached => ("○", c.muted),
+            };
+            let label = text(*label).size(13).color(match state {
+                StepState::NotReached => c.muted,
+                StepState::Passed => c.text,
+                StepState::Stopped => verdict_fg,
+            });
+            let label = if state == StepState::Stopped {
+                label.font(SEMIBOLD)
+            } else {
+                label
+            };
+            tree.push(
+                row![text(mark).size(13).color(color), label]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            )
+        });
+    panel = panel.push(
+        column![
+            text("Arbre de décision")
+                .size(12)
+                .font(SEMIBOLD)
+                .color(c.muted),
+            tree
+        ]
+        .spacing(6),
+    );
+
+    let log = button(text("Consigner dans l'anamnèse").size(13).font(SEMIBOLD))
+        .padding([6, 12])
+        .style(style::secondary_button(c))
+        .on_press_maybe(
+            (!closed && !matches!(verdict, Verdict::Pending(_))).then_some(EditorMessage::LogFlags),
+        );
+    panel = panel.push(
+        row![
+            container(
+                column![
+                    text(verdict.title()).font(SEMIBOLD).color(verdict_fg),
+                    text(verdict.advice()).size(13).color(verdict_fg),
+                ]
+                .spacing(2),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(style::tag(c, verdict_bg)),
+            log,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    );
+    Some(panel_frame(c, panel.into()))
+}
+
+/// Le cadre du panneau des drapeaux : un fond légèrement teinté.
+fn panel_frame<'a>(
+    c: &'static Colors,
+    content: Element<'a, EditorMessage>,
+) -> Element<'a, EditorMessage> {
+    container(content)
+        .padding([12, 14])
+        .width(Length::Fill)
+        .style(style::tag(c, c.surface_alt))
         .into()
 }
 

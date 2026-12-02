@@ -17,6 +17,7 @@ use crate::invoicing::{Pager, PagerTarget, total};
 use crate::model::document::{Document, human_size, kind_label};
 use crate::model::invoice_email::EmailStatus;
 use crate::model::patient::HistoryField;
+use crate::model::template::Suggestion;
 use crate::model::text::excerpt;
 use crate::model::{Consultation, Invoice, Patient};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
@@ -31,6 +32,9 @@ pub struct Dossier<'a> {
     pub tab: Tab,
     pub consultations: &'a [Consultation],
     pub editor: Option<&'a ConsultationEditor>,
+    /// Les modèles de consultation proposés pour le motif de la
+    /// consultation ouverte (calculés par l'application).
+    pub suggestions: Vec<Suggestion>,
     /// La consultation ouverte peut être supprimée (en cours, jamais facturée).
     pub consultation_deletable: bool,
     pub history_form: Option<&'a HistoryForm>,
@@ -144,6 +148,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
                 author,
                 d.layout,
                 &d.vim,
+                d.suggestions,
             )
         }
         Tab::Documents => documents(
@@ -180,6 +185,7 @@ fn consultations<'a>(
     author: impl Fn(&Consultation) -> Option<String>,
     layout: Layout,
     vim: &VimView,
+    suggestions: Vec<Suggestion>,
 ) -> Element<'a, Message> {
     let open = editor.and_then(|e| e.id());
     // Le formulaire de clôture est ouvert : « Clôturer » est déjà en cours.
@@ -193,6 +199,7 @@ fn consultations<'a>(
             layout.fields,
             layout.editor_width,
             vim,
+            suggestions,
         )
         .map(Message::Editor),
         None => consultation_editor::empty(c),

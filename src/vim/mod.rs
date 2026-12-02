@@ -71,6 +71,8 @@ pub enum VimTarget {
     ProfileMailBody,
     /// Profession, loisirs ou note importante, dans le formulaire du patient.
     Patient(LongText),
+    /// Un texte à insérer, dans le formulaire d'un modèle de consultation.
+    Template(TextField),
 }
 
 /// Le mode de la zone active.

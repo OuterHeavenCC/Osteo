@@ -39,6 +39,11 @@ fn main() -> iced::Result {
         .run()
 }
 
+/// Identifiant de l'application pour le bureau Linux : doit correspondre au
+/// nom du fichier `packaging/linux/osteo.desktop`.
+#[cfg(target_os = "linux")]
+const APP_ID: &str = "osteo";
+
 /// La fenêtre : taille retenue au dernier lancement, taille minimale.
 fn window_settings() -> iced::window::Settings {
     let state = window_state::WindowState::load(&window_state::path_next_to(&db::default_path()));
@@ -51,6 +56,15 @@ fn window_settings() -> iced::window::Settings {
         )),
         // On gère nous-mêmes la fermeture pour enregistrer avant de quitter.
         exit_on_close_request: false,
+        // Icône de la fenêtre (Windows, X11). Sous Wayland, le bureau prend
+        // l'icône du fichier `.desktop` dont le nom correspond à l'identifiant
+        // ci-dessous (voir `packaging/linux/`).
+        icon: iced::window::icon::from_file_data(include_bytes!("../assets/osteo.png"), None).ok(),
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: APP_ID.to_string(),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

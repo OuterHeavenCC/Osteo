@@ -307,6 +307,25 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 
     CREATE INDEX patients_by_name ON patients (family_name COLLATE NOCASE, first_name COLLATE NOCASE);
     "),
+    // 12 — Modèles de consultation. Chaque praticien a les siens ; leur
+    // contenu (mots-clés, textes, drapeaux rouges) est en JSON. Une
+    // consultation garde la trace du modèle appliqué (JSON aussi), et chaque
+    // praticien retient s'il a déjà reçu les modèles d'exemple.
+    Sql("
+    CREATE TABLE consultation_templates (
+        id              INTEGER PRIMARY KEY,
+        practitioner_id INTEGER NOT NULL REFERENCES practitioners(id) ON DELETE CASCADE,
+        name            TEXT NOT NULL,
+        active          INTEGER NOT NULL DEFAULT 0,
+        is_example      INTEGER NOT NULL DEFAULT 0,
+        body            TEXT NOT NULL,           -- JSON : TemplateBody
+        updated_at      TEXT NOT NULL,
+        UNIQUE (practitioner_id, name)
+    );
+
+    ALTER TABLE consultations ADD COLUMN applied_template TEXT;  -- JSON : AppliedTemplate
+    ALTER TABLE practitioners ADD COLUMN templates_seeded INTEGER NOT NULL DEFAULT 0;
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -645,11 +664,12 @@ fn apply_each(
 mod tests {
     use super::*;
 
-    /// L'option Vim (spec 018) vit dans le JSON du profil : elle n'ajoute
-    /// aucune migration à une base déjà utilisée en production.
+    /// Garde-fou : le nombre de migrations ne change que volontairement.
+    /// L'option Vim (spec 018) vit dans le JSON du profil et n'en a ajouté
+    /// aucune ; les modèles de consultation ont ajouté la 12.
     #[test]
     fn aucune_migration_ajoutee() {
-        assert_eq!(current_version(), 11);
+        assert_eq!(current_version(), 12);
     }
 
     #[test]
@@ -1160,5 +1180,53 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))
             .unwrap();
         assert_eq!(invoices, 2);
+    }
+
+    #[test]
+    fn migration_12_modeles_sans_perte() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_until(&mut conn, 11).unwrap();
+        conn.execute_batch(
+            "INSERT INTO practitioners (id, family_name, profile, created_at, is_admin)
+                 VALUES (1, 'Dupont', '{}', '', 1);
+             INSERT INTO patients (id, family_name, birth_date, created_at)
+                 VALUES (1, 'Martin', '1992-03-12', '2026-01-01');
+             INSERT INTO consultations (id, patient_id, date, kind, status, reason, anamnesis)
+                 VALUES (1, 1, '2026-11-27 10:00:00', 'normal', 'closed', 'Lombalgie', 'Depuis 3 jours');",
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        let (reason, anamnesis, template): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT reason, anamnesis, applied_template FROM consultations WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (reason.as_str(), anamnesis.as_str()),
+            ("Lombalgie", "Depuis 3 jours")
+        );
+        assert_eq!(
+            template, None,
+            "aucun modèle appliqué aux anciennes séances"
+        );
+        let seeded: i64 = conn
+            .query_row(
+                "SELECT templates_seeded FROM practitioners WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seeded, 0, "exemples pas encore fournis");
+
+        // Un nom de modèle est unique pour un praticien.
+        let insert = "INSERT INTO consultation_templates (practitioner_id, name, body, updated_at)
+                      VALUES (1, 'Lombalgie', '{}', '')";
+        conn.execute(insert, []).unwrap();
+        assert!(conn.execute(insert, []).is_err());
     }
 }

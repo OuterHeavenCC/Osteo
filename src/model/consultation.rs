@@ -1,5 +1,7 @@
 use chrono::{Local, NaiveDateTime, Timelike};
 
+use super::template::AppliedTemplate;
+
 /// Type de consultation (repris de LibreOsteo).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -106,6 +108,24 @@ impl TextField {
         TextField::Periphery,
     ];
 
+    /// Code stable du champ : nom de sa colonne dans la base, et clé des
+    /// textes d'un modèle de consultation (enregistrés en JSON).
+    pub fn code(self) -> &'static str {
+        match self {
+            TextField::Anamnesis => "anamnesis",
+            TextField::GeneralState => "general_state",
+            TextField::Orl => "orl",
+            TextField::Visceral => "visceral",
+            TextField::CardioPulmo => "cardio_pulmo",
+            TextField::UroGyneco => "uro_gyneco",
+            TextField::Periphery => "periphery",
+            TextField::Examination => "examination",
+            TextField::Diagnosis => "diagnosis",
+            TextField::Treatment => "treatment",
+            TextField::Conclusion => "conclusion",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             TextField::Anamnesis => "Anamnèse",
@@ -143,6 +163,10 @@ pub struct Consultation {
     pub not_billed_reason: String,
     /// Les textes libres, rangés dans l'ordre de `TextField::ALL`.
     texts: [String; TextField::ALL.len()],
+    /// Le modèle appliqué à cette consultation, s'il y en a un : sa trace
+    /// complète (drapeaux, textes insérés, réponses), indépendante du
+    /// modèle lui-même, qui peut changer ou disparaître ensuite.
+    pub template: Option<AppliedTemplate>,
 }
 
 impl Consultation {
@@ -164,6 +188,7 @@ impl Consultation {
             reason: String::new(),
             not_billed_reason: String::new(),
             texts: Default::default(),
+            template: None,
         }
     }
 
@@ -215,6 +240,13 @@ mod tests {
     fn l_ancienne_urgence_se_lit_en_suivi() {
         assert!(!Kind::ALL.iter().any(|k| k.label() == "Urgence"));
         assert_eq!(Kind::from_code("emergency"), Some(Kind::Continuation));
+    }
+
+    #[test]
+    fn codes_des_champs_distincts() {
+        let codes: std::collections::HashSet<&str> =
+            TextField::ALL.iter().map(|f| f.code()).collect();
+        assert_eq!(codes.len(), TextField::ALL.len());
     }
 
     #[test]
