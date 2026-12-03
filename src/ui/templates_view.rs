@@ -8,14 +8,15 @@
 //! de modèle) remontent à l'application ; le reste est traité ici.
 
 use iced::widget::{
-    Column, Row, button, checkbox, column, container, row, scrollable, space, text, text_editor,
-    text_input,
+    Column, Row, button, checkbox, column, container, pick_list, row, scrollable, space, text,
+    text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
 
 use super::layout::{Layout, WidthClass};
 use super::style;
 use crate::model::consultation::TextField;
+use crate::model::questionnaire::{Questionnaire, by_code, catalogue};
 use crate::model::template::{Level, RedFlag, Template};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
 use crate::ui::vim::{mode_indicator, vim_editor};
@@ -41,6 +42,9 @@ pub enum TemplatesMessage {
     MoveFlag(usize, bool),
     RemoveFlag(usize),
     AddFlag,
+    /// Ajouter / retirer un questionnaire à proposer (code du catalogue).
+    AddQuestionnaire(Choice),
+    RemoveQuestionnaire(&'static str),
     ActiveToggled(bool),
     Revert,
     /// Traités par l'application, qui seule peut toucher la base.
@@ -49,6 +53,23 @@ pub enum TemplatesMessage {
     AskDelete,
     AbortDelete,
     Delete,
+}
+
+/// Un questionnaire dans la liste déroulante : `pick_list` demande des
+/// éléments affichables (`Display`) et comparables (`PartialEq`).
+#[derive(Debug, Clone, Copy)]
+pub struct Choice(pub &'static Questionnaire);
+
+impl PartialEq for Choice {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.code == other.0.code
+    }
+}
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} — {}", self.0.name, self.0.measures)
+    }
 }
 
 /// Les champs principaux, dans l'ordre de l'éditeur de consultation (les
@@ -185,6 +206,15 @@ impl TemplateForm {
                 flags.push(RedFlag::new("", Level::Medical));
                 self.changed();
             }
+            TemplatesMessage::AddQuestionnaire(Choice(q)) => {
+                if self.draft.body.add_questionnaire(q.code) {
+                    self.changed();
+                }
+            }
+            TemplatesMessage::RemoveQuestionnaire(code) => {
+                self.draft.body.remove_questionnaire(code);
+                self.changed();
+            }
             TemplatesMessage::ActiveToggled(on) => {
                 self.draft.active = on;
                 self.changed();
@@ -307,11 +337,21 @@ fn list<'a>(
         let (label, fg, bg) = status(c, t);
         let count =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n > 1 { many } else { one });
-        let details = format!(
+        let mut details = format!(
             "{} · {}",
             count(t.body.keywords.len(), "mot-clé", "mots-clés"),
             count(t.body.flags.len(), "drapeau", "drapeaux")
         );
+        if !t.body.questionnaires.is_empty() {
+            details.push_str(&format!(
+                " · {}",
+                count(
+                    t.body.questionnaires.len(),
+                    "questionnaire",
+                    "questionnaires"
+                )
+            ));
+        }
         Some(
             button(
                 column![
@@ -557,6 +597,56 @@ fn form_card<'a>(
                 .padding([6, 12])
                 .style(style::secondary_button(c))
                 .on_press(TemplatesMessage::AddFlag),
+        ]
+        .spacing(10),
+    );
+
+    // Questionnaires à proposer.
+    let chosen = t.body.questionnaires.iter().filter_map(|code| {
+        let q = by_code(code)?;
+        Some(
+            container(
+                row![
+                    text(q.name).size(13).color(c.text),
+                    button(text("×").size(13).color(c.muted))
+                        .padding([0, 4])
+                        .style(style::tab(c, false))
+                        .on_press(TemplatesMessage::RemoveQuestionnaire(q.code)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 4])
+            .style(style::tag(c, c.accent_soft))
+            .into(),
+        )
+    });
+    let available: Vec<Choice> = catalogue()
+        .iter()
+        .filter(|q| !t.body.questionnaires.iter().any(|c| c == q.code))
+        .map(Choice)
+        .collect();
+    card = card.push(
+        column![
+            section(
+                c,
+                "Questionnaires à proposer",
+                "Facultatif. Quand ce modèle est appliqué, ces questionnaires apparaissent en \
+                 tête des recommandations, avec la mention « modèle ».",
+            ),
+            Row::with_children(chosen)
+                .spacing(6)
+                .wrap()
+                .vertical_spacing(6),
+            pick_list(
+                available,
+                None::<Choice>,
+                TemplatesMessage::AddQuestionnaire
+            )
+            .placeholder("+ Ajouter un questionnaire du catalogue")
+            .padding([6, 10])
+            .style(style::dropdown(c))
+            .menu_style(style::dropdown_menu(c)),
         ]
         .spacing(10),
     );

@@ -57,6 +57,7 @@ use crate::ui::patient_view::{Dossier, Tab};
 use crate::ui::profile_view::{
     ImagePreview, ProfileForm, ProfileMessage, ProfileStatus, Section, Slot,
 };
+use crate::ui::questionnaire_dialog::{DialogAction, DialogMessage, QuestionnaireDialog};
 use crate::ui::send_invoice::{SendForm, SendMessage};
 use crate::ui::settings_view::{
     BackupStatus, CabinetEditor, SettingsData, SettingsForm, SettingsMessage,
@@ -225,6 +226,8 @@ pub enum Message {
     SendForm(SendMessage),
     /// Suppression du patient affiché (RGPD).
     DeletePatient(DeleteMessage),
+    /// Fenêtre de saisie d'un questionnaire.
+    Questionnaire(DialogMessage),
     /// Administration : statut, retrait d'un praticien, suppression d'un
     /// cabinet (réservé aux administrateurs).
     Admin(AdminMessage),
@@ -360,6 +363,8 @@ pub struct Osteo {
     send_form: Option<SendForm>,
     /// Fenêtre de suppression du patient affiché, si elle est ouverte.
     delete_form: Option<DeleteForm>,
+    /// Fenêtre de saisie d'un questionnaire, si elle est ouverte.
+    questionnaire_dialog: Option<QuestionnaireDialog>,
     /// Fenêtre de confirmation d'une action d'administration, si elle est ouverte.
     admin_form: Option<AdminForm>,
     /// Page « Factures » : praticien retiré dont on affiche les factures
@@ -486,6 +491,7 @@ impl Osteo {
             fake_mailer,
             send_form: None,
             delete_form: None,
+            questionnaire_dialog: None,
             admin_form: None,
             invoice_owner: None,
             owner_invoices: Vec::new(),
@@ -814,6 +820,14 @@ impl Osteo {
                 });
             }
             Message::Editor(EditorMessage::ApplyTemplate(id)) => self.apply_template(id),
+            Message::Editor(EditorMessage::OpenQuestionnaire(code)) => {
+                // Pas de saisie sur une consultation clôturée.
+                if self.editor.as_ref().is_some_and(|e| !e.read_only()) {
+                    self.vim.reset();
+                    self.questionnaire_dialog = QuestionnaireDialog::open(code);
+                }
+            }
+            Message::Questionnaire(message) => self.update_questionnaire(message),
             Message::Editor(EditorMessage::ReasonSubmitted) => {
                 // Entrée dans le motif : on applique le modèle s'il est seul.
                 let only = match self.editor.as_ref().map(|e| e.suggestions(&self.templates)) {
@@ -1027,6 +1041,7 @@ impl Osteo {
                 self.send_form = None;
                 self.delete_form = None;
                 self.admin_form = None;
+                self.questionnaire_dialog = None;
             }
             Message::Admin(message) => self.update_admin(message),
             Message::InvoiceOwner(owner) => {
@@ -1832,6 +1847,7 @@ impl Osteo {
         // On rouvre la consultation la plus récente, s'il y en a une.
         if let Some(latest) = self.consultations.first() {
             self.editor = Some(ConsultationEditor::open(latest.clone()));
+            self.load_questionnaires();
         }
     }
 
@@ -2270,6 +2286,7 @@ impl Osteo {
                 consultation.id = Some(id);
                 self.consultations.insert(0, consultation.clone());
                 self.editor = Some(ConsultationEditor::open(consultation));
+                self.load_questionnaires();
                 self.reload_last_visits();
             }
             Err(e) => self.notify_error(format!("Création de la consultation impossible : {e}")),
@@ -2284,6 +2301,74 @@ impl Osteo {
     fn open_consultation(&mut self, id: i64) {
         if let Some(c) = self.consultations.iter().find(|c| c.id == Some(id)) {
             self.editor = Some(ConsultationEditor::open(c.clone()));
+            self.load_questionnaires();
+        }
+    }
+
+    /// Charge les résultats de questionnaires de la consultation ouverte et
+    /// les passations précédentes du patient.
+    fn load_questionnaires(&mut self) {
+        let Some((id, patient_id)) = self
+            .editor
+            .as_ref()
+            .and_then(|e| Some((e.id()?, e.patient_id())))
+        else {
+            return;
+        };
+        let loaded = self.db.questionnaire_results_of(id).and_then(|results| {
+            let previous = self.db.previous_questionnaire_results(patient_id, id)?;
+            Ok((results, previous))
+        });
+        match loaded {
+            Ok((results, previous)) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.set_questionnaires(results, previous);
+                }
+            }
+            Err(e) => self.notify_error(format!("Lecture des questionnaires impossible : {e}")),
+        }
+    }
+
+    /// Un message de la fenêtre de saisie d'un questionnaire.
+    fn update_questionnaire(&mut self, message: DialogMessage) {
+        let Some(dialog) = &mut self.questionnaire_dialog else {
+            return;
+        };
+        let questionnaire = dialog.questionnaire;
+        match dialog.update(message) {
+            DialogAction::None => {}
+            DialogAction::Close => self.questionnaire_dialog = None,
+            DialogAction::Save {
+                mode,
+                answers,
+                outcome,
+            } => {
+                let Some(consultation_id) = self.editor.as_ref().and_then(|e| e.id()) else {
+                    return;
+                };
+                let result = crate::model::questionnaire::QuestionnaireResult::new(
+                    consultation_id,
+                    questionnaire,
+                    mode,
+                    answers,
+                    outcome,
+                    Local::now()
+                        .naive_local()
+                        .with_nanosecond(0)
+                        .unwrap_or_default(),
+                );
+                match self.db.save_questionnaire_result(&result) {
+                    Ok(_) => {
+                        self.questionnaire_dialog = None;
+                        self.load_questionnaires();
+                        self.notify(format!("{} : résultat enregistré", questionnaire.name));
+                    }
+                    // La fenêtre reste ouverte : rien n'est perdu.
+                    Err(e) => {
+                        self.notify_error(format!("Enregistrement du résultat impossible : {e}"))
+                    }
+                }
+            }
         }
     }
 
@@ -2329,6 +2414,7 @@ impl Osteo {
     fn close_editor(&mut self) {
         self.vim.reset();
         self.closing = None;
+        self.questionnaire_dialog = None;
         self.save_editor();
         let Some(editor) = self.editor.take() else {
             return;
@@ -2338,6 +2424,7 @@ impl Osteo {
         // `&&`, dont un `let` qui extrait l'identifiant au passage.
         if let Some(id) = consultation.id
             && consultation.is_blank()
+            && !editor.has_results()
             && !consultation.is_closed()
             && self.db.delete_consultation(id).is_ok()
         {
@@ -3855,7 +3942,14 @@ impl Osteo {
             Screen::Main => {
                 // Les fenêtres (envoi, suppression) s'ouvrent par-dessus la
                 // page, sur un voile.
-                let modal: Option<Element<'_, Message>> = if let Some(form) = &self.send_form {
+                let modal: Option<Element<'_, Message>> = if let Some(dialog) =
+                    &self.questionnaire_dialog
+                {
+                    Some(
+                        ui::questionnaire_dialog::view(colors, dialog, self.window_size.height)
+                            .map(Message::Questionnaire),
+                    )
+                } else if let Some(form) = &self.send_form {
                     Some(
                         ui::send_invoice::view(
                             colors,
@@ -4350,6 +4444,183 @@ mod tests {
         }
         app.reload_templates();
         app.templates_form = None;
+    }
+
+    // ── Drapeaux psychosociaux et questionnaires (spec 002) ──
+
+    fn editor_of(app: &Osteo) -> &ConsultationEditor {
+        app.editor.as_ref().unwrap()
+    }
+
+    fn quest(app: &mut Osteo, message: DialogMessage) {
+        let _ = app.update(Message::Questionnaire(message));
+    }
+
+    #[test]
+    fn drapeaux_cocher_rien_de_notable_consigner() {
+        use crate::model::flags::{ColorState, FlagColor};
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        let flag = |app: &mut Osteo, m: EditorMessage| {
+            let _ = app.update(Message::Editor(m));
+        };
+        flag(&mut app, EditorMessage::PsyFlag("jaune.kinesio", true));
+        assert_eq!(
+            editor_of(&app).flags().state(FlagColor::Jaune),
+            ColorState::Checked(1)
+        );
+        // « Rien de notable » décoche la couleur.
+        flag(&mut app, EditorMessage::PsyNothing(FlagColor::Jaune));
+        assert_eq!(
+            editor_of(&app).flags().state(FlagColor::Jaune),
+            ColorState::Nothing
+        );
+        flag(&mut app, EditorMessage::PsyFlag("jaune.kinesio", true));
+        flag(&mut app, EditorMessage::PsyNothing(FlagColor::Orange));
+        flag(&mut app, EditorMessage::PsyNothing(FlagColor::Noir));
+        assert_eq!(editor_of(&app).flags().examined(), 3);
+
+        flag(&mut app, EditorMessage::LogPsyFlags);
+        flag(&mut app, EditorMessage::LogPsyFlags);
+        let _ = app.update(Message::Autosave);
+
+        let c = &stored(&app)[0];
+        assert!(c.flags.checked.contains("jaune.kinesio"));
+        let anamnesis = c.text(TextField::Anamnesis);
+        assert_eq!(anamnesis.matches("Drapeaux psychosociaux").count(), 1);
+        assert_eq!(
+            anamnesis,
+            "Drapeaux psychosociaux — orange : rien de notable ; jaune : peur du mouvement ; \
+             bleu : non examiné ; noir : rien de notable."
+        );
+
+        // Clôturée : la carte est en lecture seule.
+        close_not_billed(&mut app, "Essai");
+        flag(&mut app, EditorMessage::PsyFlag("bleu.stress", true));
+        assert!(!editor_of(&app).flags().is_checked("bleu.stress"));
+    }
+
+    #[test]
+    fn consultation_avec_seulement_des_drapeaux_n_est_pas_supprimee() {
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        let before = stored(&app).len();
+        let _ = app.update(Message::Editor(EditorMessage::PsyFlag("noir.arret", true)));
+        let _ = app.update(Message::NewConsultation);
+        assert_eq!(stored(&app).len(), before + 1, "la première est gardée");
+    }
+
+    #[test]
+    fn questionnaire_saisie_enregistrement_et_suivi() {
+        use crate::model::questionnaire::Mode;
+        let mut app = app();
+        let _ = app.update(Message::NewConsultation);
+        let first = editor_of(&app).id().unwrap();
+
+        // Annuler n'écrit rien.
+        let _ = app.update(Message::Editor(EditorMessage::OpenQuestionnaire("tsk")));
+        assert!(app.questionnaire_dialog.is_some());
+        quest(&mut app, DialogMessage::Cancel);
+        assert!(app.questionnaire_dialog.is_none());
+        assert!(app.db.questionnaire_results_of(first).unwrap().is_empty());
+
+        // Incomplet : la fenêtre reste ouverte.
+        let _ = app.update(Message::Editor(EditorMessage::OpenQuestionnaire("tsk")));
+        quest(&mut app, DialogMessage::Answer(0, 2));
+        quest(&mut app, DialogMessage::Save);
+        assert!(app.questionnaire_dialog.is_some());
+        // Tout « Plutôt d'accord » (3) : 47 / 68.
+        for i in 0..17 {
+            quest(&mut app, DialogMessage::Answer(i, 2));
+        }
+        quest(&mut app, DialogMessage::Save);
+        assert!(app.questionnaire_dialog.is_none());
+        let saved = app.db.questionnaire_results_of(first).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (saved[0].label.as_str(), saved[0].mode),
+            ("47 / 68", Mode::Patient)
+        );
+        assert_eq!(saved[0].answers.as_ref().map(Vec::len), Some(17));
+        assert_eq!(editor_of(&app).results.len(), 1, "affiché dans la séance");
+
+        // Consigner deux fois : une seule ligne dans l'examen.
+        let _ = app.update(Message::Editor(EditorMessage::LogQuestionnaires));
+        let _ = app.update(Message::Editor(EditorMessage::LogQuestionnaires));
+        let _ = app.update(Message::Autosave);
+        assert_eq!(
+            stored(&app)[0].text(TextField::Examination),
+            "Questionnaires : TSK 47 / 68 (kinésiophobie élevée)."
+        );
+
+        // Séance suivante : la passation précédente est connue.
+        close_not_billed(&mut app, "Essai");
+        let _ = app.update(Message::Editor(EditorMessage::OpenQuestionnaire("dn4")));
+        assert!(
+            app.questionnaire_dialog.is_none(),
+            "clôturée : pas de saisie"
+        );
+        let _ = app.update(Message::NewConsultation);
+        let second = editor_of(&app).id().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(editor_of(&app).previous["tsk"].result.scores, [47]);
+        assert!(editor_of(&app).results.is_empty());
+
+        // Score seul, puis « Refaire » : remplacé.
+        let _ = app.update(Message::Editor(EditorMessage::OpenQuestionnaire("tsk")));
+        quest(&mut app, DialogMessage::Mode(Mode::Score));
+        quest(&mut app, DialogMessage::Quick(0, "40".into()));
+        quest(&mut app, DialogMessage::Save);
+        let _ = app.update(Message::Editor(EditorMessage::OpenQuestionnaire("tsk")));
+        quest(&mut app, DialogMessage::Mode(Mode::Score));
+        quest(&mut app, DialogMessage::Quick(0, "36".into()));
+        quest(&mut app, DialogMessage::Save);
+        let saved = app.db.questionnaire_results_of(second).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].scores, [36]);
+        assert_eq!(saved[0].summary, "Kinésiophobie faible");
+    }
+
+    #[test]
+    fn questionnaires_du_modele_applique() {
+        let mut app = app();
+        let id = add_lombalgie(&mut app);
+        let mut t = app.db.templates_of(app.practitioner_id().unwrap()).unwrap()[0].clone();
+        assert_eq!(t.id, Some(id));
+        t.body.add_questionnaire("tsk");
+        app.db.update_template(&t).unwrap();
+        app.reload_templates();
+
+        let _ = app.update(Message::NewConsultation);
+        set_reason(&mut app, "Lumbago");
+        let _ = app.update(Message::Editor(EditorMessage::ApplyTemplate(id)));
+        let applied = editor_of(&app).applied_template().unwrap();
+        assert_eq!(applied.questionnaires, ["tsk"]);
+        let _ = app.update(Message::Editor(EditorMessage::RemoveTemplate));
+        assert!(editor_of(&app).applied_template().is_none());
+    }
+
+    #[test]
+    fn page_modeles_ajoute_un_questionnaire() {
+        use crate::model::questionnaire::by_code;
+        use crate::ui::templates_view::Choice;
+        let mut app = app();
+        add_lombalgie(&mut app);
+        let _ = app.update(Message::Navigate(Page::Templates));
+        let tpl = |app: &mut Osteo, m: TemplatesMessage| {
+            let _ = app.update(Message::Templates(m));
+        };
+        let tsk = Choice(by_code("tsk").unwrap());
+        tpl(&mut app, TemplatesMessage::AddQuestionnaire(tsk));
+        tpl(&mut app, TemplatesMessage::AddQuestionnaire(tsk));
+        tpl(
+            &mut app,
+            TemplatesMessage::AddQuestionnaire(Choice(by_code("dn4").unwrap())),
+        );
+        tpl(&mut app, TemplatesMessage::RemoveQuestionnaire("dn4"));
+        tpl(&mut app, TemplatesMessage::Save);
+        let saved = &app.db.templates_of(app.practitioner_id().unwrap()).unwrap()[0];
+        assert_eq!(saved.body.questionnaires, ["tsk"]);
     }
 
     /// Enregistre un modèle « Lombalgie » actif pour le praticien connecté

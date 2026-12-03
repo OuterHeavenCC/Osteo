@@ -47,6 +47,19 @@ pub fn avatar(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Pastille ronde de drapeau, avec un liseré qui la garde visible sur
+/// tous les fonds.
+pub fn dot(c: &'static Colors, color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color.into()),
+        border: Border::default()
+            .rounded(999)
+            .width(1.0)
+            .color(c.flag_ring()),
+        ..Default::default()
+    }
+}
+
 /// Carte bordée.
 pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {

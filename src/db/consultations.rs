@@ -12,12 +12,13 @@ use rusqlite::{Connection, Row, params, params_from_iter};
 
 use super::{Db, Result};
 use crate::model::consultation::{Consultation, Kind, Status, TextField, Visit};
+use crate::model::flags::FlagReview;
 use crate::model::template::AppliedTemplate;
 
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Colonnes communes, avant les textes libres.
-const BASE_COLUMNS: [&str; 9] = [
+const BASE_COLUMNS: [&str; 10] = [
     "patient_id",
     "practitioner_id",
     "cabinet_id",
@@ -27,6 +28,7 @@ const BASE_COLUMNS: [&str; 9] = [
     "reason",
     "not_billed_reason",
     "applied_template",
+    "flags",
 ];
 
 /// Nom de la colonne SQL d'un champ texte : son code stable.
@@ -49,11 +51,19 @@ pub(super) fn erase_of_patient(conn: &Connection, patient_id: i64, now: &str) ->
     conn.execute(
         &format!(
             "UPDATE consultations SET reason = '', not_billed_reason = '', applied_template = NULL,
+                 flags = NULL,
                  {}, updated_at = ?2
              WHERE patient_id = ?1",
             texts.join(", ")
         ),
         params![patient_id, now],
+    )?;
+    // Les résultats de questionnaires des consultations conservées (celles
+    // qui ont été supprimées ont emporté les leurs : ON DELETE CASCADE).
+    conn.execute(
+        "DELETE FROM questionnaire_results WHERE consultation_id IN
+             (SELECT id FROM consultations WHERE patient_id = ?1)",
+        [patient_id],
     )?;
     Ok(())
 }
@@ -86,6 +96,12 @@ fn values(c: &Consultation) -> Vec<Value> {
         c.template
             .as_ref()
             .map_or(Value::Null, |t| Value::Text(t.to_json())),
+        // La revue des drapeaux, en JSON ; NULL si rien n'a été examiné.
+        if c.flags.is_empty() {
+            Value::Null
+        } else {
+            Value::Text(c.flags.to_json())
+        },
     ];
     values.extend(TextField::ALL.map(|f| Value::Text(c.text(f).to_string())));
     values
@@ -108,6 +124,11 @@ fn from_row(row: &Row) -> rusqlite::Result<Consultation> {
     c.not_billed_reason = row.get("not_billed_reason")?;
     let template: Option<String> = row.get("applied_template")?;
     c.template = template.as_deref().and_then(AppliedTemplate::from_json);
+    let flags: Option<String> = row.get("flags")?;
+    c.flags = flags
+        .as_deref()
+        .and_then(FlagReview::from_json)
+        .unwrap_or_default();
     for field in TextField::ALL {
         c.set_text(field, row.get(column(field))?);
     }
@@ -259,6 +280,21 @@ mod tests {
     }
 
     #[test]
+    fn drapeaux_aller_retour() {
+        let (db, patient_id) = base_avec_patient();
+        let mut c = Consultation::new(patient_id);
+        let id = db.insert_consultation(&c).unwrap();
+        c.id = Some(id);
+        assert!(db.consultations_of(patient_id).unwrap()[0].flags.is_empty());
+
+        c.flags.toggle("jaune.kinesio", true);
+        c.flags
+            .set_nothing(crate::model::flags::FlagColor::Orange, true);
+        db.update_consultation(&c).unwrap();
+        assert_eq!(db.consultations_of(patient_id).unwrap()[0], c);
+    }
+
+    #[test]
     fn modele_applique_aller_retour() {
         use crate::model::template::{Answer, Level, RedFlag};
         use std::collections::BTreeMap;
@@ -272,6 +308,7 @@ mod tests {
             flags: vec![RedFlag::new("Queue de cheval", Level::Urgent)],
             inserted: BTreeMap::from([("anamnesis".to_string(), "Début : …".to_string())]),
             answers: vec![Answer::No],
+            questionnaires: vec!["startback".into()],
         });
         let id = db.insert_consultation(&c).unwrap();
         c.id = Some(id);

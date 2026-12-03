@@ -8,7 +8,7 @@
 //! (`dirty`), et l'application l'enregistre toutes les deux secondes, ainsi
 //! qu'à chaque changement de patient, d'onglet ou à la fermeture.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Local, NaiveDate, NaiveTime};
 use iced::widget::{
@@ -19,6 +19,8 @@ use iced::{Alignment, Element, Length};
 use super::layout::{self, FieldsMode};
 use super::style;
 use crate::model::consultation::{Consultation, Kind, Status, TextField};
+use crate::model::flags::{self, FlagColor, FlagReview};
+use crate::model::questionnaire::{self, Category, PreviousResult, QuestionnaireResult};
 use crate::model::template::{
     self, Answer, Level, STEPS, StepState, Suggestion, Template, Verdict,
 };
@@ -61,6 +63,33 @@ pub enum EditorMessage {
     /// Écrire le résultat des drapeaux rouges dans l'anamnèse.
     LogFlags,
     ToggleFlagsPanel,
+    /// Déplie le panneau des drapeaux rouges du modèle (depuis la carte
+    /// « Drapeaux »).
+    ShowRedFlags,
+    /// Coche ou décoche un drapeau de la carte « Drapeaux » (psychosocial
+    /// ou rouge général), par son code.
+    PsyFlag(&'static str, bool),
+    /// Bascule « Rien de notable » pour une couleur.
+    PsyNothing(FlagColor),
+    /// Déplie ou replie un groupe de la carte (code de couleur ou
+    /// « rouge »). Affichage seulement, jamais enregistré.
+    PsyGroup(&'static str),
+    /// Écrire le bilan des drapeaux psychosociaux dans l'anamnèse.
+    LogPsyFlags,
+    QuestionnaireTab(QuestionnaireTab),
+    QuestionnaireFilter(Option<Category>),
+    /// « Remplir » : l'application ouvre la fenêtre de saisie.
+    OpenQuestionnaire(&'static str),
+    /// Écrire les résultats de la séance dans l'examen clinique.
+    LogQuestionnaires,
+}
+
+/// Les deux onglets de la carte « Questionnaires ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuestionnaireTab {
+    #[default]
+    Recommended,
+    All,
 }
 
 pub struct ConsultationEditor {
@@ -89,6 +118,15 @@ pub struct ConsultationEditor {
     notice: Option<&'static str>,
     /// Le panneau des drapeaux rouges est déplié.
     flags_open: bool,
+    /// Groupes de la carte « Drapeaux » ouverts ou fermés à la main (sinon,
+    /// règle par défaut : voir `group_open`).
+    groups_open: HashMap<&'static str, bool>,
+    pub(super) tab: QuestionnaireTab,
+    pub(super) filter: Option<Category>,
+    /// Les résultats de questionnaires de cette consultation, et les
+    /// passations précédentes du patient (chargés par l'application).
+    pub(crate) results: Vec<QuestionnaireResult>,
+    pub(crate) previous: HashMap<String, PreviousResult>,
 }
 
 impl ConsultationEditor {
@@ -113,7 +151,82 @@ impl ConsultationEditor {
             ignored: HashSet::new(),
             notice: None,
             flags_open: true,
+            groups_open: HashMap::new(),
+            tab: QuestionnaireTab::default(),
+            filter: None,
+            results: Vec::new(),
+            previous: HashMap::new(),
         }
+    }
+
+    /// Les résultats de questionnaires, lus en base par l'application.
+    pub fn set_questionnaires(
+        &mut self,
+        results: Vec<QuestionnaireResult>,
+        previous: HashMap<String, PreviousResult>,
+    ) {
+        self.results = results;
+        self.previous = previous;
+    }
+
+    /// Des questionnaires ont été remplis (la consultation n'est donc pas
+    /// « vide », même sans texte).
+    pub fn has_results(&self) -> bool {
+        !self.results.is_empty()
+    }
+
+    pub fn patient_id(&self) -> i64 {
+        self.consultation.patient_id
+    }
+
+    pub fn flags(&self) -> &FlagReview {
+        &self.consultation.flags
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.consultation.reason
+    }
+
+    /// Le texte actuel d'un champ.
+    pub fn text(&self, field: TextField) -> String {
+        self.contents[field as usize].text()
+    }
+
+    /// Le groupe `key` de la carte « Drapeaux » est-il déplié ? Par défaut :
+    /// le rouge l'est sans modèle à drapeaux ; une couleur l'est si un signe
+    /// est coché ou si elle n'a pas été examinée (sauf l'orange, plus rare).
+    pub fn group_open(&self, key: &str) -> bool {
+        if let Some(open) = self.groups_open.get(key) {
+            return *open;
+        }
+        if key == "rouge" {
+            return !self.has_red_flags_panel();
+        }
+        let Some(color) = FlagColor::ALL.into_iter().find(|c| c.code() == key) else {
+            return false;
+        };
+        match self.consultation.flags.state(color) {
+            flags::ColorState::Checked(_) => true,
+            flags::ColorState::Nothing => false,
+            flags::ColorState::Unexamined => color != FlagColor::Orange,
+        }
+    }
+
+    /// Un modèle à drapeaux rouges est appliqué (son panneau remplace la
+    /// liste rouge générale).
+    pub fn has_red_flags_panel(&self) -> bool {
+        self.consultation
+            .template
+            .as_ref()
+            .is_some_and(|t| !t.flags.is_empty())
+    }
+
+    /// Remplace (ou ajoute) dans `field` la ligne commençant par `prefix`.
+    fn write_log(&mut self, field: TextField, prefix: &str, line: &str) {
+        let current = self.contents[field as usize].text();
+        let updated = template::with_log(&current, prefix, line);
+        self.contents[field as usize] = text_editor::Content::with_text(&updated);
+        self.dirty = true;
     }
 
     pub fn id(&self) -> Option<i64> {
@@ -238,15 +351,10 @@ impl ConsultationEditor {
         else {
             return;
         };
-        let field = TextField::Anamnesis;
-        let anamnesis = self.contents[field as usize].text();
-        let updated = template::with_log(&anamnesis, &line);
-        self.contents[field as usize] = text_editor::Content::with_text(&updated);
-        self.dirty = true;
+        self.write_log(TextField::Anamnesis, template::LOG_PREFIX, &line);
     }
 
     /// Le modèle appliqué à la consultation, s'il y en a un.
-    #[cfg(test)]
     pub fn applied_template(&self) -> Option<&template::AppliedTemplate> {
         self.consultation.template.as_ref()
     }
@@ -303,13 +411,47 @@ impl ConsultationEditor {
             }
             EditorMessage::LogFlags if !closed => self.log_flags(Local::now().date_naive()),
             EditorMessage::ToggleFlagsPanel => self.flags_open = !self.flags_open,
+            EditorMessage::ShowRedFlags => self.flags_open = true,
+            EditorMessage::PsyFlag(code, on) if !closed => {
+                self.consultation.flags.toggle(code, on);
+                self.dirty = true;
+            }
+            EditorMessage::PsyNothing(color) if !closed => {
+                let on = self.consultation.flags.state(color) != flags::ColorState::Nothing;
+                self.consultation.flags.set_nothing(color, on);
+                self.dirty = true;
+            }
+            EditorMessage::PsyGroup(key) => {
+                let open = self.group_open(key);
+                self.groups_open.insert(key, !open);
+            }
+            EditorMessage::LogPsyFlags if !closed => {
+                let line = flags::log_line(&self.consultation.flags);
+                self.write_log(TextField::Anamnesis, flags::LOG_PREFIX, &line);
+            }
+            EditorMessage::QuestionnaireTab(tab) => self.tab = tab,
+            EditorMessage::QuestionnaireFilter(filter) => self.filter = filter,
+            EditorMessage::LogQuestionnaires if !closed => {
+                if let Some(line) = questionnaire::results_log_line(&self.results) {
+                    self.write_log(
+                        TextField::Examination,
+                        questionnaire::scoring::LOG_PREFIX,
+                        &line,
+                    );
+                }
+            }
             EditorMessage::Delete
             | EditorMessage::Vim(..)
             | EditorMessage::ApplyTemplate(_)
             | EditorMessage::ReasonSubmitted
             | EditorMessage::RemoveTemplate
             | EditorMessage::Answer(..)
-            | EditorMessage::LogFlags => {}
+            | EditorMessage::LogFlags
+            | EditorMessage::PsyFlag(..)
+            | EditorMessage::PsyNothing(_)
+            | EditorMessage::LogPsyFlags
+            | EditorMessage::OpenQuestionnaire(_)
+            | EditorMessage::LogQuestionnaires => {}
             // Les gardes `if !closed` ci-dessus laissent passer ces cas.
             EditorMessage::ReasonChanged(_) | EditorMessage::KindPicked(_) => {}
         }
@@ -333,6 +475,7 @@ pub fn view<'a>(
     max_width: f32,
     vim: &VimView,
     suggestions: Vec<Suggestion>,
+    side_panel: bool,
 ) -> Element<'a, EditorMessage> {
     let consultation = &editor.consultation;
     let closed = editor.read_only();
@@ -403,13 +546,14 @@ pub fn view<'a>(
             .into()
     };
 
-    let mut body = Column::new().spacing(18).push(header);
+    let mut top = Column::new().spacing(18).push(header);
     if let Some(banner) = template_banner(c, editor, suggestions, closed) {
-        body = body.push(banner);
+        top = top.push(banner);
     }
     if let Some(panel) = flags_panel(c, editor, closed) {
-        body = body.push(panel);
+        top = top.push(panel);
     }
+    let mut body = Column::new().spacing(18);
     for fs in rows {
         body = body.push(line(fs));
     }
@@ -435,7 +579,25 @@ pub fn view<'a>(
         body = body.push(Column::with_children(rows).spacing(16));
     }
 
-    container(column![body, footer(c, editor, deletable, closing)].spacing(22))
+    // Les cartes « Drapeaux » et « Questionnaires » : à droite des champs
+    // si la place le permet, sinon dessous.
+    let cards = column![
+        super::flags_card::view(c, editor, closed),
+        super::questionnaires_card::view(c, editor, closed),
+    ]
+    .spacing(16);
+    let main: Element<'a, EditorMessage> = if side_panel {
+        row![
+            body.width(Length::Fill),
+            cards.width(Length::Fixed(layout::SIDE_PANEL)),
+        ]
+        .spacing(layout::SIDE_PANEL_SPACING)
+        .into()
+    } else {
+        body.push(cards).into()
+    };
+
+    container(column![top, main, footer(c, editor, deletable, closing)].spacing(22))
         .padding([20, 22])
         .width(Length::Fill)
         .max_width(max_width)

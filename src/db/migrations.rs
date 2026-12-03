@@ -326,6 +326,30 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     ALTER TABLE consultations ADD COLUMN applied_template TEXT;  -- JSON : AppliedTemplate
     ALTER TABLE practitioners ADD COLUMN templates_seeded INTEGER NOT NULL DEFAULT 0;
     "),
+    // 13 — Drapeaux psychosociaux et questionnaires. La revue des drapeaux
+    // d'une consultation est en JSON (comme le modèle appliqué) ; chaque
+    // résultat de questionnaire a sa ligne, pour retrouver facilement la
+    // passation précédente d'un patient. Un seul résultat par questionnaire
+    // et par consultation (« Refaire » remplace).
+    Sql("
+    ALTER TABLE consultations ADD COLUMN flags TEXT;  -- JSON : FlagReview
+
+    CREATE TABLE questionnaire_results (
+        id              INTEGER PRIMARY KEY,
+        consultation_id INTEGER NOT NULL REFERENCES consultations(id) ON DELETE CASCADE,
+        questionnaire   TEXT NOT NULL,           -- code du catalogue
+        mode            TEXT NOT NULL CHECK (mode IN ('patient', 'score')),
+        answers         TEXT,                    -- JSON [i32], mode 'patient'
+        scores          TEXT NOT NULL,           -- JSON [i32]
+        level           TEXT NOT NULL,
+        summary         TEXT NOT NULL,
+        label           TEXT NOT NULL,
+        recorded_at     TEXT NOT NULL,
+        UNIQUE (consultation_id, questionnaire)
+    );
+    CREATE INDEX questionnaire_results_by_consultation
+        ON questionnaire_results (consultation_id);
+    "),
 ];
 
 /// Schéma de la migration 5 (les données sont reprises par le code).
@@ -666,10 +690,11 @@ mod tests {
 
     /// Garde-fou : le nombre de migrations ne change que volontairement.
     /// L'option Vim (spec 018) vit dans le JSON du profil et n'en a ajouté
-    /// aucune ; les modèles de consultation ont ajouté la 12.
+    /// aucune ; les modèles de consultation ont ajouté la 12, les drapeaux
+    /// psychosociaux et questionnaires la 13.
     #[test]
     fn aucune_migration_ajoutee() {
-        assert_eq!(current_version(), 12);
+        assert_eq!(current_version(), 13);
     }
 
     #[test]
@@ -1228,5 +1253,48 @@ mod tests {
                       VALUES (1, 'Lombalgie', '{}', '')";
         conn.execute(insert, []).unwrap();
         assert!(conn.execute(insert, []).is_err());
+    }
+
+    #[test]
+    fn migration_13_drapeaux_et_questionnaires() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_until(&mut conn, 12).unwrap();
+        conn.execute_batch(
+            "INSERT INTO patients (id, family_name, birth_date, created_at)
+                 VALUES (1, 'Martin', '1992-03-12', '2026-01-01');
+             INSERT INTO consultations (id, patient_id, date, kind, status, reason)
+                 VALUES (1, 1, '2026-11-27 10:00:00', 'normal', 'closed', 'Lombalgie');",
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        let (reason, flags): (String, Option<String>) = conn
+            .query_row(
+                "SELECT reason, flags FROM consultations WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((reason.as_str(), flags), ("Lombalgie", None));
+
+        let insert = "INSERT INTO questionnaire_results (consultation_id, questionnaire, mode,
+                          scores, level, summary, label, recorded_at)
+                      VALUES (1, 'tsk', 'score', '[44]', 'high', 'Kinésiophobie élevée', '44 / 68', '')";
+        conn.execute(insert, []).unwrap();
+        assert!(
+            conn.execute(insert, []).is_err(),
+            "un seul TSK par consultation"
+        );
+        // Supprimer la consultation emporte ses résultats.
+        conn.execute("DELETE FROM consultations WHERE id = 1", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM questionnaire_results", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

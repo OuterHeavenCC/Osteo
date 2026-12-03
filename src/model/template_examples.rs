@@ -42,7 +42,7 @@ fn body(keywords: &[&str], texts: &[(TextField, &str)], flags: &[(&str, Level)])
 pub fn examples() -> Vec<Example> {
     use Level::{Medical, Urgent};
     use TextField::{Anamnesis, Conclusion, Examination};
-    vec![
+    let mut list = vec![
         Example {
             name: "Lombalgie",
             body: body(
@@ -172,7 +172,17 @@ pub fn examples() -> Vec<Example> {
                 ],
             ),
         },
-    ]
+    ];
+    // Les questionnaires à proposer (codes du catalogue, tous valides).
+    for (example, codes) in list
+        .iter_mut()
+        .zip([&["startback", "eifel"][..], &["ndi"][..]])
+    {
+        for code in codes {
+            example.body.add_questionnaire(code);
+        }
+    }
+    list
 }
 
 #[cfg(test)]
@@ -203,5 +213,7 @@ mod tests {
         assert_eq!(lombalgie.keywords.len(), 7);
         assert_eq!(lombalgie.flags.len(), 8);
         assert_eq!(all[1].body.flags.len(), 7);
+        assert_eq!(lombalgie.questionnaires, ["startback", "eifel"]);
+        assert_eq!(all[1].body.questionnaires, ["ndi"]);
     }
 }

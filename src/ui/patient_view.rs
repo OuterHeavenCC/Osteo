@@ -200,6 +200,7 @@ fn consultations<'a>(
             layout.editor_width,
             vim,
             suggestions,
+            layout.side_panel,
         )
         .map(Message::Editor),
         None => consultation_editor::empty(c),

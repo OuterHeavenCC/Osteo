@@ -484,6 +484,15 @@ mod tests {
                 [],
             )
             .unwrap();
+        // Drapeaux psychosociaux et questionnaires : données de santé aussi.
+        db.conn
+            .execute_batch(
+                "UPDATE consultations SET flags = '{\"checked\":[\"jaune.kinesio\"]}';
+                 INSERT INTO questionnaire_results (consultation_id, questionnaire, mode,
+                     scores, level, summary, label, recorded_at)
+                 SELECT id, 'tsk', 'score', '[44]', 'high', '', '', '' FROM consultations;",
+            )
+            .unwrap();
         let (invoices, emails) = (dump(&db, "invoices"), dump(&db, "invoice_emails"));
 
         assert_eq!(db.delete_patient(id, now()).unwrap(), 3);
@@ -505,10 +514,11 @@ mod tests {
                 &db,
                 "SELECT COUNT(*) FROM consultations
                  WHERE reason <> '' OR treatment <> '' OR anamnesis <> '' OR conclusion <> ''
-                    OR applied_template IS NOT NULL"
+                    OR applied_template IS NOT NULL OR flags IS NOT NULL"
             ),
             0
         );
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM questionnaire_results"), 0);
         let deleted: Option<String> = db
             .conn
             .query_row("SELECT deleted_at FROM patients WHERE id = ?1", [id], |r| {

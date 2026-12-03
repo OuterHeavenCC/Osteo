@@ -21,6 +21,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 
 use super::consultation::{Consultation, TextField};
+use super::questionnaire;
 use super::text::fold;
 
 /// Longueur minimale d'un mot-clé (une fois replié) et d'un motif pour
@@ -110,6 +111,9 @@ pub struct TemplateBody {
     pub texts: BTreeMap<String, String>,
     /// Les drapeaux rouges, dans l'ordre d'affichage.
     pub flags: Vec<RedFlag>,
+    /// Les questionnaires à proposer (codes du catalogue), dans l'ordre
+    /// choisi par le praticien. Absent des modèles plus anciens : liste vide.
+    pub questionnaires: Vec<String>,
 }
 
 /// Pourquoi un mot-clé est refusé.
@@ -154,6 +158,20 @@ impl TemplateBody {
         }
         self.keywords.push(keyword.to_string());
         Ok(true)
+    }
+
+    /// Ajoute un questionnaire à proposer. Faux si le code est inconnu ou
+    /// déjà présent (rien n'a changé).
+    pub fn add_questionnaire(&mut self, code: &str) -> bool {
+        if questionnaire::by_code(code).is_none() || self.questionnaires.iter().any(|c| c == code) {
+            return false;
+        }
+        self.questionnaires.push(code.to_string());
+        true
+    }
+
+    pub fn remove_questionnaire(&mut self, code: &str) {
+        self.questionnaires.retain(|c| c != code);
     }
 }
 
@@ -239,6 +257,8 @@ pub struct AppliedTemplate {
     pub inserted: BTreeMap<String, String>,
     /// Une réponse par drapeau, dans le même ordre.
     pub answers: Vec<Answer>,
+    /// Copie des questionnaires à proposer au moment de l'application.
+    pub questionnaires: Vec<String>,
 }
 
 impl AppliedTemplate {
@@ -328,6 +348,7 @@ pub fn apply(
         flags: template.body.flags.clone(),
         inserted,
         answers: vec![Answer::Unknown; template.body.flags.len()],
+        questionnaires: template.body.questionnaires.clone(),
     };
     (applied, filled)
 }
@@ -492,14 +513,15 @@ pub fn log_line(applied: &AppliedTemplate, date: NaiveDate) -> Option<String> {
     })
 }
 
-/// L'anamnèse avec la ligne consignée : elle remplace la dernière ligne
-/// déjà consignée s'il y en a une, sinon elle s'ajoute à la fin, après une
-/// ligne vide.
-pub fn with_log(anamnesis: &str, line: &str) -> String {
+/// Le texte (anamnèse, examen…) avec la ligne consignée : elle remplace la
+/// dernière ligne commençant par `prefix` s'il y en a une, sinon elle
+/// s'ajoute à la fin, après une ligne vide. Sert aux drapeaux rouges
+/// (`LOG_PREFIX`), aux drapeaux psychosociaux et aux questionnaires.
+pub fn with_log(anamnesis: &str, prefix: &str, line: &str) -> String {
     let mut lines: Vec<&str> = anamnesis.lines().collect();
     if let Some(i) = lines
         .iter()
-        .rposition(|l| l.trim_start().starts_with(LOG_PREFIX))
+        .rposition(|l| l.trim_start().starts_with(prefix))
     {
         lines[i] = line;
         return lines.join("\n");
@@ -643,19 +665,48 @@ mod tests {
         );
     }
 
+    // ── Questionnaires à proposer ──
+
+    #[test]
+    fn questionnaires_du_modele() {
+        // Un modèle enregistré avant cette fonctionnalité : liste vide.
+        let old: TemplateBody = serde_json::from_str(r#"{"keywords":["lumbago"]}"#).unwrap();
+        assert!(old.questionnaires.is_empty());
+
+        let mut t = Template::new(1, "Lombalgie");
+        assert!(t.body.add_questionnaire("startback"));
+        assert!(!t.body.add_questionnaire("startback"), "doublon ignoré");
+        assert!(!t.body.add_questionnaire("inconnu"), "code inconnu refusé");
+        assert!(t.body.add_questionnaire("tsk"));
+        t.body.remove_questionnaire("startback");
+        assert_eq!(t.body.questionnaires, ["tsk"]);
+
+        let (applied, _) = apply(&t, &Consultation::new(1));
+        assert_eq!(applied.questionnaires, ["tsk"]);
+        // Une trace plus ancienne, sans la liste, se relit.
+        let old = AppliedTemplate::from_json(r#"{"name":"Lombalgie"}"#).unwrap();
+        assert!(old.questionnaires.is_empty());
+    }
+
     #[test]
     fn consigner_ajoute_puis_remplace() {
         let line1 = "Drapeaux rouges recherchés (3) le 02/12/2026 : aucun.";
         let line2 = "Drapeaux rouges recherchés (3) le 02/12/2026 : présents — Fièvre. Avis médical avant de traiter.";
-        assert_eq!(with_log("", line1), line1);
-        assert_eq!(with_log("  \n", line1), line1);
-        let once = with_log("Début : brutal\n", line1);
+        assert_eq!(with_log("", LOG_PREFIX, line1), line1);
+        assert_eq!(with_log("  \n", LOG_PREFIX, line1), line1);
+        let once = with_log("Début : brutal\n", LOG_PREFIX, line1);
         assert_eq!(once, format!("Début : brutal\n\n{line1}"));
-        let twice = with_log(&once, line2);
+        let twice = with_log(&once, LOG_PREFIX, line2);
         assert_eq!(twice, format!("Début : brutal\n\n{line2}"));
         // Une ligne consignée suivie d'autres notes : remplacée sur place.
         let middle = format!("A\n{line1}\nB");
-        assert_eq!(with_log(&middle, line2), format!("A\n{line2}\nB"));
+        assert_eq!(
+            with_log(&middle, LOG_PREFIX, line2),
+            format!("A\n{line2}\nB")
+        );
+        // Un autre préfixe ne touche pas la ligne des drapeaux rouges.
+        let other = with_log(&once, "Questionnaires :", "Questionnaires : TSK 40 / 68.");
+        assert_eq!(other, format!("{once}\n\nQuestionnaires : TSK 40 / 68."));
     }
 
     // ── Suggestion ──
@@ -851,6 +902,7 @@ mod tests {
             ],
             inserted: BTreeMap::from([("anamnesis".to_string(), "Trame".to_string())]),
             answers: vec![Answer::Yes, Answer::No],
+            questionnaires: vec!["dn4".into()],
         };
         let json = applied.to_json();
         assert_eq!(AppliedTemplate::from_json(&json), Some(applied));

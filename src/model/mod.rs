@@ -4,12 +4,14 @@
 pub mod cabinet;
 pub mod consultation;
 pub mod document;
+pub mod flags;
 pub mod image;
 pub mod invoice;
 pub mod invoice_email;
 pub mod money;
 pub mod patient;
 pub mod practitioner;
+pub mod questionnaire;
 pub mod search;
 pub mod settings;
 pub mod template;

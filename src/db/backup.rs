@@ -349,4 +349,37 @@ mod tests {
             .unwrap();
         assert_eq!(broken, 0);
     }
+
+    #[test]
+    fn drapeaux_et_questionnaires_sauvegardes() {
+        use crate::model::Consultation;
+        use crate::model::questionnaire::{Mode, QuestionnaireResult, by_code, scoring};
+
+        let dir = tmp_dir("questionnaires");
+        let file = dir.join("copie.osteo");
+        let source = db_with(&["Martin"]);
+        let patient = source.patients().unwrap()[0].id.unwrap();
+        let mut c = Consultation::new(patient);
+        c.flags.toggle("jaune.kinesio", true);
+        let id = source.insert_consultation(&c).unwrap();
+        let q = by_code("dn4").unwrap();
+        let result = QuestionnaireResult::new(
+            id,
+            q,
+            Mode::Score,
+            None,
+            scoring::outcome(q, vec![5]),
+            chrono::NaiveDateTime::default(),
+        );
+        source.save_questionnaire_result(&result).unwrap();
+        source.backup_to(&file).unwrap();
+
+        let mut db = db_with(&[]);
+        db.restore_from(&file).unwrap();
+        let restored = &db.consultations_of(patient).unwrap()[0];
+        assert!(restored.flags.is_checked("jaune.kinesio"));
+        let results = db.questionnaire_results_of(id).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].summary, "Douleur neuropathique probable");
+    }
 }

@@ -38,6 +38,14 @@ pub const FIELDS_PAIRED_FROM: f32 = 700.0;
 /// À partir de cette largeur d'éditeur, tous les champs vont par deux.
 pub const FIELDS_TWO_COLUMNS_FROM: f32 = 1200.0;
 
+/// Largeur de la colonne « Drapeaux / Questionnaires » à droite des champs
+/// de la consultation, et l'espace qui la sépare des champs.
+pub const SIDE_PANEL: f32 = 340.0;
+pub const SIDE_PANEL_SPACING: f32 = 20.0;
+/// La colonne n'est à côté des champs que si l'éditeur leur laisse au moins
+/// `FIELDS_PAIRED_FROM` ; sinon les cartes passent sous les champs.
+pub const SIDE_PANEL_FROM: f32 = FIELDS_PAIRED_FROM + SIDE_PANEL + SIDE_PANEL_SPACING;
+
 /// Largeur maximale des formulaires courts, quelle que soit la fenêtre
 /// (sur un grand écran, un formulaire étiré deviendrait illisible).
 pub const FORM_MAX: f32 = 900.0;
@@ -114,6 +122,9 @@ pub struct Layout {
     pub patients: PatientsMode,
     pub sessions: SessionsMode,
     pub fields: FieldsMode,
+    /// Les cartes « Drapeaux » et « Questionnaires » sont à droite des
+    /// champs (sinon, dessous).
+    pub side_panel: bool,
     /// Largeur du contenu du dossier (marges retirées).
     pub content_width: f32,
     /// Largeur de l'éditeur de consultation.
@@ -154,9 +165,16 @@ impl Layout {
         };
         let editor_width = editor.min(EDITOR_MAX);
 
-        let fields = if editor_width < FIELDS_PAIRED_FROM {
+        // La colonne latérale prend sa place sur la largeur des champs.
+        let side_panel = editor_width >= SIDE_PANEL_FROM;
+        let fields_width = if side_panel {
+            editor_width - SIDE_PANEL - SIDE_PANEL_SPACING
+        } else {
+            editor_width
+        };
+        let fields = if fields_width < FIELDS_PAIRED_FROM {
             FieldsMode::Single
-        } else if editor_width < FIELDS_TWO_COLUMNS_FROM {
+        } else if fields_width < FIELDS_TWO_COLUMNS_FROM {
             FieldsMode::Paired
         } else {
             FieldsMode::TwoColumns
@@ -168,6 +186,7 @@ impl Layout {
             patients,
             sessions,
             fields,
+            side_panel,
             content_width,
             editor_width,
         }
@@ -254,13 +273,24 @@ mod tests {
 
         let l = at(2560.0);
         assert_eq!(
-            (l.width, l.sessions, l.fields),
+            (l.width, l.sessions, l.fields, l.side_panel),
             (
                 WidthClass::Wide,
                 SessionsMode::Column,
-                FieldsMode::TwoColumns
+                FieldsMode::TwoColumns,
+                true
             )
         );
+        // Fenêtres courantes : les cartes passent sous les champs.
+        assert!(!at(960.0).side_panel && !at(1280.0).side_panel && !at(1520.0).side_panel);
+    }
+
+    #[test]
+    fn colonne_laterale_des_que_les_champs_gardent_700() {
+        let l = at(1920.0);
+        assert!(l.editor_width >= SIDE_PANEL_FROM, "{}", l.editor_width);
+        assert!(l.side_panel);
+        assert_eq!(l.fields, FieldsMode::Paired);
     }
 
     #[test]

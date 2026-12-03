@@ -1,5 +1,6 @@
 use chrono::{Local, NaiveDateTime, Timelike};
 
+use super::flags::FlagReview;
 use super::template::AppliedTemplate;
 
 /// Type de consultation (repris de LibreOsteo).
@@ -167,6 +168,8 @@ pub struct Consultation {
     /// complète (drapeaux, textes insérés, réponses), indépendante du
     /// modèle lui-même, qui peut changer ou disparaître ensuite.
     pub template: Option<AppliedTemplate>,
+    /// La revue des drapeaux psychosociaux (et rouges généraux).
+    pub flags: FlagReview,
 }
 
 impl Consultation {
@@ -189,6 +192,7 @@ impl Consultation {
             not_billed_reason: String::new(),
             texts: Default::default(),
             template: None,
+            flags: FlagReview::default(),
         }
     }
 
@@ -202,7 +206,9 @@ impl Consultation {
 
     /// Rien n'a été saisi (sert à supprimer une consultation ouverte par erreur).
     pub fn is_blank(&self) -> bool {
-        self.reason.trim().is_empty() && self.texts.iter().all(|t| t.trim().is_empty())
+        self.reason.trim().is_empty()
+            && self.texts.iter().all(|t| t.trim().is_empty())
+            && self.flags.is_empty()
     }
 
     pub fn is_closed(&self) -> bool {

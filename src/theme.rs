@@ -75,6 +75,53 @@ pub struct Colors {
     pub shape: Shape,
 }
 
+/// Les pastilles des drapeaux (rouge, orange, jaune, bleu, noir).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagDot {
+    Red,
+    Orange,
+    Yellow,
+    Blue,
+    Black,
+}
+
+impl Colors {
+    /// Thème sombre ? On le déduit de la luminosité du fond, ce qui évite
+    /// d'ajouter un réglage à chaque thème.
+    pub fn is_dark(&self) -> bool {
+        let b = self.background;
+        0.2126 * b.r + 0.7152 * b.g + 0.0722 * b.b < 0.5
+    }
+
+    /// La couleur d'une pastille de drapeau, un peu plus vive en thème
+    /// sombre pour rester lisible.
+    pub fn flag_dot(&self, dot: FlagDot) -> Color {
+        let dark = self.is_dark();
+        match (dot, dark) {
+            (FlagDot::Red, false) => hex(0xC8281C),
+            (FlagDot::Red, true) => hex(0xEF5A4C),
+            (FlagDot::Orange, false) => hex(0xE07B12),
+            (FlagDot::Orange, true) => hex(0xF29A3F),
+            (FlagDot::Yellow, false) => hex(0xE7B416),
+            (FlagDot::Yellow, true) => hex(0xF0C93E),
+            (FlagDot::Blue, false) => hex(0x2F6FD0),
+            (FlagDot::Blue, true) => hex(0x5B93E8),
+            (FlagDot::Black, false) => hex(0x1D2229),
+            (FlagDot::Black, true) => hex(0x05070A),
+        }
+    }
+
+    /// Le liseré autour des pastilles : sans lui, la pastille noire
+    /// disparaîtrait sur un fond sombre.
+    pub fn flag_ring(&self) -> Color {
+        if self.is_dark() {
+            Color::from_rgba8(255, 255, 255, 0.45)
+        } else {
+            Color::from_rgba8(16, 24, 40, 0.18)
+        }
+    }
+}
+
 /// Transforme une couleur hexadécimale (0xRRGGBB) en `Color`.
 ///
 /// `const fn` : la conversion se fait à la compilation, pas au lancement.
@@ -315,6 +362,36 @@ mod tests {
     fn contrast(a: Color, b: Color) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn themes_sombres_et_pastilles() {
+        let dark: Vec<bool> = ThemeName::ALL.map(|t| t.colors().is_dark()).to_vec();
+        assert_eq!(dark, [false, true, true, false, true]);
+        let dots = [
+            FlagDot::Red,
+            FlagDot::Orange,
+            FlagDot::Yellow,
+            FlagDot::Blue,
+            FlagDot::Black,
+        ];
+        for theme in ThemeName::ALL {
+            let c = theme.colors();
+            // Cinq teintes bien distinctes deux à deux (distance entre les
+            // couleurs, pas contraste : orange et jaune ont une luminosité
+            // voisine mais se distinguent par la teinte).
+            for (i, a) in dots.iter().enumerate() {
+                for b in &dots[i + 1..] {
+                    let (x, y) = (c.flag_dot(*a), c.flag_dot(*b));
+                    let distance =
+                        ((x.r - y.r).powi(2) + (x.g - y.g).powi(2) + (x.b - y.b).powi(2)).sqrt();
+                    assert!(distance > 0.15, "{theme:?} : {a:?} / {b:?}");
+                }
+            }
+            // Le liseré se détache du fond de la carte.
+            let ring = c.flag_ring();
+            assert!(ring.a > 0.0);
+        }
     }
 
     #[test]

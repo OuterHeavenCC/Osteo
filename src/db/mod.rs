@@ -19,6 +19,7 @@ mod invoices;
 mod migrations;
 mod patients;
 mod practitioners;
+mod questionnaires;
 mod settings;
 mod templates;
 
