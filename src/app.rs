@@ -1089,6 +1089,7 @@ impl Osteo {
                     return Task::none();
                 }
                 self.vim.reset();
+                self.user_menu_open = false;
                 self.send_form = None;
                 self.delete_form = None;
                 self.admin_form = None;
@@ -4216,12 +4217,32 @@ impl Osteo {
             .map(Message::Templates),
         };
 
-        row![
-            ui::sidebar::view(colors, self.page, self.user_block()),
+        let user = self.user_block();
+        let screen = row![
+            ui::sidebar::view(colors, self.page, &user),
             ui::vline(colors),
             content
-        ]
-        .into()
+        ];
+        if !user.menu_open {
+            return screen.into();
+        }
+        // Le menu du praticien flotte à côté de son avatar, sans élargir le
+        // rail. Un clic ailleurs le ferme (le calque transparent l'attrape
+        // avant l'écran dessous).
+        let outside = iced::widget::opaque(
+            iced::widget::mouse_area(space().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::ToggleUserMenu),
+        );
+        let menu = container(ui::sidebar::user_menu(colors, self.page, &user))
+            .padding(iced::Padding {
+                left: ui::layout::SIDEBAR_COMPACT + 8.0,
+                bottom: 12.0,
+                ..iced::Padding::ZERO
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_bottom(Length::Fill);
+        iced::widget::stack![screen, outside, menu].into()
     }
 
     fn user_block(&self) -> UserBlock {
@@ -8781,6 +8802,24 @@ mod tests {
         assert!(app.editor.as_ref().unwrap().group_open("jaune"));
         let _ = app.update(Message::Editor(EditorMessage::PsyGroup("jaune")));
         assert!(!app.editor.as_ref().unwrap().group_open("jaune"));
+    }
+
+    /// Le menu du praticien s'ouvre en petit menu flottant (le rail ne
+    /// change pas) ; Échap ou un clic à côté le ferme.
+    #[test]
+    fn menu_praticien_flottant() {
+        let mut app = app();
+        let _ = app.update(Message::ToggleUserMenu);
+        assert!(app.user_block().menu_open);
+        let _ = app.update(Message::Escape);
+        assert!(!app.user_block().menu_open, "Échap ferme le menu");
+        let _ = app.update(Message::ToggleUserMenu);
+        let _ = app.update(Message::ToggleUserMenu);
+        assert!(!app.user_block().menu_open, "un clic à côté le ferme");
+        // Choisir une entrée ferme aussi le menu.
+        let _ = app.update(Message::ToggleUserMenu);
+        let _ = app.update(Message::Navigate(Page::Profile));
+        assert!(!app.user_block().menu_open);
     }
 
     /// Spec 003, US2 : relire une ancienne séance puis revenir à celle en

@@ -22,11 +22,8 @@ pub const NARROW_BELOW: f32 = 1100.0;
 pub const WIDE_FROM: f32 = 1800.0;
 
 /// Largeur du menu latéral : un rail d'icônes, le même sur toutes les pages
-/// et à toutes les largeurs (seul le menu du praticien, ouvert d'un clic,
-/// l'élargit).
+/// et à toutes les largeurs (le menu du praticien flotte à côté).
 pub const SIDEBAR_COMPACT: f32 = 64.0;
-/// Largeur du rail quand le menu du praticien est ouvert.
-pub const SIDEBAR_USER_MENU: f32 = 232.0;
 /// Largeur de la colonne des séances (onglet « Consultations »).
 pub const SESSIONS_COLUMN: f32 = 230.0;
 /// Espace entre la colonne des séances et l'éditeur.

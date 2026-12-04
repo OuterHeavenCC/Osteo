@@ -72,6 +72,22 @@ pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Un menu flottant (menu du praticien) : une carte avec une ombre, pour
+/// se détacher de l'écran dessous.
+pub fn popover(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        shadow: iced::Shadow {
+            color: Color {
+                a: 0.25,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 20.0,
+        },
+        ..card(c)(theme)
+    }
+}
+
 /// Une touche de clavier dans un libellé (« Ctrl K ») : petit cadre, sans fond.
 pub fn keycap(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
