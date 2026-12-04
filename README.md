@@ -42,7 +42,7 @@ Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 - Import d'une base LibreOsteo existante (patients, consultations, factures, documents).
 
 **Interface**
-- Thèmes : Clair, Gruvbox, Nord, Catppuccin Latte et Mocha (contrastes WCAG AA vérifiés par les tests).
+- Thèmes : Clair et Sombre, Catppuccin Latte et Mocha, Dracula, Everforest, Gruvbox clair et sombre, Kanagawa, Nord, Rosé Pine Dawn et Moon, Tokyo Night (contrastes WCAG AA vérifiés par les tests).
 - Mise en page adaptée à la taille de la fenêtre.
 - Navigation complète au clavier (Tab / Maj+Tab).
 

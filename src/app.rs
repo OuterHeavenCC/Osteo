@@ -5438,6 +5438,22 @@ mod tests {
     }
 
     #[test]
+    fn theme_sombre_choisi_dans_le_profil() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
+            ThemeName::Sombre,
+        )));
+        assert_eq!(app.theme, ThemeName::Sombre);
+        assert_eq!(app.db.practitioner(me).unwrap().profile.theme, "sombre");
+
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert_eq!(app.theme, ThemeName::Sombre, "retrouvé à la reconnexion");
+    }
+
+    #[test]
     fn le_theme_et_le_cabinet_par_defaut_suivent_le_praticien() {
         let mut app = app();
         let id = app.practitioner_id().unwrap();

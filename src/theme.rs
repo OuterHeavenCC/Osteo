@@ -6,8 +6,9 @@
 //! chaque thème est donc décrit par une structure `Colors`, qui contient aussi
 //! un `Shape`, et les styles de `ui/style.rs` piochent dedans.
 //!
-//! Cinq thèmes : Clair (par défaut), Gruvbox, Nord, Catppuccin Latte et
-//! Catppuccin Mocha.
+//! Treize thèmes : Clair (par défaut) et son pendant Sombre, puis
+//! Catppuccin Latte et Mocha, Dracula, Everforest, Gruvbox clair et sombre,
+//! Kanagawa, Nord, Rosé Pine Dawn et Moon, Tokyo Night.
 //!
 //! Ajouter un thème = une constante `Colors`, une variante de `ThemeName`
 //! (et ses branches dans `colors`, `code`, `label`). Le test de contraste en
@@ -247,44 +248,272 @@ pub const CATPPUCCIN_MOCHA: Colors = Colors {
     shape: SOFT,
 };
 
-/// Les thèmes disponibles, choisis dans les paramètres.
+/// Le thème « Sombre », pendant de Clair : mêmes gris bleutés, même accent
+/// sarcelle, éclairci pour rester lisible sur fond sombre.
+pub const SOMBRE: Colors = Colors {
+    background: hex(0x111418),
+    surface: hex(0x181C21),
+    surface_alt: hex(0x15191D),
+    border: hex(0x2A3038),
+    input_border: hex(0x3A424D),
+    text: hex(0xE6E9EE),
+    muted: hex(0xA3ACB9),
+    accent: hex(0x2FA58E),
+    accent_soft: hex(0x143A34),
+    accent_text: hex(0x6FD3BF),
+    accent_hover: hex(0x46BBA3),
+    on_accent: hex(0x0B1412),
+    focus: hex(0x2FA58E),
+    danger: hex(0xF28B82),
+    danger_soft: hex(0x3A1F1D),
+    warning: hex(0xF2B55C),
+    warning_soft: hex(0x3A2C17),
+    chip: hex(0x252A31),
+    shape: SOFT,
+};
+
+/// Rosé Pine Dawn — palette de la communauté Rosé Pine (variante claire).
+/// Même accent iris que Moon. Le texte secondaire, l'iris du bouton, le rouge
+/// (love) et le doré (gold) sont assombris dans leur teinte : sinon, ils
+/// n'atteindraient pas 4,5:1 sur les fonds clairs.
+pub const ROSE_PINE_DAWN: Colors = Colors {
+    background: hex(0xF2E9E1),
+    surface: hex(0xFFFAF3),
+    surface_alt: hex(0xFAF4ED),
+    border: hex(0xDFDAD9),
+    input_border: hex(0xCECACD),
+    text: hex(0x575279),
+    muted: hex(0x6E6A86),
+    accent: hex(0x7A63A0),
+    accent_soft: hex(0xE9E1F0),
+    accent_text: hex(0x5F4A85),
+    accent_hover: hex(0x6A5491),
+    on_accent: hex(0xFFFAF3),
+    focus: hex(0x907AA9),
+    danger: hex(0xA8475F),
+    danger_soft: hex(0xF6E4E6),
+    warning: hex(0x935A12),
+    warning_soft: hex(0xF8EAD5),
+    chip: hex(0xF4EDE8),
+    shape: SOFT,
+};
+
+/// Rosé Pine Moon — palette de la communauté Rosé Pine (variante sombre).
+/// Le texte secondaire (subtle) est un peu éclairci pour atteindre 4,5:1.
+pub const ROSE_PINE_MOON: Colors = Colors {
+    background: hex(0x232136),
+    surface: hex(0x2A273F),
+    surface_alt: hex(0x26243A),
+    border: hex(0x393552),
+    input_border: hex(0x44415A),
+    text: hex(0xE0DEF4),
+    muted: hex(0x9A96B4),
+    accent: hex(0xC4A7E7),
+    accent_soft: hex(0x3D3557),
+    accent_text: hex(0xD9C6F0),
+    accent_hover: hex(0xD9C6F0),
+    on_accent: hex(0x232136),
+    focus: hex(0xC4A7E7),
+    danger: hex(0xEB6F92),
+    danger_soft: hex(0x3A2536),
+    warning: hex(0xF6C177),
+    warning_soft: hex(0x463C35),
+    chip: hex(0x393552),
+    shape: SOFT,
+};
+
+/// Kanagawa (variante Wave) — palette de Tommaso Laurenzi.
+pub const KANAGAWA: Colors = Colors {
+    background: hex(0x1A1A22),
+    surface: hex(0x1F1F28),
+    surface_alt: hex(0x1C1C24),
+    border: hex(0x2A2A37),
+    input_border: hex(0x363646),
+    text: hex(0xDCD7BA),
+    muted: hex(0xC8C093),
+    accent: hex(0x7E9CD8),
+    accent_soft: hex(0x223249),
+    accent_text: hex(0x9CB4E3),
+    accent_hover: hex(0x9CB4E3),
+    on_accent: hex(0x1F1F28),
+    focus: hex(0x7E9CD8),
+    danger: hex(0xFF5D62),
+    danger_soft: hex(0x43242B),
+    warning: hex(0xFF9E3B),
+    warning_soft: hex(0x43311F),
+    chip: hex(0x2A2A37),
+    shape: SOFT,
+};
+
+/// Dracula — palette de Zeno Rocha. Le commentaire officiel (6272A4) est
+/// trop sombre pour du texte secondaire : on l'éclaircit ; le rouge aussi.
+pub const DRACULA: Colors = Colors {
+    background: hex(0x21222C),
+    surface: hex(0x282A36),
+    surface_alt: hex(0x252630),
+    border: hex(0x44475A),
+    input_border: hex(0x6272A4),
+    text: hex(0xF8F8F2),
+    muted: hex(0xC8CBDB),
+    accent: hex(0xBD93F9),
+    accent_soft: hex(0x3F3557),
+    accent_text: hex(0xD6BCFB),
+    accent_hover: hex(0xD6BCFB),
+    on_accent: hex(0x282A36),
+    focus: hex(0xBD93F9),
+    danger: hex(0xFF6E6E),
+    danger_soft: hex(0x4A2A33),
+    warning: hex(0xFFB86C),
+    warning_soft: hex(0x4A3A2C),
+    chip: hex(0x44475A),
+    shape: SOFT,
+};
+
+/// Tokyo Night (variante Night) — palette d'Enkia.
+pub const TOKYO_NIGHT: Colors = Colors {
+    background: hex(0x16161E),
+    surface: hex(0x1A1B26),
+    surface_alt: hex(0x181820),
+    border: hex(0x292E42),
+    input_border: hex(0x3B4261),
+    text: hex(0xC0CAF5),
+    muted: hex(0xA9B1D6),
+    accent: hex(0x7AA2F7),
+    accent_soft: hex(0x283350),
+    accent_text: hex(0xA4C0FA),
+    accent_hover: hex(0xA4C0FA),
+    on_accent: hex(0x1A1B26),
+    focus: hex(0x7AA2F7),
+    danger: hex(0xF7768E),
+    danger_soft: hex(0x3F2533),
+    warning: hex(0xFF9E64),
+    warning_soft: hex(0x3F2E27),
+    chip: hex(0x292E42),
+    shape: SOFT,
+};
+
+/// Everforest (sombre, contraste moyen) — palette de Sainnhe Park.
+/// Les fonds rouge et jaune officiels sont assombris pour que le texte
+/// d'alerte posé dessus atteigne 4,5:1.
+pub const EVERFOREST: Colors = Colors {
+    background: hex(0x232A2E),
+    surface: hex(0x2D353B),
+    surface_alt: hex(0x293034),
+    border: hex(0x3D484D),
+    input_border: hex(0x475258),
+    text: hex(0xD3C6AA),
+    muted: hex(0x9DA9A0),
+    accent: hex(0xA7C080),
+    accent_soft: hex(0x425047),
+    accent_text: hex(0xC3D6A3),
+    accent_hover: hex(0xBFD39E),
+    on_accent: hex(0x2D353B),
+    focus: hex(0xA7C080),
+    danger: hex(0xE67E80),
+    danger_soft: hex(0x3D3033),
+    warning: hex(0xE69875),
+    warning_soft: hex(0x3B3630),
+    chip: hex(0x3D484D),
+    shape: SOFT,
+};
+
+/// Gruvbox clair (contraste moyen) — pendant du Gruvbox sombre, même accent
+/// jaune, assombri pour porter un texte clair à 4,5:1.
+pub const GRUVBOX_LIGHT: Colors = Colors {
+    background: hex(0xF2E5BC),
+    surface: hex(0xFBF1C7),
+    surface_alt: hex(0xF7EBC2),
+    border: hex(0xD5C4A1),
+    input_border: hex(0xBDAE93),
+    text: hex(0x3C3836),
+    muted: hex(0x665C54),
+    accent: hex(0x8F5A0E),
+    accent_soft: hex(0xF2DFAE),
+    accent_text: hex(0x7A4B08),
+    accent_hover: hex(0x7A4B08),
+    on_accent: hex(0xFBF1C7),
+    focus: hex(0x8F5A0E),
+    danger: hex(0x9D0006),
+    danger_soft: hex(0xF5D5C3),
+    warning: hex(0xAF3A03),
+    warning_soft: hex(0xF6DDB9),
+    chip: hex(0xEBDBB2),
+    shape: SOFT,
+};
+
+/// Les thèmes disponibles, choisis dans les paramètres. L'ordre est celui
+/// du menu : Clair et Sombre d'abord, puis les familles par ordre
+/// alphabétique, variante claire avant la sombre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeName {
     #[default]
     Clair,
-    Gruvbox,
-    Nord,
+    Sombre,
     CatppuccinLatte,
     CatppuccinMocha,
+    Dracula,
+    Everforest,
+    GruvboxLight,
+    Gruvbox,
+    Kanagawa,
+    Nord,
+    RosePineDawn,
+    RosePineMoon,
+    TokyoNight,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [
+    pub const ALL: [ThemeName; 13] = [
         ThemeName::Clair,
-        ThemeName::Gruvbox,
-        ThemeName::Nord,
+        ThemeName::Sombre,
         ThemeName::CatppuccinLatte,
         ThemeName::CatppuccinMocha,
+        ThemeName::Dracula,
+        ThemeName::Everforest,
+        ThemeName::GruvboxLight,
+        ThemeName::Gruvbox,
+        ThemeName::Kanagawa,
+        ThemeName::Nord,
+        ThemeName::RosePineDawn,
+        ThemeName::RosePineMoon,
+        ThemeName::TokyoNight,
     ];
 
     pub fn colors(self) -> &'static Colors {
         match self {
             ThemeName::Clair => &CLAIR,
-            ThemeName::Gruvbox => &GRUVBOX,
-            ThemeName::Nord => &NORD,
+            ThemeName::Sombre => &SOMBRE,
             ThemeName::CatppuccinLatte => &CATPPUCCIN_LATTE,
             ThemeName::CatppuccinMocha => &CATPPUCCIN_MOCHA,
+            ThemeName::Dracula => &DRACULA,
+            ThemeName::Everforest => &EVERFOREST,
+            ThemeName::GruvboxLight => &GRUVBOX_LIGHT,
+            ThemeName::Gruvbox => &GRUVBOX,
+            ThemeName::Kanagawa => &KANAGAWA,
+            ThemeName::Nord => &NORD,
+            ThemeName::RosePineDawn => &ROSE_PINE_DAWN,
+            ThemeName::RosePineMoon => &ROSE_PINE_MOON,
+            ThemeName::TokyoNight => &TOKYO_NIGHT,
         }
     }
 
-    /// Le code enregistré dans les paramètres (stable, indépendant du libellé).
+    /// Le code enregistré dans les paramètres (stable, indépendant du libellé :
+    /// « gruvbox » s'affiche « Gruvbox sombre » mais garde son code).
     pub fn code(self) -> &'static str {
         match self {
             ThemeName::Clair => "clair",
-            ThemeName::Gruvbox => "gruvbox",
-            ThemeName::Nord => "nord",
+            ThemeName::Sombre => "sombre",
             ThemeName::CatppuccinLatte => "catppuccin-latte",
             ThemeName::CatppuccinMocha => "catppuccin-mocha",
+            ThemeName::Dracula => "dracula",
+            ThemeName::Everforest => "everforest",
+            ThemeName::GruvboxLight => "gruvbox-light",
+            ThemeName::Gruvbox => "gruvbox",
+            ThemeName::Kanagawa => "kanagawa",
+            ThemeName::Nord => "nord",
+            ThemeName::RosePineDawn => "rose-pine-dawn",
+            ThemeName::RosePineMoon => "rose-pine-moon",
+            ThemeName::TokyoNight => "tokyo-night",
         }
     }
 
@@ -299,13 +528,20 @@ impl ThemeName {
     pub fn label(self) -> &'static str {
         match self {
             ThemeName::Clair => "Clair (par défaut)",
-            ThemeName::Gruvbox => "Gruvbox",
-            ThemeName::Nord => "Nord",
+            ThemeName::Sombre => "Sombre",
             ThemeName::CatppuccinLatte => "Catppuccin Latte",
             ThemeName::CatppuccinMocha => "Catppuccin Mocha",
+            ThemeName::Dracula => "Dracula",
+            ThemeName::Everforest => "Everforest",
+            ThemeName::GruvboxLight => "Gruvbox clair",
+            ThemeName::Gruvbox => "Gruvbox sombre",
+            ThemeName::Kanagawa => "Kanagawa",
+            ThemeName::Nord => "Nord",
+            ThemeName::RosePineDawn => "Rosé Pine Dawn",
+            ThemeName::RosePineMoon => "Rosé Pine Moon",
+            ThemeName::TokyoNight => "Tokyo Night",
         }
     }
-
     /// Le thème Iced correspondant, utilisé par les widgets que l'on ne
     /// stylise pas nous-mêmes (barres de défilement, cases à cocher…).
     pub fn iced_theme(self) -> Theme {
@@ -367,7 +603,24 @@ mod tests {
     #[test]
     fn themes_sombres_et_pastilles() {
         let dark: Vec<bool> = ThemeName::ALL.map(|t| t.colors().is_dark()).to_vec();
-        assert_eq!(dark, [false, true, true, false, true]);
+        assert_eq!(
+            dark,
+            [
+                false, // Clair
+                true,  // Sombre
+                false, // Catppuccin Latte
+                true,  // Catppuccin Mocha
+                true,  // Dracula
+                true,  // Everforest
+                false, // Gruvbox clair
+                true,  // Gruvbox sombre
+                true,  // Kanagawa
+                true,  // Nord
+                false, // Rosé Pine Dawn
+                true,  // Rosé Pine Moon
+                true,  // Tokyo Night
+            ]
+        );
         let dots = [
             FlagDot::Red,
             FlagDot::Orange,
@@ -447,8 +700,52 @@ mod tests {
         use ThemeName::*;
         assert_eq!(
             ThemeName::ALL,
-            [Clair, Gruvbox, Nord, CatppuccinLatte, CatppuccinMocha]
+            [
+                Clair,
+                Sombre,
+                CatppuccinLatte,
+                CatppuccinMocha,
+                Dracula,
+                Everforest,
+                GruvboxLight,
+                Gruvbox,
+                Kanagawa,
+                Nord,
+                RosePineDawn,
+                RosePineMoon,
+                TokyoNight,
+            ]
         );
+    }
+
+    #[test]
+    fn libelles_et_codes_uniques() {
+        let labels: std::collections::HashSet<_> =
+            ThemeName::ALL.iter().map(|t| t.label()).collect();
+        let codes: std::collections::HashSet<_> = ThemeName::ALL.iter().map(|t| t.code()).collect();
+        assert_eq!(labels.len(), ThemeName::ALL.len());
+        assert_eq!(codes.len(), ThemeName::ALL.len());
+    }
+
+    /// Les profils enregistrés en « gruvbox » gardent leur thème, désormais
+    /// affiché « Gruvbox sombre », avec les mêmes couleurs.
+    #[test]
+    fn gruvbox_garde_son_code() {
+        let theme = ThemeName::from_code("gruvbox");
+        assert_eq!(theme.label(), "Gruvbox sombre");
+        assert_eq!(theme.colors().background, GRUVBOX.background);
+        assert_eq!(theme.colors().accent, GRUVBOX.accent);
+    }
+
+    /// Sombre est le pendant de Clair : un thème sombre, avec un accent de la
+    /// même famille (sarcelle : le vert domine, puis le bleu, peu de rouge).
+    #[test]
+    fn sombre_est_le_pendant_de_clair() {
+        let (clair, sombre) = (ThemeName::Clair.colors(), ThemeName::Sombre.colors());
+        assert!(!clair.is_dark() && sombre.is_dark());
+        for a in [clair.accent, sombre.accent] {
+            assert!(a.g > a.b && a.b > a.r, "accent sarcelle attendu : {a:?}");
+        }
     }
 
     /// Un profil enregistré avec un thème retiré s'affiche en Clair.
