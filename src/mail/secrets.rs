@@ -5,9 +5,12 @@
 
 use std::fmt;
 
-/// Service sous lequel Osteo range ses mots de passe dans le trousseau.
+/// Service du trousseau pour le mot de passe de la messagerie.
 #[cfg_attr(test, allow(dead_code))]
-const SERVICE: &str = "osteo-smtp";
+pub const MAIL_SERVICE: &str = "osteo-smtp";
+/// Service du trousseau pour la connexion sans saisie (spec 004).
+#[cfg_attr(test, allow(dead_code))]
+pub const LOGIN_SERVICE: &str = "osteo-login";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(test, allow(dead_code))]
@@ -37,17 +40,27 @@ pub trait SecretStore: Send + Sync {
 
 /// Le trousseau du système. (Jamais utilisé par les tests, qui prennent
 /// `MemorySecrets`.)
+/// Le trousseau du système, sous un service donné (`MAIL_SERVICE`,
+/// `LOGIN_SERVICE`) : les deux usages restent séparés.
 #[cfg_attr(test, allow(dead_code))]
-pub struct KeyringStore;
+pub struct KeyringStore {
+    service: &'static str,
+}
 
 #[cfg_attr(test, allow(dead_code))]
-fn entry(key: &str) -> Result<keyring::Entry, SecretError> {
-    keyring::Entry::new(SERVICE, key).map_err(|e| SecretError::Unavailable(e.to_string()))
+impl KeyringStore {
+    pub fn new(service: &'static str) -> Self {
+        Self { service }
+    }
+
+    fn entry(&self, key: &str) -> Result<keyring::Entry, SecretError> {
+        keyring::Entry::new(self.service, key).map_err(|e| SecretError::Unavailable(e.to_string()))
+    }
 }
 
 impl SecretStore for KeyringStore {
     fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
-        match entry(key)?.get_password() {
+        match self.entry(key)?.get_password() {
             Ok(password) => Ok(Some(password)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(SecretError::Unavailable(e.to_string())),
@@ -55,16 +68,33 @@ impl SecretStore for KeyringStore {
     }
 
     fn set(&self, key: &str, password: &str) -> Result<(), SecretError> {
-        entry(key)?
+        self.entry(key)?
             .set_password(password)
             .map_err(|e| SecretError::Unavailable(e.to_string()))
     }
 
     fn delete(&self, key: &str) -> Result<(), SecretError> {
-        match entry(key)?.delete_credential() {
+        match self.entry(key)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(SecretError::Unavailable(e.to_string())),
         }
+    }
+}
+
+/// Un trousseau qui échoue toujours, pour tester le repli (trousseau absent).
+#[cfg(test)]
+pub struct BrokenSecrets;
+
+#[cfg(test)]
+impl SecretStore for BrokenSecrets {
+    fn get(&self, _: &str) -> Result<Option<String>, SecretError> {
+        Err(SecretError::Unavailable("pas de trousseau (test)".into()))
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable("pas de trousseau (test)".into()))
+    }
+    fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable("pas de trousseau (test)".into()))
     }
 }
 

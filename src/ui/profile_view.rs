@@ -34,6 +34,8 @@ pub enum Section {
     Password,
     /// Messagerie d'envoi des factures.
     Mail,
+    /// Connexion sans saisie sur cet ordinateur (spec 004).
+    AutoUnlock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub enum Field {
     MailUsername,
     MailPassword,
     MailSubject,
+    /// Mot de passe Osteo, pour activer la connexion sans saisie.
+    AutoUnlockPassword,
 }
 
 impl Field {
@@ -78,6 +82,7 @@ impl Field {
             | Field::MailUsername
             | Field::MailPassword
             | Field::MailSubject => Section::Mail,
+            Field::AutoUnlockPassword => Section::AutoUnlock,
         }
     }
 
@@ -88,6 +93,7 @@ impl Field {
                 | Field::NewPassword
                 | Field::ConfirmPassword
                 | Field::MailPassword
+                | Field::AutoUnlockPassword
         )
     }
 }
@@ -139,6 +145,8 @@ pub enum ProfileMessage {
     DefaultCabinetPicked(CabinetChoice),
     /// Raccourcis Vim dans les zones de texte (appliqué immédiatement).
     VimKeysToggled(bool),
+    /// Case « Ouvrir Osteo sans mot de passe… » (enregistrée par le bouton).
+    AutoUnlockToggled(bool),
     PickImage(Slot),
     RemoveImage(Slot),
     PreviewInvoice,
@@ -186,6 +194,12 @@ pub struct ProfileForm {
     pub mail_note: Option<(bool, String)>,
     /// Envoi d'essai en cours.
     pub mail_busy: bool,
+    /// Case « Ouvrir Osteo sans mot de passe… » (pas encore enregistrée).
+    pub auto_unlock: bool,
+    /// Le secret est dans le trousseau de cet ordinateur (état enregistré).
+    pub auto_unlock_known: bool,
+    /// Mot de passe Osteo de confirmation, pour activer l'option.
+    auto_unlock_password: String,
 }
 
 impl ProfileForm {
@@ -212,6 +226,9 @@ impl ProfileForm {
             mail_password_known: false,
             mail_note: None,
             mail_busy: false,
+            auto_unlock: false,
+            auto_unlock_known: false,
+            auto_unlock_password: String::new(),
             draft: p.clone(),
             dirty: HashSet::new(),
             error: None,
@@ -226,6 +243,20 @@ impl ProfileForm {
         self.mail_password.clear();
         self.mail_body = text_editor::Content::with_text(&p.profile.mail.body_template);
         self.dirty.remove(&Section::Mail);
+    }
+
+    /// L'état enregistré de la connexion sans saisie (à l'ouverture du
+    /// profil, ou après un enregistrement).
+    pub fn set_auto_unlock_known(&mut self, known: bool) {
+        self.auto_unlock_known = known;
+        self.auto_unlock = known;
+        self.auto_unlock_password.clear();
+        self.dirty.remove(&Section::AutoUnlock);
+    }
+
+    /// Le mot de passe de confirmation, vidé du formulaire.
+    pub fn take_auto_unlock_password(&mut self) -> String {
+        std::mem::take(&mut self.auto_unlock_password)
     }
 
     /// Le mot de passe saisi, vidé du formulaire (il part au trousseau).
@@ -268,6 +299,7 @@ impl ProfileForm {
             Field::MailUsername => &mut p.profile.mail.username,
             Field::MailPassword => &mut self.mail_password,
             Field::MailSubject => &mut p.profile.mail.subject_template,
+            Field::AutoUnlockPassword => &mut self.auto_unlock_password,
         }
     }
 
@@ -292,6 +324,7 @@ impl ProfileForm {
             Field::MailUsername => &p.profile.mail.username,
             Field::MailPassword => &self.mail_password,
             Field::MailSubject => &p.profile.mail.subject_template,
+            Field::AutoUnlockPassword => &self.auto_unlock_password,
         }
     }
 
@@ -374,6 +407,17 @@ impl ProfileForm {
                     }
                 }
                 Section::Rates
+            }
+            ProfileMessage::AutoUnlockToggled(on) => {
+                self.auto_unlock = on;
+                if on == self.auto_unlock_known {
+                    // Retour à l'état enregistré : rien à enregistrer.
+                    self.auto_unlock_password.clear();
+                    self.dirty.remove(&Section::AutoUnlock);
+                    self.error = None;
+                    return;
+                }
+                Section::AutoUnlock
             }
             ProfileMessage::SetDefaultRate(index) => {
                 if index < self.rates.len() {
@@ -469,7 +513,7 @@ impl ProfileForm {
                     .filter(|n: &i64| *n >= 1)
                     .ok_or("Le numéro de reprise doit être un entier supérieur ou égal à 1.")?;
             }
-            Section::Password => {} // traité par `password_change`
+            Section::Password | Section::AutoUnlock => {} // traités par l'application
             Section::Mail => {
                 let m = &d.profile.mail;
                 if !mail::is_valid_address(&m.from_address) {
@@ -658,6 +702,33 @@ pub fn view<'a>(
         )
     };
 
+    // Connexion sans saisie sur cet ordinateur (spec 004).
+    let auto_unlock_card = {
+        let mut fields = column![
+            checkbox(form.auto_unlock)
+                .label("Ouvrir Osteo sans mot de passe quand ma session est ouverte")
+                .on_toggle(ProfileMessage::AutoUnlockToggled),
+            text("Votre mot de passe est gardé dans le trousseau de cet ordinateur, jamais dans Osteo ni dans ses sauvegardes.")
+                .size(12)
+                .color(c.muted),
+        ]
+        .spacing(10);
+        if form.auto_unlock && !form.auto_unlock_known {
+            fields = fields.push(input(
+                Field::AutoUnlockPassword,
+                "Votre mot de passe Osteo",
+                "pour confirmer",
+            ));
+        }
+        card(
+            c,
+            form,
+            Some(Section::AutoUnlock),
+            "Connexion sur cet ordinateur",
+            fields,
+        )
+    };
+
     let selected = status
         .cabinets
         .iter()
@@ -730,6 +801,7 @@ pub fn view<'a>(
                 mail_card(c, form, &status.vim),
                 preferences,
                 password_card,
+                auto_unlock_card,
             ]
             .spacing(20)
             .max_width(super::layout::FORM_MAX),

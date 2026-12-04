@@ -198,6 +198,9 @@ pub struct LoginForm {
     pub confirm: String,
     pub cabinet: Option<i64>,
     pub error: Option<String>,
+    /// Une information, pas une erreur : « Déverrouillage automatique
+    /// impossible : … ». Effacée à la première saisie.
+    pub notice: Option<String>,
 }
 
 impl LoginForm {
@@ -236,6 +239,29 @@ pub fn cabinet_choices(cabinets: &[Cabinet]) -> Vec<CabinetChoice> {
         })
         .collect()
 }
+
+/// « Ouverture… » : le trousseau est lu au démarrage (connexion sans
+/// saisie). Le praticien peut ne pas attendre et taper son mot de passe.
+pub fn unlocking_view<'a, M: Clone + 'a>(c: &'static Colors, skip: M) -> Element<'a, M> {
+    container(
+        column![
+            text("Osteo").size(26).font(BOLD).color(c.text),
+            text("Ouverture…").color(c.muted),
+            button(text("Saisir mon mot de passe").size(13))
+                .padding([6, 12])
+                .style(style::secondary_button(c))
+                .on_press(skip),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center),
+    )
+    .center(Length::Fill)
+    .into()
+}
+
+/// Le premier champ de mot de passe de l'écran de connexion : il a le
+/// focus à l'ouverture, après « Verrouiller » et au choix d'un praticien.
+pub const LOGIN_PASSWORD_ID: &str = "connexion-mot-de-passe";
 
 pub fn login_view<'a>(
     c: &'static Colors,
@@ -291,11 +317,10 @@ pub fn login_view<'a>(
             };
         let mut credentials = column![].spacing(10);
         if p.has_password {
-            credentials = credentials.push(password(
-                "Mot de passe",
-                &form.password,
-                AuthMessage::LoginPassword,
-            ));
+            credentials = credentials.push(
+                password("Mot de passe", &form.password, AuthMessage::LoginPassword)
+                    .id(LOGIN_PASSWORD_ID),
+            );
         } else {
             // Praticien repris d'une ancienne version : il choisit son mot de passe.
             credentials = credentials
@@ -304,11 +329,14 @@ pub fn login_view<'a>(
                         .size(13)
                         .color(c.text),
                 )
-                .push(password(
-                    "Nouveau mot de passe",
-                    &form.password,
-                    AuthMessage::LoginPassword,
-                ))
+                .push(
+                    password(
+                        "Nouveau mot de passe",
+                        &form.password,
+                        AuthMessage::LoginPassword,
+                    )
+                    .id(LOGIN_PASSWORD_ID),
+                )
                 .push(password(
                     "Confirmation",
                     &form.confirm,
@@ -336,6 +364,9 @@ pub fn login_view<'a>(
         );
         if let Some(error) = &form.error {
             credentials = credentials.push(text(error.as_str()).color(c.danger));
+        }
+        if let Some(notice) = &form.notice {
+            credentials = credentials.push(text(notice.as_str()).size(13).color(c.muted));
         }
         credentials = credentials.push(
             button(text("Se connecter").font(SEMIBOLD))

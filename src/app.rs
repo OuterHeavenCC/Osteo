@@ -134,6 +134,12 @@ pub enum Message {
     PatientSelected(i64),
     /// « ‹ Patients » : revenir à la recherche de patients.
     ShowPatientList,
+    /// Le trousseau a été lu au démarrage pour ce praticien (connexion sans
+    /// saisie, spec 004).
+    AutoUnlockRead(i64, Result<Option<String>, mail::secrets::SecretError>),
+    /// « Saisir mon mot de passe » pendant l'ouverture : on n'attend pas le
+    /// trousseau.
+    SkipAutoUnlock,
     /// Ctrl K, de n'importe où : la recherche de patients.
     OpenPatientSearch,
     /// ↑ / ↓ dans la recherche : la ligne mise en avant monte ou descend.
@@ -361,6 +367,13 @@ pub struct Osteo {
     /// en test (aucun réseau, aucun trousseau réel).
     mailer: Arc<dyn Mailer>,
     secrets: Arc<dyn SecretStore>,
+    /// Le trousseau de la connexion sans saisie (spec 004).
+    login_secrets: Arc<dyn SecretStore>,
+    /// Le préfixe des clés de ce trousseau : le chemin absolu de la base.
+    db_key: String,
+    /// Le trousseau est en cours de lecture au démarrage : « Ouverture… »
+    /// s'affiche à la place de l'écran de connexion.
+    unlocking: bool,
     /// En test, l'envoi se fait tout de suite au lieu d'un fil à part.
     mail_inline: bool,
     #[cfg(test)]
@@ -413,7 +426,7 @@ impl Osteo {
         let db = Db::open_default().unwrap_or_else(|e| {
             panic!("Impossible d'ouvrir la base {:?} : {e}", db::default_path())
         });
-        let app = Self::with_db(
+        let mut app = Self::with_db(
             db,
             Dirs {
                 invoices: pdf::default_dir(),
@@ -422,6 +435,17 @@ impl Osteo {
                 window_state: window_state::path_next_to(&db::default_path()),
             },
         );
+        // Le curseur d'emblée dans le mot de passe : on se connecte au clavier.
+        // Et, en arrière-plan, la lecture du trousseau (connexion sans saisie).
+        let unlock = app.auto_unlock_task();
+        app.unlocking = matches!(
+            &app.screen,
+            Screen::Login(LoginForm {
+                selected: Some(_),
+                ..
+            })
+        );
+        let app_focus = Task::batch([app.focus_login(), unlock]);
         // `then` enchaîne une tâche qui dépend du résultat de la première.
         let check_screen = iced::window::latest().then(|id| match id {
             Some(id) => {
@@ -429,7 +453,7 @@ impl Osteo {
             }
             None => Task::none(),
         });
-        (app, check_screen)
+        (app, Task::batch([check_screen, app_focus]))
     }
 
     /// Construit l'application sur une base donnée (une base en mémoire
@@ -445,10 +469,30 @@ impl Osteo {
             Arc::new(mail::secrets::MemorySecrets::default()),
             true,
         );
+        // La connexion sans saisie : un trousseau à part, et des clés propres
+        // à la base (une base d'essai n'a jamais celles de la vraie).
+        #[cfg(test)]
+        let (login_secrets, db_key): (Arc<dyn SecretStore>, String) = (
+            Arc::new(mail::secrets::MemorySecrets::default()),
+            "memoire".into(),
+        );
+        #[cfg(not(test))]
+        let (login_secrets, db_key): (Arc<dyn SecretStore>, String) = {
+            let path = db::default_path();
+            let path = std::path::absolute(&path).unwrap_or(path);
+            (
+                Arc::new(mail::secrets::KeyringStore::new(
+                    mail::secrets::LOGIN_SERVICE,
+                )),
+                path.display().to_string(),
+            )
+        };
         #[cfg(not(test))]
         let (mailer, secrets, mail_inline): (Arc<dyn Mailer>, Arc<dyn SecretStore>, bool) = (
             Arc::new(mail::SmtpMailer),
-            Arc::new(mail::secrets::KeyringStore),
+            Arc::new(mail::secrets::KeyringStore::new(
+                mail::secrets::MAIL_SERVICE,
+            )),
             false,
         );
         let mut app = Self {
@@ -506,6 +550,9 @@ impl Osteo {
             import: None,
             mailer,
             secrets,
+            login_secrets,
+            db_key,
+            unlocking: false,
             mail_inline,
             #[cfg(test)]
             fake_mailer,
@@ -567,10 +614,19 @@ impl Osteo {
             return Task::none();
         }
         match message {
-            Message::Auth(message) => self.update_auth(message),
+            Message::Auth(message) => {
+                let select = matches!(message, AuthMessage::LoginSelect(_));
+                self.update_auth(message);
+                if select {
+                    return self.focus_login();
+                }
+            }
             Message::ToggleUserMenu => self.user_menu_open = !self.user_menu_open,
             Message::SwitchCabinet(id) => self.switch_cabinet(id),
-            Message::Lock => self.lock(),
+            Message::Lock => {
+                self.lock();
+                return self.focus_login();
+            }
 
             Message::Navigate(page) => {
                 self.save_editor();
@@ -601,6 +657,12 @@ impl Osteo {
                     let mut form = ProfileForm::new(&session.practitioner);
                     form.mail_password_known =
                         self.mail_password_known(&session.practitioner.profile.mail);
+                    if let Some(id) = session.practitioner.id {
+                        form.set_auto_unlock_known(matches!(
+                            self.login_secrets.get(&self.login_key(id)),
+                            Ok(Some(_))
+                        ));
+                    }
                     self.profile_form = Some(form);
                 }
                 if page == Page::Dashboard {
@@ -652,6 +714,11 @@ impl Osteo {
                     ),
                     self.focus_search(),
                 ]);
+            }
+            Message::AutoUnlockRead(id, read) => return self.auto_unlock(id, read),
+            Message::SkipAutoUnlock => {
+                self.unlocking = false;
+                return self.focus_login();
             }
             Message::OpenPatientSearch => {
                 // Avant la connexion, rien à chercher.
@@ -1245,6 +1312,86 @@ impl Osteo {
         }
     }
 
+    /// Lit, sans figer la fenêtre, le secret du praticien présélectionné.
+    /// Seulement au démarrage : « Verrouiller » ne la relance jamais.
+    fn auto_unlock_task(&self) -> Task<Message> {
+        let Screen::Login(LoginForm {
+            selected: Some(id), ..
+        }) = &self.screen
+        else {
+            return Task::none();
+        };
+        let (id, key, store) = (*id, self.login_key(*id), self.login_secrets.clone());
+        Task::perform(async move { store.get(&key) }, move |read| {
+            Message::AutoUnlockRead(id, read)
+        })
+    }
+
+    /// Le secret lu au démarrage : connexion directe s'il est valide et que
+    /// le praticien n'a rien commencé à taper entre-temps.
+    fn auto_unlock(
+        &mut self,
+        id: i64,
+        read: Result<Option<String>, mail::secrets::SecretError>,
+    ) -> Task<Message> {
+        // Seulement si l'on attend encore cette lecture (pas « Saisir mon mot
+        // de passe » entre-temps) ; dans tous les autres cas, l'écran de
+        // connexion revient, curseur dans le mot de passe.
+        let waited = std::mem::take(&mut self.unlocking);
+        let still_waiting = waited
+            && matches!(
+                &self.screen,
+                Screen::Login(form) if form.selected == Some(id) && form.password.is_empty()
+            );
+        if !still_waiting {
+            return Task::none();
+        }
+        let active = self
+            .practitioners
+            .iter()
+            .any(|p| p.id == Some(id) && p.is_active() && p.has_password);
+        let notice = match read {
+            Ok(None) => return self.focus_login(),
+            Err(_) => {
+                "Déverrouillage automatique impossible : le trousseau de l'ordinateur n'est pas disponible."
+            }
+            Ok(Some(_)) if !active => {
+                let _ = self.login_secrets.delete(&self.login_key(id));
+                return self.focus_login();
+            }
+            Ok(Some(password)) => match self.db.check_password(id, &password) {
+                Ok(true) => {
+                    let cabinet = self.default_cabinet_for(id);
+                    self.reload_people();
+                    self.start_session(id, cabinet);
+                    return Task::none();
+                }
+                Ok(false) => {
+                    // Mot de passe changé depuis (ailleurs) : on oublie le secret.
+                    let _ = self.login_secrets.delete(&self.login_key(id));
+                    "Déverrouillage automatique impossible : le mot de passe a changé depuis. Réactivez-le dans votre profil."
+                }
+                Err(_) => {
+                    "Déverrouillage automatique impossible : vérification du mot de passe en échec."
+                }
+            },
+        };
+        if let Screen::Login(form) = &mut self.screen {
+            form.notice = Some(notice.into());
+        }
+        self.focus_login()
+    }
+
+    /// Le curseur dans le champ mot de passe de l'écran de connexion.
+    fn focus_login(&self) -> Task<Message> {
+        iced::widget::operation::focus(ui::auth::LOGIN_PASSWORD_ID)
+    }
+
+    /// La clé du trousseau de connexion d'un praticien, dans cette base.
+    fn login_key(&self, practitioner_id: i64) -> String {
+        format!("{}#{practitioner_id}", self.db_key)
+    }
+
     /// Affiche l'écran de connexion (ou de premier démarrage s'il n'y a
     /// encore aucun praticien), en présélectionnant le dernier connecté.
     fn show_login(&mut self) {
@@ -1300,7 +1447,10 @@ impl Osteo {
                 }
                 self.screen = Screen::Login(LoginForm::new(Some(id), cabinet));
             }
-            (Screen::Login(form), AuthMessage::LoginPassword(value)) => form.password = value,
+            (Screen::Login(form), AuthMessage::LoginPassword(value)) => {
+                form.password = value;
+                form.notice = None;
+            }
             (Screen::Login(form), AuthMessage::LoginConfirm(value)) => form.confirm = value,
             (Screen::Login(form), AuthMessage::LoginCabinet(choice)) => {
                 form.cabinet = Some(choice.id)
@@ -2138,6 +2288,8 @@ impl Osteo {
         let now = Local::now().naive_local();
         let notice = match target {
             Ok(id) => self.db.retire_practitioner(id, me, now).map(|()| {
+                // Plus de connexion sans saisie pour lui sur cet ordinateur.
+                let _ = self.login_secrets.delete(&self.login_key(id));
                 let name = self
                     .practitioner_names
                     .get(&id)
@@ -3061,6 +3213,7 @@ impl Osteo {
         match message {
             ProfileMessage::Save(Section::Password) => self.change_password(),
             ProfileMessage::Save(Section::Mail) => self.save_mail(),
+            ProfileMessage::Save(Section::AutoUnlock) => self.save_auto_unlock(),
             ProfileMessage::MailTest => return self.test_mail(),
             ProfileMessage::MailForget => self.forget_mail(),
             ProfileMessage::Save(section) => self.save_profile(section),
@@ -3152,6 +3305,44 @@ impl Osteo {
         }
     }
 
+    /// Carte « Connexion sur cet ordinateur » : range le mot de passe dans
+    /// le trousseau (après l'avoir vérifié), ou l'en retire.
+    fn save_auto_unlock(&mut self) {
+        let Some(id) = self.practitioner().and_then(|p| p.id) else {
+            return;
+        };
+        let key = self.login_key(id);
+        let Some(form) = &mut self.profile_form else {
+            return;
+        };
+        let password = form.take_auto_unlock_password();
+        if !form.auto_unlock {
+            match self.login_secrets.delete(&key) {
+                Ok(()) => {
+                    form.set_auto_unlock_known(false);
+                    form.mark_saved(Section::AutoUnlock);
+                }
+                Err(e) => {
+                    form.mark_failed(Section::AutoUnlock, format!("Trousseau indisponible : {e}"))
+                }
+            }
+            return;
+        }
+        if !self.db.check_password(id, &password).unwrap_or(false) {
+            form.mark_failed(Section::AutoUnlock, "Mot de passe incorrect.".into());
+            return;
+        }
+        match self.login_secrets.set(&key, &password) {
+            Ok(()) => {
+                form.set_auto_unlock_known(true);
+                form.mark_saved(Section::AutoUnlock);
+            }
+            Err(e) => {
+                form.mark_failed(Section::AutoUnlock, format!("Trousseau indisponible : {e}"))
+            }
+        }
+    }
+
     fn change_password(&mut self) {
         let Some(practitioner) = self.practitioner().cloned() else {
             return;
@@ -3174,6 +3365,15 @@ impl Osteo {
                 form.mark_saved(Section::Password);
                 if let Some(session) = &mut self.session {
                     session.practitioner.has_password = true;
+                }
+                // Connexion sans saisie active : le secret suit le mot de passe.
+                let key = self.login_key(id);
+                if matches!(self.login_secrets.get(&key), Ok(Some(_)))
+                    && let Err(e) = self.login_secrets.set(&key, &new)
+                {
+                    self.notify_error(format!(
+                        "Mot de passe changé, mais le trousseau n'a pas pu être mis à jour : {e}"
+                    ));
                 }
             }
             Err(e) => form.mark_failed(
@@ -4062,6 +4262,9 @@ impl Osteo {
 
         let screen: Element<'_, Message> = match &self.screen {
             Screen::Setup(form) => ui::auth::setup_view(colors, form).map(Message::Auth),
+            Screen::Login(_) if self.unlocking => {
+                ui::auth::unlocking_view(colors, Message::SkipAutoUnlock)
+            }
             Screen::Login(form) => {
                 ui::auth::login_view(colors, form, &self.practitioners, &self.cabinets)
                     .map(Message::Auth)
@@ -8043,6 +8246,29 @@ mod tests {
             );
         }
 
+        /// Retirer un praticien oublie son secret de connexion sans saisie,
+        /// et un secret restant ne connecte pas un praticien retiré.
+        #[test]
+        fn retrait_oublie_la_connexion_sans_saisie() {
+            let (mut app, me, colleague) = colleague_with_invoice();
+            let key = app.login_key(colleague);
+            app.login_secrets.set(&key, "secret-de-test").unwrap();
+            retire(&mut app, colleague);
+            assert_eq!(app.login_secrets.get(&key), Ok(None));
+
+            // Un secret laissé là (autre poste…) ne sert à rien.
+            app.login_secrets.set(&key, "secret-de-test").unwrap();
+            let _ = app.update(Message::Lock);
+            if let Screen::Login(form) = &mut app.screen {
+                form.selected = Some(colleague);
+            }
+            let read = app.login_secrets.get(&key);
+            let _ = app.update(Message::AutoUnlockRead(colleague, read));
+            assert!(matches!(app.screen, Screen::Login(_)));
+            assert_ne!(app.practitioner_id(), Some(colleague));
+            let _ = me;
+        }
+
         #[test]
         fn retirer_un_praticien() {
             let (mut app, me, colleague) = colleague_with_invoice();
@@ -8820,6 +9046,181 @@ mod tests {
         let _ = app.update(Message::ToggleUserMenu);
         let _ = app.update(Message::Navigate(Page::Profile));
         assert!(!app.user_block().menu_open);
+    }
+
+    // ───── Spec 004 : connexion sans friction ─────
+
+    /// Ce que ferait le démarrage : lire le trousseau pour le praticien
+    /// présélectionné, puis traiter la lecture.
+    fn startup_unlock(app: &mut Osteo, id: i64) {
+        app.unlocking = true;
+        let read = app.login_secrets.get(&app.login_key(id));
+        let _ = app.update(Message::AutoUnlockRead(id, read));
+    }
+
+    /// Verrouille et renvoie l'identifiant du praticien connecté.
+    fn locked(app: &mut Osteo) -> i64 {
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        me
+    }
+
+    fn login_notice(app: &Osteo) -> Option<String> {
+        match &app.screen {
+            Screen::Login(form) => form.notice.clone(),
+            _ => None,
+        }
+    }
+
+    /// Active l'option dans le profil, avec ce mot de passe.
+    fn enable_auto_unlock(app: &mut Osteo, password: &str) {
+        let _ = app.update(Message::Navigate(Page::Profile));
+        let _ = app.update(Message::Profile(ProfileMessage::AutoUnlockToggled(true)));
+        let _ = app.update(Message::Profile(ProfileMessage::Changed(
+            ProfileField::AutoUnlockPassword,
+            password.into(),
+        )));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::AutoUnlock)));
+    }
+
+    /// US1 : après « Verrouiller », l'écran de connexion garde le praticien
+    /// présélectionné (le focus y est donné par la tâche renvoyée).
+    #[test]
+    fn connexion_verrouiller_garde_le_praticien() {
+        let mut app = app();
+        let me = locked(&mut app);
+        assert!(matches!(&app.screen, Screen::Login(f) if f.selected == Some(me)));
+    }
+
+    #[test]
+    fn connexion_sans_saisie_secret_valide() {
+        let mut app = app();
+        enable_auto_unlock(&mut app, PASSWORD);
+        let me = locked(&mut app);
+        assert!(matches!(
+            app.login_secrets.get(&app.login_key(me)),
+            Ok(Some(_))
+        ));
+        startup_unlock(&mut app, me);
+        assert!(matches!(app.screen, Screen::Main), "connecté sans saisie");
+        assert_eq!(app.practitioner_id(), Some(me));
+        assert_eq!(app.page, Page::Dashboard);
+    }
+
+    /// Pendant la lecture, « Ouverture… » ; « Saisir mon mot de passe »
+    /// n'attend pas, et la lecture arrivée ensuite ne connecte pas.
+    #[test]
+    fn connexion_sans_saisie_ouverture_puis_saisie() {
+        let mut app = app();
+        enable_auto_unlock(&mut app, PASSWORD);
+        let me = locked(&mut app);
+        app.unlocking = true;
+        let _ = app.update(Message::SkipAutoUnlock);
+        assert!(!app.unlocking);
+        let read = app.login_secrets.get(&app.login_key(me));
+        let _ = app.update(Message::AutoUnlockRead(me, read));
+        assert!(matches!(app.screen, Screen::Login(_)), "pas de connexion");
+    }
+
+    #[test]
+    fn connexion_sans_saisie_pas_de_secret() {
+        let mut app = app();
+        let me = locked(&mut app);
+        startup_unlock(&mut app, me);
+        assert!(matches!(app.screen, Screen::Login(_)));
+        assert_eq!(login_notice(&app), None, "aucun message sans option");
+    }
+
+    #[test]
+    fn connexion_sans_saisie_secret_perime() {
+        let mut app = app();
+        let me = locked(&mut app);
+        let key = app.login_key(me);
+        app.login_secrets.set(&key, "ancien-mot-de-passe").unwrap();
+        startup_unlock(&mut app, me);
+        assert!(matches!(app.screen, Screen::Login(_)));
+        assert!(login_notice(&app).unwrap().contains("a changé"));
+        assert_eq!(app.login_secrets.get(&key), Ok(None), "secret oublié");
+        // Le message s'efface à la première saisie.
+        let _ = app.update(Message::Auth(AuthMessage::LoginPassword("x".into())));
+        assert_eq!(login_notice(&app), None);
+    }
+
+    #[test]
+    fn connexion_sans_saisie_trousseau_indisponible() {
+        let mut app = app();
+        let me = locked(&mut app);
+        app.login_secrets = Arc::new(crate::mail::secrets::BrokenSecrets);
+        startup_unlock(&mut app, me);
+        assert!(matches!(app.screen, Screen::Login(_)));
+        assert!(login_notice(&app).unwrap().contains("trousseau"));
+    }
+
+    /// Le praticien a commencé à taper, ou en a choisi un autre : la lecture
+    /// arrivée ensuite ne le connecte pas.
+    #[test]
+    fn connexion_sans_saisie_pas_si_on_tape_deja() {
+        let mut app = app();
+        enable_auto_unlock(&mut app, PASSWORD);
+        let me = locked(&mut app);
+        let _ = app.update(Message::Auth(AuthMessage::LoginPassword("mot".into())));
+        startup_unlock(&mut app, me);
+        assert!(matches!(app.screen, Screen::Login(_)));
+    }
+
+    /// « Verrouiller » ne relit jamais le trousseau (FR-008) : seul le
+    /// démarrage le fait.
+    #[test]
+    fn connexion_sans_saisie_jamais_apres_verrouiller() {
+        let mut app = app();
+        enable_auto_unlock(&mut app, PASSWORD);
+        let _ = app.update(Message::Lock);
+        assert!(
+            matches!(app.screen, Screen::Login(_)),
+            "reste sur l'écran de connexion"
+        );
+    }
+
+    #[test]
+    fn connexion_sans_saisie_profil() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        let key = app.login_key(me);
+        // Mauvais mot de passe : rien n'est rangé.
+        enable_auto_unlock(&mut app, "pas-le-bon");
+        assert_eq!(app.login_secrets.get(&key), Ok(None));
+        // Le bon : rangé.
+        enable_auto_unlock(&mut app, PASSWORD);
+        assert_eq!(app.login_secrets.get(&key), Ok(Some(PASSWORD.into())));
+        assert!(app.profile_form.as_ref().unwrap().auto_unlock_known);
+        // Changer de mot de passe : le secret suit.
+        let new = "un-autre-mot-de-passe";
+        for (field, value) in [
+            (ProfileField::CurrentPassword, PASSWORD),
+            (ProfileField::NewPassword, new),
+            (ProfileField::ConfirmPassword, new),
+        ] {
+            let _ = app.update(Message::Profile(ProfileMessage::Changed(
+                field,
+                value.into(),
+            )));
+        }
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::Password)));
+        assert_eq!(app.login_secrets.get(&key), Ok(Some(new.into())));
+        // Désactiver : supprimé.
+        let _ = app.update(Message::Profile(ProfileMessage::AutoUnlockToggled(false)));
+        let _ = app.update(Message::Profile(ProfileMessage::Save(Section::AutoUnlock)));
+        assert_eq!(app.login_secrets.get(&key), Ok(None));
+    }
+
+    /// Les clés distinguent les praticiens et les bases (FR-010).
+    #[test]
+    fn connexion_sans_saisie_cles_distinctes() {
+        let mut app = app();
+        assert_ne!(app.login_key(1), app.login_key(2));
+        let first = app.login_key(1);
+        app.db_key = "/tmp/essai.db".into();
+        assert_ne!(app.login_key(1), first);
     }
 
     /// Spec 003, US2 : relire une ancienne séance puis revenir à celle en
