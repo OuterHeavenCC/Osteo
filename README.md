@@ -49,7 +49,7 @@ Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 
 ## Installation
 
-Des archives prêtes à l'emploi (Linux, Windows, macOS) sont publiées sur la page [Releases](https://github.com/OuterHeavenCC/Osteo/releases) du dépôt. Sinon, on peut compiler le programme.
+Des archives prêtes à l'emploi (Linux, Windows, macOS) sont publiées sur la page [Releases](https://github.com/OxFFOOOO/Osteo/releases) du dépôt. Sinon, on peut compiler le programme.
 
 ### Prérequis
 
@@ -62,7 +62,7 @@ SQLite est compilé avec le programme : aucune bibliothèque système n'est néc
 ### Compiler et lancer
 
 ```sh
-git clone https://github.com/OuterHeavenCC/Osteo.git
+git clone https://github.com/OxFFOOOO/Osteo.git
 cd Osteo
 cargo run --release
 ```
