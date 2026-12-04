@@ -71,6 +71,8 @@ pub enum EditorMessage {
     PsyFlag(&'static str, bool),
     /// Bascule « Rien de notable » pour une couleur.
     PsyNothing(FlagColor),
+    /// Bascule « Rien de notable » pour la liste rouge générale.
+    RedNothing,
     /// Déplie ou replie un groupe de la carte (code de couleur ou
     /// « rouge »). Affichage seulement, jamais enregistré.
     PsyGroup(&'static str),
@@ -192,24 +194,27 @@ impl ConsultationEditor {
         self.contents[field as usize].text()
     }
 
-    /// Le groupe `key` de la carte « Drapeaux » est-il déplié ? Par défaut :
-    /// le rouge l'est sans modèle à drapeaux ; une couleur l'est si un signe
-    /// est coché ou si elle n'a pas été examinée (sauf l'orange, plus rare).
+    /// Le groupe `key` de la carte « Drapeaux » est-il déplié ? Tous sont
+    /// repliés par défaut ; on déplie d'un clic celui qu'on veut remplir.
     pub fn group_open(&self, key: &str) -> bool {
-        if let Some(open) = self.groups_open.get(key) {
-            return *open;
+        self.groups_open.get(key).copied().unwrap_or(false)
+    }
+
+    /// Le rouge est-il examiné ? Par le panneau du modèle (toutes les
+    /// réponses données) s'il y en a un, sinon par la liste générale.
+    pub fn red_examined(&self) -> bool {
+        match self.applied_template().filter(|t| !t.flags.is_empty()) {
+            Some(t) => !matches!(
+                template::verdict(&t.flags, &t.answers),
+                template::Verdict::Pending(_)
+            ),
+            None => self.consultation.flags.red_state() != flags::ColorState::Unexamined,
         }
-        if key == "rouge" {
-            return !self.has_red_flags_panel();
-        }
-        let Some(color) = FlagColor::ALL.into_iter().find(|c| c.code() == key) else {
-            return false;
-        };
-        match self.consultation.flags.state(color) {
-            flags::ColorState::Checked(_) => true,
-            flags::ColorState::Nothing => false,
-            flags::ColorState::Unexamined => color != FlagColor::Orange,
-        }
+    }
+
+    /// Les couleurs examinées, rouge compris (0 à 5).
+    pub fn colors_examined(&self) -> usize {
+        self.consultation.flags.examined() + usize::from(self.red_examined())
     }
 
     /// Un modèle à drapeaux rouges est appliqué (son panneau remplace la
@@ -421,6 +426,11 @@ impl ConsultationEditor {
                 self.consultation.flags.set_nothing(color, on);
                 self.dirty = true;
             }
+            EditorMessage::RedNothing if !closed => {
+                let on = self.consultation.flags.red_state() != flags::ColorState::Nothing;
+                self.consultation.flags.set_red_nothing(on);
+                self.dirty = true;
+            }
             EditorMessage::PsyGroup(key) => {
                 let open = self.group_open(key);
                 self.groups_open.insert(key, !open);
@@ -449,6 +459,7 @@ impl ConsultationEditor {
             | EditorMessage::LogFlags
             | EditorMessage::PsyFlag(..)
             | EditorMessage::PsyNothing(_)
+            | EditorMessage::RedNothing
             | EditorMessage::LogPsyFlags
             | EditorMessage::OpenQuestionnaire(_)
             | EditorMessage::LogQuestionnaires => {}
@@ -472,11 +483,13 @@ pub fn view<'a>(
     deletable: bool,
     closing: bool,
     fields: FieldsMode,
-    max_width: f32,
     vim: &VimView,
     suggestions: Vec<Suggestion>,
     side_panel: bool,
-) -> Element<'a, EditorMessage> {
+) -> (
+    Element<'a, EditorMessage>,
+    Option<Element<'a, EditorMessage>>,
+) {
     let consultation = &editor.consultation;
     let closed = editor.read_only();
 
@@ -586,23 +599,21 @@ pub fn view<'a>(
         super::questionnaires_card::view(c, editor, closed),
     ]
     .spacing(16);
-    let main: Element<'a, EditorMessage> = if side_panel {
-        row![
-            body.width(Length::Fill),
-            cards.width(Length::Fixed(layout::SIDE_PANEL)),
-        ]
-        .spacing(layout::SIDE_PANEL_SPACING)
-        .into()
+    // À droite : les cartes sont posées à côté de la consultation, hors de
+    // son cadre (maquette A2) ; dessous : dans son cadre, sous les champs.
+    let (body, aside) = if side_panel {
+        (body, Some(cards.width(Length::Fixed(layout::SIDE_PANEL))))
     } else {
-        body.push(cards).into()
+        (body.push(cards), None)
     };
-
-    container(column![top, main, footer(c, editor, deletable, closing)].spacing(22))
-        .padding([20, 22])
-        .width(Length::Fill)
-        .max_width(max_width)
-        .style(style::card(c))
-        .into()
+    let consultation =
+        container(column![top, body, footer(c, editor, deletable, closing)].spacing(22))
+            .padding([20, 22])
+            .width(Length::Fill)
+            .style(style::card(c));
+    // Les deux parties sont rendues séparément : le dossier glisse la
+    // facturation sous la consultation, dans sa colonne (pas sous les cartes).
+    (consultation.into(), aside.map(Element::from))
 }
 
 /// Sous le motif : les modèles proposés, ou le modèle déjà appliqué.

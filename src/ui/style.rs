@@ -72,6 +72,17 @@ pub fn card(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Une touche de clavier dans un libellé (« Ctrl K ») : petit cadre, sans fond.
+pub fn keycap(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        border: Border::default()
+            .rounded(c.shape.radius_small)
+            .width(1.0)
+            .color(c.border),
+        ..Default::default()
+    }
+}
+
 /// Bulle d'aide (libellé d'une icône du menu réduit).
 pub fn tooltip(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {

@@ -6,7 +6,7 @@ use iced::widget::{Column, Row, button, checkbox, column, container, row, space,
 use iced::{Alignment, Element, Length};
 
 use super::consultation_editor::{ConsultationEditor, EditorMessage};
-use super::style;
+use super::{hline, style};
 use crate::model::flags::{ColorState, FlagColor, RED_HINT, RED_SIGNS};
 use crate::model::questionnaire::by_code;
 use crate::theme::{Colors, FlagDot, SEMIBOLD};
@@ -40,9 +40,12 @@ pub fn view<'a>(
     let header = row![
         text("Drapeaux").font(SEMIBOLD).color(c.text),
         space::horizontal(),
-        text(format!("{} / 4 couleurs examinées", review.examined()))
-            .size(12)
-            .color(c.muted),
+        text(format!(
+            "{} / 5 couleurs examinées",
+            editor.colors_examined()
+        ))
+        .size(12)
+        .color(c.muted),
     ]
     .align_y(Alignment::Center);
 
@@ -50,9 +53,10 @@ pub fn view<'a>(
     let red_label = if editor.has_red_flags_panel() {
         "modèle".to_string()
     } else {
-        match review.red.len() {
-            0 => "–".to_string(),
-            n => n.to_string(),
+        match review.red_state() {
+            ColorState::Unexamined => "–".to_string(),
+            ColorState::Nothing => "0".to_string(),
+            ColorState::Checked(n) => n.to_string(),
         }
     };
     let mut summary =
@@ -68,14 +72,19 @@ pub fn view<'a>(
         summary = summary.push(chip(c, color_dot(color), label, hit));
     }
 
+    // Un filet entre chaque couleur, comme sur la maquette.
     let mut card = Column::new()
         .spacing(12)
         .push(header)
         .push(summary.wrap())
+        .push(hline(c))
         .push(red_group(c, editor, closed));
     for color in FlagColor::ALL {
-        card = card.push(color_group(c, editor, color, closed));
+        card = card
+            .push(hline(c))
+            .push(color_group(c, editor, color, closed));
     }
+    card = card.push(hline(c));
     card = card.push(
         button(text("Consigner dans l'anamnèse").size(13).font(SEMIBOLD))
             .padding([6, 12])
@@ -85,15 +94,16 @@ pub fn view<'a>(
     frame(c, card.into())
 }
 
-/// Le cadre commun aux cartes de la colonne : fond légèrement teinté.
+/// Le cadre commun aux cartes de la colonne : une carte bordée, comme la
+/// consultation.
 pub fn frame<'a>(
     c: &'static Colors,
     content: Element<'a, EditorMessage>,
 ) -> Element<'a, EditorMessage> {
     container(content)
-        .padding([14, 16])
+        .padding([16, 18])
         .width(Length::Fill)
-        .style(style::tag(c, c.surface_alt))
+        .style(style::card(c))
         .into()
 }
 
@@ -118,6 +128,9 @@ fn chip<'a>(
     .into()
 }
 
+/// Au-delà, un sous-titre ne tiendrait pas sur une ligne dans la colonne.
+const SUBTITLE_MAX: usize = 24;
+
 /// L'en-tête cliquable d'un groupe : pastille, nom, sous-titre, état.
 #[allow(clippy::too_many_arguments)]
 fn group_header<'a>(
@@ -130,12 +143,23 @@ fn group_header<'a>(
     key: &'static str,
     open: bool,
 ) -> Element<'a, EditorMessage> {
+    // Le sous-titre n'est affiché que s'il tient sur la ligne à côté du nom
+    // et de l'état ; sinon, il est omis plutôt que de passer à la ligne.
+    let subtitle = if subtitle.chars().count() <= SUBTITLE_MAX {
+        subtitle
+    } else {
+        ""
+    };
     button(
         row![
             text(if open { "▾" } else { "▸" }).size(12).color(c.muted),
             dot(c, which, 11.0),
             text(name).size(13).font(SEMIBOLD).color(c.text),
-            text(subtitle).size(12).color(c.muted).width(Length::Fill),
+            text(subtitle)
+                .size(12)
+                .color(c.muted)
+                .wrapping(text::Wrapping::None)
+                .width(Length::Fill),
             text(state).size(12).color(state_color),
         ]
         .spacing(8)
@@ -157,16 +181,18 @@ fn red_group<'a>(
     let review = editor.flags();
     let open = editor.group_open("rouge");
     let applied = editor.applied_template().filter(|t| !t.flags.is_empty());
-    let state = match (applied, review.red.len()) {
+    let red = review.red_state();
+    let state = match (applied, red) {
         (Some(_), _) => "dans le modèle".to_string(),
-        (None, 0) => "liste générale".to_string(),
-        (None, 1) => "1 présent".to_string(),
-        (None, n) => format!("{n} présents"),
+        (None, ColorState::Unexamined) => "à examiner".to_string(),
+        (None, ColorState::Nothing) => "rien de notable".to_string(),
+        (None, ColorState::Checked(1)) => "1 présent".to_string(),
+        (None, ColorState::Checked(n)) => format!("{n} présents"),
     };
-    let state_color = if applied.is_none() && !review.red.is_empty() {
-        c.danger
-    } else {
-        c.muted
+    let state_color = match (applied, red) {
+        (None, ColorState::Checked(_)) => c.danger,
+        (None, ColorState::Nothing) => c.accent_text,
+        _ => c.muted,
     };
     let mut group = Column::new().spacing(6).push(group_header(
         c,
@@ -215,7 +241,34 @@ fn red_group<'a>(
             closed,
         ));
     }
+    items = items.push(nothing_button(
+        c,
+        red == ColorState::Nothing,
+        closed,
+        EditorMessage::RedNothing,
+    ));
     group.push(items.padding(iced::padding::left(19))).into()
+}
+
+/// « Rien de notable » : sous les signes d'une couleur.
+fn nothing_button<'a>(
+    c: &'static Colors,
+    nothing: bool,
+    closed: bool,
+    message: EditorMessage,
+) -> Element<'a, EditorMessage> {
+    button(
+        text(if nothing {
+            "✓ Rien de notable"
+        } else {
+            "Rien de notable"
+        })
+        .size(12),
+    )
+    .padding([3, 10])
+    .style(style::choice(c, nothing))
+    .on_press_maybe((!closed).then_some(message))
+    .into()
 }
 
 /// Une couleur psychosociale.
@@ -269,20 +322,12 @@ fn color_group<'a>(
             closed,
         ));
     }
-    let nothing = state == ColorState::Nothing;
-    items = items.push(
-        button(
-            text(if nothing {
-                "✓ Rien de notable"
-            } else {
-                "Rien de notable"
-            })
-            .size(12),
-        )
-        .padding([3, 10])
-        .style(style::choice(c, nothing))
-        .on_press_maybe((!closed).then_some(EditorMessage::PsyNothing(color))),
-    );
+    items = items.push(nothing_button(
+        c,
+        state == ColorState::Nothing,
+        closed,
+        EditorMessage::PsyNothing(color),
+    ));
     group.push(items.padding(iced::padding::left(19))).into()
 }
 

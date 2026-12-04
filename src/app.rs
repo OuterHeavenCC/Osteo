@@ -132,8 +132,14 @@ pub enum Message {
     /// La liste des patients a défilé.
     PatientListScrolled(ui::patient_list::Scroll),
     PatientSelected(i64),
-    /// « ‹ Patients » (fenêtre étroite) : revenir à la liste des patients.
+    /// « ‹ Patients » : revenir à la recherche de patients.
     ShowPatientList,
+    /// Ctrl K, de n'importe où : la recherche de patients.
+    OpenPatientSearch,
+    /// ↑ / ↓ dans la recherche : la ligne mise en avant monte ou descend.
+    SearchMove(i32),
+    /// Entrée dans la barre de recherche : ouvrir la ligne mise en avant.
+    SearchSubmit,
     TabSelected(Tab),
     NewPatient,
     EditPatient,
@@ -382,10 +388,21 @@ pub struct Osteo {
     window_size: iced::Size,
     /// La taille retenue, lue au démarrage et réécrite à la fermeture.
     window_state: WindowState,
-    /// Fenêtre étroite : la liste des patients est affichée à la place du
-    /// dossier ouvert (« ‹ Patients »). Sans effet quand les deux tiennent.
+    /// La recherche de patients est affichée à la place du dossier ouvert
+    /// (« ‹ Patients », Ctrl K, icône Patients).
     patient_list_requested: bool,
+    /// La ligne mise en avant dans la recherche (index dans
+    /// `visible_patients`), ouverte par Entrée.
+    highlighted: Option<usize>,
+    /// Les patients ouverts pendant la session, le plus récent en tête
+    /// (6 au plus, sans doublon). Vidé au verrouillage.
+    recent: Vec<i64>,
+    /// Le nombre de consultations de chaque patient, et s'il en a une en cours.
+    consultation_counts: HashMap<i64, db::ConsultationCount>,
 }
+
+/// Le nombre de patients proposés dans « Ouverts récemment ».
+const RECENT_MAX: usize = 6;
 
 impl Osteo {
     /// L'application, et la tâche lancée au démarrage (vérifier que la
@@ -456,6 +473,9 @@ impl Osteo {
             window_size: iced::Size::new(window_state.width, window_state.height),
             window_state,
             patient_list_requested: false,
+            highlighted: None,
+            recent: Vec::new(),
+            consultation_counts: HashMap::new(),
             selected: None,
             tab: Tab::default(),
             consultations: Vec::new(),
@@ -555,7 +575,9 @@ impl Osteo {
             Message::Navigate(page) => {
                 self.save_editor();
                 self.vim.reset();
-                self.patient_list_requested = false;
+                // L'icône « Patients » mène toujours à la recherche, même
+                // avec un dossier ouvert (on y revient par les récents).
+                self.patient_list_requested = page == Page::Patients;
                 self.confirm_cancel = None;
                 self.confirm_paid = None;
                 self.user_menu_open = false;
@@ -589,10 +611,17 @@ impl Osteo {
                     self.templates_form = self.templates.first().cloned().map(TemplateForm::new);
                 }
                 self.page = page;
+                if page == Page::Patients {
+                    // Clôtures et nouvelles séances : chiffres du tableau à jour.
+                    self.reload_last_visits();
+                    return self.focus_search();
+                }
             }
             Message::Dashboard(message) => return self.update_dashboard(message),
             Message::SearchChanged(query) => {
                 self.search = query;
+                // La première ligne est mise en avant : Entrée l'ouvre.
+                self.highlighted = (!self.search.trim().is_empty()).then_some(0);
                 // On écrit ailleurs que dans la consultation : plus de champ
                 // à refocaliser au redimensionnement.
                 if let Some(editor) = &mut self.editor {
@@ -611,17 +640,39 @@ impl Osteo {
                 self.save_editor();
                 self.vim.reset();
                 self.patient_list_requested = true;
+                self.reload_last_visits();
                 // La liste est reconstruite : on la remet où elle était.
-                return iced::widget::operation::scroll_to(
-                    ui::patient_list::LIST_ID,
-                    iced::widget::operation::AbsoluteOffset {
-                        x: None,
-                        y: Some(self.patient_scroll.offset),
-                    },
-                );
+                return Task::batch([
+                    iced::widget::operation::scroll_to(
+                        ui::patient_list::LIST_ID,
+                        iced::widget::operation::AbsoluteOffset {
+                            x: None,
+                            y: Some(self.patient_scroll.offset),
+                        },
+                    ),
+                    self.focus_search(),
+                ]);
+            }
+            Message::OpenPatientSearch => {
+                // Avant la connexion, rien à chercher.
+                if matches!(self.screen, Screen::Main) {
+                    return self.update(Message::Navigate(Page::Patients));
+                }
+            }
+            Message::SearchMove(step) => {
+                if self.page == Page::Patients && self.search_shown() {
+                    return self.move_highlight(step);
+                }
+            }
+            Message::SearchSubmit => {
+                let visible = self.visible_patients();
+                let pick = self.highlighted.unwrap_or(0);
+                if let Some(id) = visible.get(pick).and_then(|p| p.id) {
+                    return self.update(Message::PatientSelected(id));
+                }
             }
             Message::PatientSelected(id) => {
-                // En fenêtre étroite, choisir un patient ramène au dossier.
+                // Choisir un patient quitte la recherche pour son dossier.
                 self.patient_list_requested = false;
                 // Formulaire patient ouvert : on le quitte, en demandant
                 // d'abord confirmation si quelque chose a été saisi.
@@ -1100,8 +1151,8 @@ impl Osteo {
                 let before = self.layout();
                 self.window_size = size;
                 let after = self.layout();
-                let rearranged = (before.patients, before.sessions, before.fields)
-                    != (after.patients, after.sessions, after.fields);
+                let rearranged = (before.sessions, before.fields, before.side_panel)
+                    != (after.sessions, after.fields, after.side_panel);
                 // Les champs déplacés par la nouvelle disposition sont
                 // reconstruits par Iced, sans focus : on le rend au champ
                 // de la consultation où l'on écrivait.
@@ -1379,10 +1430,8 @@ impl Osteo {
         self.dashboard = Dashboard::new(Local::now().date_naive());
         self.refresh_dashboard();
         self.refresh_image_previews();
+        // Aucun dossier ouvert : « Patients » mène à la recherche.
         self.selected = None;
-        if let Some(id) = self.patients.first().and_then(|p| p.id) {
-            self.open_patient(id);
-        }
     }
 
     /// Relit les modèles de consultation du praticien connecté (après lui
@@ -1452,6 +1501,10 @@ impl Osteo {
     /// est enregistré avant).
     fn lock(&mut self) {
         self.close_editor();
+        // Le praticien suivant ne voit pas les patients du précédent.
+        self.recent.clear();
+        self.selected = None;
+        self.highlighted = None;
         self.vim = Self::new_vim(false);
         self.form = None;
         self.history_form = None;
@@ -1839,6 +1892,10 @@ impl Osteo {
         // Nouveau patient : sa liste de factures repart de la page 1.
         self.patient_invoice_pager.page = 0;
         self.selected = Some(id);
+        // En tête des récents, sans doublon.
+        self.recent.retain(|&r| r != id);
+        self.recent.insert(0, id);
+        self.recent.truncate(RECENT_MAX);
         self.reload_documents();
         self.consultations = self.db.consultations_of(id).unwrap_or_else(|e| {
             self.notify_error(format!("Lecture des consultations impossible : {e}"));
@@ -2220,10 +2277,9 @@ impl Osteo {
                 self.reload_invoices();
                 self.refresh_dashboard();
                 if self.selected == Some(id) {
+                    // Retour à la recherche plutôt qu'au premier patient venu.
+                    self.close_editor();
                     self.selected = None;
-                    if let Some(next) = self.patients.first().and_then(|p| p.id) {
-                        self.open_patient(next);
-                    }
                 }
                 self.notify(if kept > 0 {
                     "Patient supprimé. Ses factures sont conservées.".into()
@@ -2251,6 +2307,76 @@ impl Osteo {
         if let Ok(visits) = self.db.last_visits() {
             self.last_visits = visits;
         }
+        if let Ok(counts) = self.db.consultation_counts() {
+            self.consultation_counts = counts;
+        }
+    }
+
+    /// La recherche est-elle à l'écran (page Patients, aucun dossier ou
+    /// « ‹ Patients ») ?
+    fn search_shown(&self) -> bool {
+        (self.selected.is_none() && self.form.is_none()) || self.patient_list_requested
+    }
+
+    /// Le curseur dans la barre de recherche, son texte sélectionné (on
+    /// retape par-dessus).
+    fn focus_search(&self) -> Task<Message> {
+        Task::batch([
+            iced::widget::operation::focus(ui::patient_list::SEARCH_ID),
+            iced::widget::operation::select_all(ui::patient_list::SEARCH_ID),
+        ])
+    }
+
+    /// Monte ou descend la ligne mise en avant, et la garde visible.
+    fn move_highlight(&mut self, step: i32) -> Task<Message> {
+        let count = self.visible_patients().len();
+        if count == 0 {
+            self.highlighted = None;
+            return Task::none();
+        }
+        let next = match self.highlighted {
+            None => 0,
+            Some(i) => (i as i64 + i64::from(step)).clamp(0, count as i64 - 1) as usize,
+        };
+        self.highlighted = Some(next);
+        match ui::patient_list::offset_to_show(next, self.patient_scroll, self.recent_shown()) {
+            Some(y) => iced::widget::operation::scroll_to(
+                ui::patient_list::LIST_ID,
+                iced::widget::operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                },
+            ),
+            None => Task::none(),
+        }
+    }
+
+    /// Les récents sont affichés : saisie vide, et au moins un patient.
+    fn recent_shown(&self) -> bool {
+        self.search.trim().is_empty() && !self.recent_patients().is_empty()
+    }
+
+    /// « Ouverts récemment » : les patients ouverts pendant la session, puis
+    /// ceux des dernières consultations, 6 au plus.
+    fn recent_patients(&self) -> Vec<&Patient> {
+        let find = |id: i64| self.patients.iter().find(|p| p.id == Some(id));
+        let mut out: Vec<&Patient> = self.recent.iter().filter_map(|&id| find(id)).collect();
+        if out.len() < RECENT_MAX {
+            let mut by_visit: Vec<(&i64, &NaiveDate)> = self.last_visits.iter().collect();
+            // La plus récente d'abord ; à date égale, l'ordre des identifiants.
+            by_visit.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            for (&id, _) in by_visit {
+                if out.len() >= RECENT_MAX {
+                    break;
+                }
+                if !out.iter().any(|p| p.id == Some(id))
+                    && let Some(p) = find(id)
+                {
+                    out.push(p);
+                }
+            }
+        }
+        out
     }
 
     fn selected_patient(&self) -> Option<&Patient> {
@@ -4091,7 +4217,7 @@ impl Osteo {
         };
 
         row![
-            ui::sidebar::view(colors, self.page, self.user_block(), self.layout().sidebar),
+            ui::sidebar::view(colors, self.page, self.user_block()),
             ui::vline(colors),
             content
         ]
@@ -4130,24 +4256,30 @@ impl Osteo {
     fn patients_view(&self) -> Element<'_, Message> {
         let colors = self.theme.colors();
         let visible = self.visible_patients();
-        // Fenêtre étroite : la liste *ou* le dossier, jamais les deux.
-        let exclusive = self.layout().patients == ui::layout::PatientsMode::Exclusive;
+        // La recherche *ou* le dossier, jamais les deux.
         let nothing_open = self.selected.is_none() && self.form.is_none();
-        let show_list = !exclusive || nothing_open || self.patient_list_requested;
-        let show_main = !exclusive || !show_list;
+        let show_list = nothing_open || self.patient_list_requested;
+        let show_main = !show_list;
 
         let list = show_list.then(|| {
             ui::patient_list::view(
                 colors,
                 ui::patient_list::PatientList {
                     patients: &visible,
+                    total: self.patients.len(),
                     selected: self.selected,
+                    highlighted: self.highlighted,
                     search: &self.search,
                     last_visits: &self.last_visits,
+                    counts: &self.consultation_counts,
+                    recent: if self.recent_shown() {
+                        self.recent_patients()
+                    } else {
+                        Vec::new()
+                    },
                     editing: self.form.is_some(),
                     database_empty: self.patients.is_empty(),
                     scroll: self.patient_scroll,
-                    full_width: exclusive,
                 },
             )
         });
@@ -4161,7 +4293,7 @@ impl Osteo {
             empty()
         };
         let main: Element<'_, Message> = if show_main {
-            container(self.dossier_or_form(exclusive))
+            container(self.dossier_or_form())
                 .width(Length::Fill)
                 .style(ui::style::filled(colors.background))
                 .into()
@@ -4172,8 +4304,8 @@ impl Osteo {
     }
 
     /// Le dossier du patient sélectionné, ou le formulaire patient s'il est
-    /// ouvert ; `back` : avec « ‹ Patients » en tête (fenêtre étroite).
-    fn dossier_or_form(&self, back: bool) -> Element<'_, Message> {
+    /// ouvert (avec « ‹ Patients » en tête).
+    fn dossier_or_form(&self) -> Element<'_, Message> {
         let colors = self.theme.colors();
         // Le formulaire remplace le dossier quand il est ouvert.
         // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
@@ -4182,23 +4314,19 @@ impl Osteo {
             Some(form) => {
                 let form =
                     ui::patient_form::view(colors, form, &self.vim.view()).map(Message::Form);
-                if back {
-                    iced::widget::column![
-                        container(ui::patient_view::back_to_list(colors))
-                            .padding(iced::Padding {
-                                top: 16.0,
-                                right: 32.0,
-                                bottom: 0.0,
-                                left: 32.0,
-                            })
-                            .width(Length::Fill)
-                            .style(ui::style::filled(colors.surface)),
-                        form,
-                    ]
-                    .into()
-                } else {
-                    form
-                }
+                iced::widget::column![
+                    container(ui::patient_view::back_to_list(colors))
+                        .padding(iced::Padding {
+                            top: 16.0,
+                            right: 32.0,
+                            bottom: 0.0,
+                            left: 32.0,
+                        })
+                        .width(Length::Fill)
+                        .style(ui::style::filled(colors.background)),
+                    form,
+                ]
+                .into()
             }
             // L'onglet « Factures » a besoin de la largeur disponible pour
             // placer les boutons : `responsive` la lui donne, et le recalcule
@@ -4426,6 +4554,11 @@ mod tests {
 
     /// Ouvre une consultation et la facture.
     fn bill_new_consultation(app: &mut Osteo) {
+        // Après une connexion, aucun dossier n'est ouvert : on ouvre le premier.
+        if app.selected.is_none() {
+            let first = app.patients[0].id.unwrap();
+            let _ = app.update(Message::PatientSelected(first));
+        }
         let _ = app.update(Message::NewConsultation);
         let _ = app.update(Message::Editor(EditorMessage::ReasonChanged(
             "Lombalgie".into(),
@@ -5917,6 +6050,9 @@ mod tests {
         // Dossier des sauvegardes impossible à créer : rien n'est supprimé.
         std::fs::remove_dir_all(&app.dirs.backups).unwrap();
         std::fs::write(&app.dirs.backups, "un fichier, pas un dossier").unwrap();
+        // Après la suppression, retour à la recherche : on ouvre un autre patient.
+        let next = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(next));
         let name = selected_family_name(&app);
         ask_delete(&mut app, &name);
         let _ = app.update(Message::DeletePatient(DeleteMessage::Confirm));
@@ -7761,8 +7897,11 @@ mod tests {
             let colleague = login_colleague(&mut app);
             bill_new_consultation(&mut app);
             assert_eq!(app.invoices.len(), 1);
+            let patient = app.selected.unwrap();
             let _ = app.update(Message::Lock);
             login(&mut app, me, PASSWORD);
+            // Aucun dossier n'est ouvert après la connexion : on rouvre celui-ci.
+            let _ = app.update(Message::PatientSelected(patient));
             (app, me, colleague)
         }
 
@@ -8396,6 +8535,283 @@ mod tests {
         let patient = app.patients[0].id.unwrap();
         let _ = app.update(Message::PatientSelected(patient));
         (app, patient)
+    }
+
+    /// Spec 003, US1 : sur l'écran habituel (1870 px), la consultation et la
+    /// colonne Drapeaux sont côte à côte, à droite des séances.
+    #[test]
+    fn epuree_drapeaux_a_cote_de_la_consultation() {
+        let mut app = app();
+        resize(&mut app, 1870.0);
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        assert!(app.editor.is_some());
+        let layout = app.layout();
+        assert!(layout.side_panel, "drapeaux à droite des champs");
+        assert_eq!(layout.sessions, ui::layout::SessionsMode::Column);
+        // La recherche n'est pas à côté du dossier.
+        assert!(!app.patient_list_requested);
+    }
+
+    /// Après la connexion, aucun dossier n'est ouvert : « Patients » montre
+    /// la recherche, pas le premier patient venu.
+    #[test]
+    fn epuree_connexion_sans_dossier_ouvert() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert!(app.selected.is_none());
+        let _ = app.update(Message::Navigate(Page::Patients));
+        assert!(app.selected.is_none());
+    }
+
+    /// L'icône « Patients » mène toujours à la recherche, même avec un
+    /// dossier ouvert, et enregistre la consultation en cours.
+    #[test]
+    fn epuree_icone_patients_mene_a_la_recherche() {
+        let mut app = app();
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "Dorsalgie");
+        let _ = app.update(Message::Navigate(Page::Invoices));
+        let _ = app.update(Message::Navigate(Page::Patients));
+        assert!(app.patient_list_requested, "depuis une autre page");
+        let _ = app.update(Message::PatientSelected(patient));
+        assert!(!app.patient_list_requested);
+        let _ = app.update(Message::Navigate(Page::Patients));
+        assert!(app.patient_list_requested, "depuis le dossier");
+        assert!(
+            stored(&app)
+                .iter()
+                .any(|c| c.text(TextField::Anamnesis).contains("Dorsalgie"))
+        );
+    }
+
+    /// Le rouge compte parmi les 5 couleurs examinées, et a son « Rien de
+    /// notable », enregistré avec la consultation.
+    #[test]
+    fn epuree_rouge_rien_de_notable() {
+        let mut app = app();
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        let examined = |app: &Osteo| app.editor.as_ref().unwrap().colors_examined();
+        assert_eq!(examined(&app), 0);
+        let _ = app.update(Message::Editor(EditorMessage::RedNothing));
+        assert_eq!(examined(&app), 1);
+        let _ = app.update(Message::Editor(EditorMessage::PsyNothing(
+            crate::model::flags::FlagColor::Jaune,
+        )));
+        assert_eq!(examined(&app), 2);
+        let _ = app.update(Message::Autosave);
+        assert_eq!(
+            stored(&app)[0].flags.red_state(),
+            crate::model::flags::ColorState::Nothing
+        );
+    }
+
+    /// Spec 003, US3 : les trois chemins de retour à la recherche (bouton,
+    /// icône, Ctrl K), chacun enregistrant la consultation en cours.
+    #[test]
+    fn epuree_trois_chemins_vers_la_recherche() {
+        let mut app = app();
+        let patient = app.patients[0].id.unwrap();
+        for (i, way) in [
+            Message::ShowPatientList,
+            Message::Navigate(Page::Patients),
+            Message::OpenPatientSearch,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = app.update(Message::PatientSelected(patient));
+            let _ = app.update(Message::TabSelected(Tab::Consultations));
+            if app.editor.is_none() {
+                let _ = app.update(Message::NewConsultation);
+            }
+            let note = format!("Note {i}");
+            type_text(&mut app, TextField::Anamnesis, &note);
+            let _ = app.update(way);
+            assert!(app.patient_list_requested, "chemin {i}");
+            assert!(
+                stored(&app)
+                    .iter()
+                    .any(|c| c.text(TextField::Anamnesis).contains(&note)),
+                "chemin {i} : consultation enregistrée"
+            );
+        }
+        // Ctrl K depuis la page Factures.
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::Navigate(Page::Invoices));
+        let _ = app.update(Message::OpenPatientSearch);
+        assert_eq!(app.page, Page::Patients);
+        assert!(app.patient_list_requested);
+    }
+
+    /// Ctrl K avant la connexion : rien.
+    #[test]
+    fn epuree_ctrl_k_ignore_avant_connexion() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        let _ = app.update(Message::OpenPatientSearch);
+        assert!(!matches!(app.screen, Screen::Main));
+        login(&mut app, me, PASSWORD);
+        assert!(matches!(app.screen, Screen::Main));
+    }
+
+    /// Taper, choisir au clavier, ouvrir avec Entrée.
+    #[test]
+    fn epuree_recherche_au_clavier() {
+        let mut app = app();
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::SearchChanged("e".into()));
+        let visible: Vec<i64> = app.visible_patients().iter().filter_map(|p| p.id).collect();
+        assert!(visible.len() >= 2, "{visible:?}");
+        assert_eq!(app.highlighted, Some(0));
+        let _ = app.update(Message::SearchMove(1));
+        assert_eq!(app.highlighted, Some(1));
+        // Pas plus haut que la première ligne, ni plus bas que la dernière.
+        let _ = app.update(Message::SearchMove(-5));
+        assert_eq!(app.highlighted, Some(0));
+        for _ in 0..50 {
+            let _ = app.update(Message::SearchMove(1));
+        }
+        assert_eq!(app.highlighted, Some(visible.len() - 1));
+        let _ = app.update(Message::SearchMove(-(visible.len() as i32 - 2)));
+        let _ = app.update(Message::SearchSubmit);
+        assert_eq!(app.selected, Some(visible[1]));
+        assert!(!app.patient_list_requested);
+
+        // Aucun résultat : Entrée ne fait rien.
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let _ = app.update(Message::SearchChanged("zzzz".into()));
+        let _ = app.update(Message::SearchSubmit);
+        assert!(app.patient_list_requested, "toujours sur la recherche");
+
+        // Par la date de naissance.
+        let target = app.patients[2].clone();
+        let born = target.birth_date.format("%d/%m/%Y").to_string();
+        let _ = app.update(Message::SearchChanged(born));
+        assert!(app.visible_patients().iter().any(|p| p.id == target.id));
+    }
+
+    /// Le tableau de la recherche suit les consultations : nombre et « En
+    /// cours », mis à jour au retour à la recherche (après une clôture).
+    #[test]
+    fn epuree_tableau_a_jour_apres_cloture() {
+        let mut app = app();
+        configure(&mut app);
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::ShowPatientList);
+        let count = app.consultation_counts[&patient];
+        assert!(count.in_progress);
+        let total = count.total;
+        let _ = app.update(Message::PatientSelected(patient));
+        close_not_billed(&mut app, "Séance offerte");
+        let _ = app.update(Message::Navigate(Page::Patients));
+        let count = app.consultation_counts[&patient];
+        assert!(!count.in_progress);
+        assert_eq!(count.total, total);
+    }
+
+    /// « Ouverts récemment » : en tête à l'ouverture, sans doublon, 6 au plus,
+    /// vidé au verrouillage puis complété par les dernières consultations.
+    #[test]
+    fn epuree_patients_recents() {
+        let mut app = app();
+        let ids: Vec<i64> = app.patients.iter().filter_map(|p| p.id).collect();
+        assert!(ids.len() >= 7, "assez de patients de démonstration");
+        for &id in ids.iter().take(7) {
+            let _ = app.update(Message::PatientSelected(id));
+        }
+        let _ = app.update(Message::PatientSelected(ids[3]));
+        assert_eq!(app.recent.len(), 6);
+        assert_eq!(app.recent[0], ids[3]);
+        assert_eq!(app.recent.iter().filter(|&&r| r == ids[3]).count(), 1);
+
+        // Une consultation pour un patient : après reconnexion, il revient
+        // par les dernières consultations.
+        let _ = app.update(Message::PatientSelected(ids[5]));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "Cervicalgie");
+        let _ = app.update(Message::Autosave);
+        assert!(app.db.last_visits().unwrap().contains_key(&ids[5]));
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Lock);
+        assert!(app.recent.is_empty());
+        login(&mut app, me, PASSWORD);
+        let recent: Vec<i64> = app.recent_patients().iter().filter_map(|p| p.id).collect();
+        assert!(recent.contains(&ids[5]), "{recent:?}");
+        assert!(recent.len() <= 6);
+        // Les récents ne s'affichent pas pendant une saisie.
+        assert!(app.recent_shown());
+        let _ = app.update(Message::SearchChanged("a".into()));
+        assert!(!app.recent_shown());
+    }
+
+    /// Tous les groupes de la carte « Drapeaux » sont repliés par défaut,
+    /// même avec un signe coché ; un clic déplie, un autre replie.
+    #[test]
+    fn epuree_drapeaux_replies_par_defaut() {
+        let mut app = app();
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        let _ = app.update(Message::Editor(EditorMessage::PsyFlag(
+            "jaune.kinesio",
+            true,
+        )));
+        let editor = || app.editor.as_ref().unwrap();
+        for key in ["rouge", "orange", "jaune", "bleu", "noir"] {
+            assert!(!editor().group_open(key), "{key}");
+        }
+        let _ = app.update(Message::Editor(EditorMessage::PsyGroup("jaune")));
+        assert!(app.editor.as_ref().unwrap().group_open("jaune"));
+        let _ = app.update(Message::Editor(EditorMessage::PsyGroup("jaune")));
+        assert!(!app.editor.as_ref().unwrap().group_open("jaune"));
+    }
+
+    /// Spec 003, US2 : relire une ancienne séance puis revenir à celle en
+    /// cours, sans rien perdre de ce qu'on y écrivait.
+    #[test]
+    fn epuree_ancienne_seance_et_retour() {
+        let mut app = app();
+        resize(&mut app, 1280.0);
+        assert_eq!(app.layout().sessions, ui::layout::SessionsMode::Column);
+        let patient = app.patients[0].id.unwrap();
+        let _ = app.update(Message::PatientSelected(patient));
+        let _ = app.update(Message::TabSelected(Tab::Consultations));
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "Ancienne");
+        close_not_billed(&mut app, "Séance offerte");
+        let old = stored(&app)[0].id.unwrap();
+
+        let _ = app.update(Message::NewConsultation);
+        type_text(&mut app, TextField::Anamnesis, "En cours");
+        let current = app.editor.as_ref().unwrap().id().unwrap();
+        assert_ne!(current, old);
+
+        let _ = app.update(Message::ConsultationSelected(old));
+        assert_eq!(app.editor.as_ref().unwrap().id(), Some(old));
+        let _ = app.update(Message::ConsultationSelected(current));
+        assert_eq!(app.editor.as_ref().unwrap().id(), Some(current));
+        assert!(
+            stored(&app)
+                .iter()
+                .any(|c| c.id == Some(current) && c.text(TextField::Anamnesis).contains("En cours"))
+        );
     }
 
     #[test]

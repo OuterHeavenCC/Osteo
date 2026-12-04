@@ -10,7 +10,7 @@ use super::consultation_editor::{self, ConsultationEditor};
 use super::document_form::{self, DocumentForm};
 use super::history_form::{self, HistoryForm};
 use super::invoice_row::{self, ActionsPlacement, ThirdColumn};
-use super::layout::{self, Layout, PatientsMode, SessionsMode};
+use super::layout::{self, Layout, SessionsMode, WidthClass};
 use super::{avatar, hline, style};
 use crate::app::Message;
 use crate::invoicing::{Pager, PagerTarget, total};
@@ -61,8 +61,8 @@ pub struct Dossier<'a> {
     /// Largeur mesurée du dossier : renseignée seulement pour l'onglet
     /// « Factures », qui place les boutons selon la place disponible.
     pub width: Option<f32>,
-    /// La disposition de l'écran (séances, champs, largeurs maximales, et
-    /// bouton « ‹ Patients » en fenêtre étroite).
+    /// La disposition de l'écran (séances, champs, colonne Drapeaux,
+    /// largeurs maximales).
     pub layout: Layout,
     /// Le mode Vim des zones de texte (consultation, antécédents, documents).
     pub vim: VimView,
@@ -163,7 +163,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
     };
 
     column![
-        header(c, p, d.tab, d.layout.patients == PatientsMode::Exclusive),
+        header(c, p, d.tab, d.layout.width == WidthClass::Narrow),
         hline(c),
         scrollable(
             container(body)
@@ -190,25 +190,38 @@ fn consultations<'a>(
     let open = editor.and_then(|e| e.id());
     // Le formulaire de clôture est ouvert : « Clôturer » est déjà en cours.
     let closing = matches!(billing, Some(Billing::Form { .. }));
-    let mut main = column![match editor {
-        Some(editor) => consultation_editor::view(
-            c,
-            editor,
-            deletable,
-            closing,
-            layout.fields,
-            layout.editor_width,
-            vim,
-            suggestions,
-            layout.side_panel,
-        )
-        .map(Message::Editor),
-        None => consultation_editor::empty(c),
-    }]
-    .spacing(20);
+    // La consultation, et sous elle la facturation ; à droite, si la place
+    // le permet, les cartes Drapeaux et Questionnaires.
+    let (consultation, aside) = match editor {
+        Some(editor) => {
+            let (card, aside) = consultation_editor::view(
+                c,
+                editor,
+                deletable,
+                closing,
+                layout.fields,
+                vim,
+                suggestions,
+                layout.side_panel,
+            );
+            (
+                card.map(Message::Editor),
+                aside.map(|a| a.map(Message::Editor)),
+            )
+        }
+        None => (consultation_editor::empty(c), None),
+    };
+    let mut left = column![consultation].spacing(20).width(Length::Fill);
     if let Some(billing) = billing {
-        main = main.push(billing::view(c, billing, vim).map(Message::Billing));
+        left = left.push(billing::view(c, billing, vim).map(Message::Billing));
     }
+    let main: Element<'a, Message> = match aside {
+        Some(aside) => row![left, aside].spacing(layout::SIDE_PANEL_SPACING).into(),
+        None => left.into(),
+    };
+    let main = container(main)
+        .width(Length::Fill)
+        .max_width(layout.editor_width);
     // Assez de place : les séances en colonne, à gauche de l'éditeur ;
     // sinon, repliées en barre au-dessus, et l'éditeur garde la largeur.
     // La forme de l'arbre ne change pas d'un cas à l'autre (un emplacement
@@ -252,21 +265,30 @@ fn consultations<'a>(
         .into()
 }
 
-/// « ‹ Patients » : en fenêtre étroite, revient à la liste des patients.
+/// « ‹ Patients » : revient à la recherche de patients (comme Ctrl K, ou un
+/// nouveau clic sur l'icône Patients du menu).
 pub fn back_to_list<'a>(c: &'static Colors) -> Element<'a, Message> {
-    button(text("‹ Patients").font(SEMIBOLD))
-        .padding([6, 12])
-        .style(style::secondary_button(c))
-        .on_press(Message::ShowPatientList)
-        .into()
+    let shortcut = container(text("Ctrl K").size(12).color(c.muted))
+        .padding([1, 6])
+        .style(style::keycap(c));
+    button(
+        row![text("‹ Patients").font(SEMIBOLD), shortcut]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .style(style::secondary_button(c))
+    .on_press(Message::ShowPatientList)
+    .into()
 }
 
-/// `back` : afficher « ‹ Patients » au-dessus (fenêtre étroite).
+/// « ‹ Patients » en tête ; `narrow` : fenêtre étroite, les boutons passent
+/// sous le nom faute de place.
 fn header<'a>(
     c: &'static Colors,
     p: &'a Patient,
     current: Tab,
-    back: bool,
+    narrow: bool,
 ) -> Element<'a, Message> {
     // Ligne d'infos : on n'affiche que les champs renseignés.
     let infos = [
@@ -361,14 +383,22 @@ fn header<'a>(
     .spacing(4);
 
     let mut top = Column::new().spacing(16);
-    if back {
-        // Fenêtre étroite : « ‹ Patients » en tête, et les boutons sous le
-        // nom plutôt qu'à côté, faute de place.
+    if narrow {
         top = top
             .push(back_to_list(c))
             .push(column![identity, actions].spacing(12));
     } else {
-        top = top.push(row![identity, space::horizontal(), actions].align_y(Alignment::Center));
+        top = top.push(
+            row![
+                back_to_list(c),
+                container(space().width(1).height(36)).style(style::filled(c.border)),
+                identity,
+                space::horizontal(),
+                actions
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        );
     }
     container(top.push(tabs))
         .padding(iced::Padding {
@@ -378,7 +408,8 @@ fn header<'a>(
             left: 32.0,
         })
         .width(Length::Fill)
-        .style(style::filled(c.surface))
+        // Le fond de la page, comme les autres pages et la maquette.
+        .style(style::filled(c.background))
         .into()
 }
 

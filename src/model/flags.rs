@@ -62,12 +62,10 @@ impl FlagColor {
     /// La phrase d'aide : que faire si un signe est présent.
     pub fn hint(self) -> &'static str {
         match self {
-            FlagColor::Orange => "Si présent : orienter vers le médecin traitant ou un psychiatre.",
-            FlagColor::Jaune => {
-                "Facteurs modifiables : à travailler en séance (éducation, exposition progressive)."
-            }
-            FlagColor::Bleu => "Ce que le patient pense de son travail, qu'il ait raison ou non.",
-            FlagColor::Noir => "Freins extérieurs au patient : rarement modifiables en séance.",
+            FlagColor::Orange => "Si présent : orienter vers le médecin ou un psychiatre.",
+            FlagColor::Jaune => "À travailler en séance : éducation, exposition progressive.",
+            FlagColor::Bleu => "Vécu du travail par le patient, fondé ou non.",
+            FlagColor::Noir => "Freins extérieurs : rarement modifiables en séance.",
         }
     }
 
@@ -272,6 +270,9 @@ pub const RED_SIGNS: [RedSign; 5] = [
 ];
 
 /// La conduite à tenir quand un drapeau rouge général est coché.
+/// Le code de la liste rouge générale dans `FlagReview::nothing`.
+pub const RED_CODE: &str = "rouge";
+
 pub const RED_HINT: &str = "Si un signe est présent : ne pas traiter et réorienter.";
 
 /// Le signe psychosocial de ce code, s'il existe.
@@ -300,7 +301,8 @@ pub enum ColorState {
 pub struct FlagReview {
     /// Codes des signes psychosociaux cochés.
     pub checked: BTreeSet<String>,
-    /// Codes des couleurs marquées « Rien de notable ».
+    /// Codes des couleurs marquées « Rien de notable » (dont `rouge` pour
+    /// la liste rouge générale).
     pub nothing: BTreeSet<String>,
     /// Codes des drapeaux rouges généraux cochés.
     pub red: BTreeSet<String>,
@@ -326,6 +328,9 @@ impl FlagReview {
     pub fn toggle(&mut self, code: &str, on: bool) {
         if code.starts_with("rouge.") {
             set(&mut self.red, code, on);
+            if on {
+                self.nothing.remove(RED_CODE);
+            }
             return;
         }
         set(&mut self.checked, code, on);
@@ -342,6 +347,26 @@ impl FlagReview {
             for sign in color.signs() {
                 self.checked.remove(sign.code);
             }
+        }
+    }
+
+    /// Marque (ou démarque) la liste rouge générale « Rien de notable » ; la
+    /// marquer décoche ses signes.
+    pub fn set_red_nothing(&mut self, on: bool) {
+        set(&mut self.nothing, RED_CODE, on);
+        if on {
+            self.red.clear();
+        }
+    }
+
+    /// L'état de la liste rouge générale.
+    pub fn red_state(&self) -> ColorState {
+        if !self.red.is_empty() {
+            ColorState::Checked(self.red.len())
+        } else if self.nothing.contains(RED_CODE) {
+            ColorState::Nothing
+        } else {
+            ColorState::Unexamined
         }
     }
 
@@ -363,7 +388,8 @@ impl FlagReview {
         }
     }
 
-    /// Le nombre de couleurs examinées (0 à 4 ; le rouge ne compte pas).
+    /// Le nombre de couleurs psychosociales examinées (0 à 4). Le rouge se
+    /// compte à part (`red_state`), car un modèle peut le remplacer.
     pub fn examined(&self) -> usize {
         FlagColor::ALL
             .into_iter()
@@ -416,6 +442,23 @@ pub fn log_line(review: &FlagReview) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rouge_rien_de_notable_et_signes_s_excluent() {
+        let mut r = FlagReview::default();
+        assert_eq!(r.red_state(), ColorState::Unexamined);
+        r.set_red_nothing(true);
+        assert_eq!(r.red_state(), ColorState::Nothing);
+        r.toggle(RED_SIGNS[0].code, true);
+        assert_eq!(r.red_state(), ColorState::Checked(1));
+        assert!(!r.nothing.contains(RED_CODE));
+        r.set_red_nothing(true);
+        assert_eq!(r.red_state(), ColorState::Nothing);
+        assert!(r.red.is_empty());
+        // Le JSON reste lisible par les versions précédentes.
+        let back = FlagReview::from_json(&r.to_json()).unwrap();
+        assert_eq!(back, r);
+    }
 
     #[test]
     fn codes_uniques_et_bien_ranges() {

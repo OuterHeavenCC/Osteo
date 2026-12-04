@@ -5,6 +5,10 @@
 //! La disposition n'est jamais enregistrée : elle se déduit de la taille à
 //! chaque affichage, donc une même taille donne toujours la même disposition.
 //!
+//! Le menu est toujours un rail d'icônes, et la page Patients montre la
+//! recherche *ou* le dossier, jamais les deux (spec 003) : tout le reste de
+//! la fenêtre va au dossier.
+//!
 //! Les largeurs sont en pixels *logiques* (mise à l'échelle de l'écran déjà
 //! appliquée par Iced) : un écran 4K à 200 % se comporte comme un 1 920 px.
 
@@ -12,17 +16,17 @@ use iced::Size;
 
 use super::patient_view::BODY_PADDING_X;
 
-/// En deçà : disposition étroite (menu en icônes, liste *ou* dossier).
+/// En deçà : disposition étroite (factures et modèles rangés en une colonne).
 pub const NARROW_BELOW: f32 = 1100.0;
 /// À partir de là : disposition large (plafonds levés).
 pub const WIDE_FROM: f32 = 1800.0;
 
-/// Largeur du menu latéral réduit à ses icônes.
+/// Largeur du menu latéral : un rail d'icônes, le même sur toutes les pages
+/// et à toutes les largeurs (seul le menu du praticien, ouvert d'un clic,
+/// l'élargit).
 pub const SIDEBAR_COMPACT: f32 = 64.0;
-/// Largeur du menu latéral complet.
-pub const SIDEBAR_FULL: f32 = 232.0;
-/// Largeur de la liste des patients, quand elle est à côté du dossier.
-pub const PATIENT_LIST: f32 = 300.0;
+/// Largeur du rail quand le menu du praticien est ouvert.
+pub const SIDEBAR_USER_MENU: f32 = 232.0;
 /// Largeur de la colonne des séances (onglet « Consultations »).
 pub const SESSIONS_COLUMN: f32 = 230.0;
 /// Espace entre la colonne des séances et l'éditeur.
@@ -40,7 +44,7 @@ pub const FIELDS_TWO_COLUMNS_FROM: f32 = 1200.0;
 
 /// Largeur de la colonne « Drapeaux / Questionnaires » à droite des champs
 /// de la consultation, et l'espace qui la sépare des champs.
-pub const SIDE_PANEL: f32 = 340.0;
+pub const SIDE_PANEL: f32 = 420.0;
 pub const SIDE_PANEL_SPACING: f32 = 20.0;
 /// La colonne n'est à côté des champs que si l'éditeur leur laisse au moins
 /// `FIELDS_PAIRED_FROM` ; sinon les cartes passent sous les champs.
@@ -65,24 +69,6 @@ pub enum WidthClass {
     Narrow,
     Normal,
     Wide,
-}
-
-/// Le menu latéral.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarMode {
-    /// Icônes seules, libellé dans une bulle au survol.
-    Compact,
-    /// Icône et libellé.
-    Full,
-}
-
-/// La page « Patients ».
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PatientsMode {
-    /// La liste *ou* le dossier, jamais les deux.
-    Exclusive,
-    /// La liste à côté du dossier.
-    Beside,
 }
 
 /// Les séances de l'onglet « Consultations ».
@@ -118,8 +104,6 @@ pub enum Content {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     pub width: WidthClass,
-    pub sidebar: SidebarMode,
-    pub patients: PatientsMode,
     pub sessions: SessionsMode,
     pub fields: FieldsMode,
     /// Les cartes « Drapeaux » et « Questionnaires » sont à droite des
@@ -141,21 +125,9 @@ impl Layout {
         } else {
             WidthClass::Wide
         };
-        let narrow = width == WidthClass::Narrow;
-        let (sidebar, sidebar_width) = if narrow {
-            (SidebarMode::Compact, SIDEBAR_COMPACT)
-        } else {
-            (SidebarMode::Full, SIDEBAR_FULL)
-        };
-        let (patients, list_width) = if narrow {
-            (PatientsMode::Exclusive, 0.0)
-        } else {
-            (PatientsMode::Beside, PATIENT_LIST + LINE)
-        };
-
-        // Ce qui reste au dossier : la fenêtre moins le menu, son filet, la
-        // liste des patients (avec son filet) et les marges du dossier.
-        let content_width = (w - sidebar_width - LINE - list_width - 2.0 * BODY_PADDING_X).max(0.0);
+        // Ce qui reste au dossier : la fenêtre moins le rail, son filet et
+        // les marges du dossier (la recherche de patients n'est jamais à côté).
+        let content_width = (w - SIDEBAR_COMPACT - LINE - 2.0 * BODY_PADDING_X).max(0.0);
 
         let beside = content_width - SESSIONS_COLUMN - SESSIONS_SPACING;
         let (sessions, editor) = if beside >= EDITOR_MIN_BESIDE_SESSIONS {
@@ -182,8 +154,6 @@ impl Layout {
 
         Self {
             width,
-            sidebar,
-            patients,
             sessions,
             fields,
             side_panel,
@@ -236,53 +206,69 @@ mod tests {
         }
     }
 
-    /// Les valeurs de référence de data-model.md.
+    /// Les valeurs de référence de data-model.md (spec 003).
     #[test]
     fn valeurs_de_reference() {
         let l = at(960.0);
         assert_eq!(
-            (l.sidebar, l.patients, l.sessions, l.fields),
-            (
-                SidebarMode::Compact,
-                PatientsMode::Exclusive,
-                SessionsMode::Folded,
-                FieldsMode::Paired
-            )
+            (l.sessions, l.fields, l.side_panel),
+            (SessionsMode::Folded, FieldsMode::Paired, false)
         );
         assert_eq!(l.editor_width, 831.0);
 
         let l = at(1280.0);
         assert_eq!(
-            (l.width, l.sidebar, l.patients, l.sessions, l.fields),
+            (l.width, l.sessions, l.fields, l.side_panel),
             (
                 WidthClass::Normal,
-                SidebarMode::Full,
-                PatientsMode::Beside,
-                SessionsMode::Folded,
-                FieldsMode::Single
+                SessionsMode::Column,
+                FieldsMode::Paired,
+                false
             )
         );
-        assert_eq!(l.editor_width, 682.0);
+        assert_eq!(l.editor_width, 897.0);
 
-        let l = at(1520.0);
+        let l = at(1600.0);
         assert_eq!(
-            (l.sessions, l.fields),
-            (SessionsMode::Column, FieldsMode::Single)
+            (l.sessions, l.fields, l.side_panel),
+            (SessionsMode::Column, FieldsMode::Paired, true)
         );
-        assert_eq!(l.editor_width, 668.0);
+        assert_eq!(l.editor_width, 1217.0);
 
+        // L'écran habituel du praticien : drapeaux à droite des champs.
+        let l = at(1870.0);
+        assert_eq!(
+            (l.width, l.sessions, l.fields, l.side_panel),
+            (
+                WidthClass::Wide,
+                SessionsMode::Column,
+                FieldsMode::Paired,
+                true
+            )
+        );
+        assert_eq!(l.editor_width, 1487.0);
+
+        // Plafond de l'éditeur : la colonne Drapeaux (420 px) laisse 1 120 px
+        // aux champs, qui restent par paires.
         let l = at(2560.0);
         assert_eq!(
             (l.width, l.sessions, l.fields, l.side_panel),
             (
                 WidthClass::Wide,
                 SessionsMode::Column,
-                FieldsMode::TwoColumns,
+                FieldsMode::Paired,
                 true
             )
         );
-        // Fenêtres courantes : les cartes passent sous les champs.
-        assert!(!at(960.0).side_panel && !at(1280.0).side_panel && !at(1520.0).side_panel);
+        assert_eq!(l.editor_width, EDITOR_MAX);
+    }
+
+    #[test]
+    fn drapeaux_a_droite_des_1523() {
+        assert!(!at(1522.0).side_panel);
+        let l = at(1523.0);
+        assert!(l.side_panel);
+        assert_eq!(l.editor_width, SIDE_PANEL_FROM);
     }
 
     #[test]
@@ -295,9 +281,9 @@ mod tests {
 
     #[test]
     fn seances_en_colonne_des_que_l_editeur_garde_650() {
-        assert_eq!(at(1501.0).sessions, SessionsMode::Folded);
-        assert_eq!(at(1502.0).sessions, SessionsMode::Column);
-        assert!(at(1502.0).editor_width >= EDITOR_MIN_BESIDE_SESSIONS);
+        assert_eq!(at(1032.0).sessions, SessionsMode::Folded);
+        assert_eq!(at(1033.0).sessions, SessionsMode::Column);
+        assert!(at(1033.0).editor_width >= EDITOR_MIN_BESIDE_SESSIONS);
     }
 
     #[test]
@@ -314,6 +300,19 @@ mod tests {
         );
         assert_eq!(at(1280.0).content_max_width(Content::ListPage), 1200.0);
         assert_eq!(at(2560.0).content_max_width(Content::Dossier), 1600.0);
+    }
+
+    /// Spec 003, FR-003 : le rail a la même largeur à toutes les tailles de
+    /// fenêtre ; le dossier prend tout le reste (jamais de liste à côté).
+    #[test]
+    fn rail_identique_a_toutes_les_largeurs() {
+        for w in [960.0, 1280.0, 1600.0, 1870.0, 2560.0] {
+            let l = at(w);
+            assert_eq!(
+                l.content_width,
+                w - SIDEBAR_COMPACT - LINE - 2.0 * BODY_PADDING_X
+            );
+        }
     }
 
     /// Une fenêtre minuscule ne donne pas de largeur négative.

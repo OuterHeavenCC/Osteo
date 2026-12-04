@@ -37,6 +37,10 @@ pub fn key_from_press(press: &KeyPress) -> Option<VimKey> {
     let modifiers = press.modifiers;
     // Ctrl seul (AltGr peut se présenter comme Ctrl+Alt : c'est un caractère).
     if modifiers.control() && !modifiers.alt() {
+        // Ctrl K est le raccourci de la recherche de patients, pas de Vim.
+        if press.key.to_latin(press.physical_key) == Some('k') {
+            return None;
+        }
         return press
             .key
             .to_latin(press.physical_key)
@@ -737,6 +741,9 @@ deux",
         // Ctrl+R.
         let redo = press(Key::Character("r".into()), Some("\u{12}"), Modifiers::CTRL);
         assert_eq!(key_from_press(&redo), Some(VimKey::Ctrl('r')));
+        // Ctrl+K : la recherche de patients, jamais Vim.
+        let search = press(Key::Character("k".into()), None, Modifiers::CTRL);
+        assert_eq!(key_from_press(&search), None);
         // Tab et Échap ne sont pas pour Vim.
         assert_eq!(
             key_from_press(&press(Key::Named(Named::Tab), Some("\t"), none)),

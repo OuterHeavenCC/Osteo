@@ -236,6 +236,34 @@ impl Db {
         // Un itérateur de paires (clé, valeur) se collecte en HashMap.
         .collect()
     }
+
+    /// Pour chaque patient : le nombre de consultations, et s'il en a une
+    /// en cours (pour le tableau de la recherche). Une seule requête.
+    pub fn consultation_counts(&self) -> Result<HashMap<i64, ConsultationCount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT patient_id, COUNT(*), MAX(status = ?1) FROM consultations
+                 WHERE patient_id NOT IN (SELECT id FROM patients WHERE deleted_at IS NOT NULL)
+                 GROUP BY patient_id",
+        )?;
+        stmt.query_map([Status::InProgress.code()], |row| {
+            Ok((
+                row.get(0)?,
+                ConsultationCount {
+                    total: row.get(1)?,
+                    in_progress: row.get(2)?,
+                },
+            ))
+        })?
+        .collect()
+    }
+}
+
+/// Les consultations d'un patient, résumées pour la recherche.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConsultationCount {
+    pub total: u32,
+    /// Une consultation est en cours (badge « En cours »).
+    pub in_progress: bool,
 }
 
 #[cfg(test)]
@@ -277,6 +305,32 @@ mod tests {
 
         db.delete_consultation(id).unwrap();
         assert!(db.consultations_of(patient_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nombre_de_consultations_et_en_cours() {
+        let (db, patient_id) = base_avec_patient();
+        assert!(db.consultation_counts().unwrap().is_empty());
+        let mut old = Consultation::new(patient_id);
+        old.status = Status::Closed;
+        db.insert_consultation(&old).unwrap();
+        let counts = db.consultation_counts().unwrap();
+        assert_eq!(
+            counts[&patient_id],
+            ConsultationCount {
+                total: 1,
+                in_progress: false
+            }
+        );
+        db.insert_consultation(&Consultation::new(patient_id))
+            .unwrap();
+        assert_eq!(
+            db.consultation_counts().unwrap()[&patient_id],
+            ConsultationCount {
+                total: 2,
+                in_progress: true
+            }
+        );
     }
 
     #[test]

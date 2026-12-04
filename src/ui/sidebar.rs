@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use iced::widget::{Column, button, column, container, row, space, svg, text, tooltip};
 use iced::{Alignment, Element, Length};
 
-use super::layout::{self, SidebarMode};
+use super::layout;
 use super::{Icon, avatar, hline, icon, style};
 use crate::app::{Message, Page};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
@@ -24,16 +24,12 @@ pub struct UserBlock {
     pub cabinets: Vec<(i64, String, bool)>,
 }
 
-/// `mode` : complet (icône et libellé) ou réduit aux icônes (fenêtre
-/// étroite). Le menu du praticien, quand il est ouvert, s'affiche toujours
-/// en entier : le menu latéral reprend alors sa largeur complète.
-pub fn view(
-    c: &'static Colors,
-    current: Page,
-    user: UserBlock,
-    mode: SidebarMode,
-) -> Element<'static, Message> {
-    let compact = mode == SidebarMode::Compact && !user.menu_open;
+/// Un rail d'icônes, le même sur toutes les pages et à toutes les largeurs ;
+/// le libellé de chaque icône apparaît dans une bulle au survol. Le menu du
+/// praticien, ouvert d'un clic sur son avatar, s'affiche en entier : le rail
+/// s'élargit alors le temps de ce menu.
+pub fn view(c: &'static Colors, current: Page, user: UserBlock) -> Element<'static, Message> {
+    let compact = !user.menu_open;
 
     // Le logo de l'application (`assets/osteo.svg`). Le dessin laisse une
     // marge transparente autour du carré : 36 px affichent un carré d'environ
@@ -125,7 +121,7 @@ pub fn view(
     let (width, padding_x) = if compact {
         (layout::SIDEBAR_COMPACT, 8)
     } else {
-        (layout::SIDEBAR_FULL, 14)
+        (layout::SIDEBAR_USER_MENU, 14)
     };
     container(
         sidebar

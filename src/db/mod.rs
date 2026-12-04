@@ -99,6 +99,7 @@ pub fn describe(error: &Error, context: &str) -> String {
 
 pub use backup::{BackupInfo, inspect_backup};
 pub use cabinets::{CabinetRemoval, CabinetSummary};
+pub use consultations::ConsultationCount;
 pub use invoices::{NewInvoice, Numbering};
 pub use patients::DeletionSummary;
 pub use practitioners::RetirementSummary;

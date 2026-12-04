@@ -81,17 +81,31 @@ pub fn cycle<T: Send + 'static>(forward_: bool) -> Task<T> {
 /// Le statut de l'événement est ignoré exprès : aucun champ d'Iced n'insère
 /// de tabulation, et un champ qui « capturerait » la touche ne doit pas
 /// empêcher de changer de champ.
-pub fn key_to_message(
-    event: Event,
-    _status: event::Status,
-    _window: window::Id,
-) -> Option<Message> {
+pub fn key_to_message(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
         // Échap ferme la fenêtre ouverte (envoi d'une facture).
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::Escape),
             ..
         }) => Some(Message::Escape),
+        // Ctrl K, de n'importe où (même dans un champ) : la recherche.
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character(ref ch),
+            modifiers,
+            ..
+        }) if modifiers.control() && !modifiers.alt() && ch.eq_ignore_ascii_case("k") => {
+            Some(Message::OpenPatientSearch)
+        }
+        // ↑ / ↓ qu'aucun champ n'a pris : la ligne mise en avant dans la
+        // recherche (sans effet ailleurs).
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::ArrowDown),
+            ..
+        }) if status == event::Status::Ignored => Some(Message::SearchMove(1)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::ArrowUp),
+            ..
+        }) if status == event::Status::Ignored => Some(Message::SearchMove(-1)),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::Tab),
             modifiers,
@@ -162,5 +176,40 @@ mod tests {
         assert!(key_to_message(enter, event::Status::Ignored, window::Id::unique()).is_none());
         let a = press(Key::Character("a".into()), Modifiers::empty());
         assert!(key_to_message(a, event::Status::Ignored, window::Id::unique()).is_none());
+    }
+
+    #[test]
+    fn ctrl_k_et_fleches_de_la_recherche() {
+        let id = window::Id::unique;
+        // Ctrl K, même quand un champ a pris la touche ; « K » majuscule aussi.
+        for (key, status) in [
+            ("k", event::Status::Ignored),
+            ("k", event::Status::Captured),
+            ("K", event::Status::Ignored),
+        ] {
+            let msg = key_to_message(
+                press(Key::Character(key.into()), Modifiers::CTRL),
+                status,
+                id(),
+            );
+            assert!(matches!(msg, Some(Message::OpenPatientSearch)), "{key}");
+        }
+        // K seul ou Ctrl+Alt+K (AltGr) : rien.
+        let k = press(Key::Character("k".into()), Modifiers::empty());
+        assert!(key_to_message(k, event::Status::Ignored, id()).is_none());
+        let altgr = press(Key::Character("k".into()), Modifiers::CTRL | Modifiers::ALT);
+        assert!(key_to_message(altgr, event::Status::Ignored, id()).is_none());
+        // Flèches : seulement si aucun champ ne les a prises.
+        let down = || press(Key::Named(Named::ArrowDown), Modifiers::empty());
+        assert!(matches!(
+            key_to_message(down(), event::Status::Ignored, id()),
+            Some(Message::SearchMove(1))
+        ));
+        assert!(key_to_message(down(), event::Status::Captured, id()).is_none());
+        let up = press(Key::Named(Named::ArrowUp), Modifiers::empty());
+        assert!(matches!(
+            key_to_message(up, event::Status::Ignored, id()),
+            Some(Message::SearchMove(-1))
+        ));
     }
 }

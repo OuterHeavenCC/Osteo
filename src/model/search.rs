@@ -4,7 +4,15 @@
 //! correspond si **chaque** mot apparaît, n'importe où, dans son nom, son prénom ou
 //! son nom de naissance : « martin lea » et « lea martin » donnent donc les mêmes
 //! mots et le même résultat. Un mot qui contient des chiffres est aussi cherché
-//! dans les téléphones.
+//! dans les téléphones ; un mot en forme de date (`23/04/1985`, `23/04`, `1985`)
+//! est aussi comparé à la date de naissance.
+//!
+//! `highlights` donne les morceaux d'un nom affiché qui correspondent, pour les
+//! surligner dans la liste.
+
+use std::ops::Range;
+
+use chrono::Datelike;
 
 use super::Patient;
 use super::text::{digits, push_searchable, words};
@@ -26,6 +34,57 @@ pub enum SearchQuery {
 pub struct Word {
     text: String,
     digits: String,
+    /// Le mot a la forme d'une date (ou d'une année).
+    date: Option<DateQuery>,
+}
+
+/// Une date de naissance cherchée : jour et mois, ou année, ou les trois.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DateQuery {
+    day_month: Option<(u32, u32)>,
+    year: Option<i32>,
+}
+
+impl DateQuery {
+    /// « 23/04/1985 », « 23/04 », « 1985 » (année de 1900 à 2100) ; sinon `None`.
+    fn parse(word: &str) -> Option<Self> {
+        fn number(s: &str) -> Option<&str> {
+            (!s.is_empty() && s.chars().all(|c| c.is_ascii_digit())).then_some(s)
+        }
+        let year = |s: &str| {
+            number(s)
+                .filter(|s| s.len() == 4)
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|y| (1900..=2100).contains(y))
+        };
+        let day_month = |d: &str, m: &str| -> Option<(u32, u32)> {
+            let d: u32 = number(d)?.parse().ok()?;
+            let m: u32 = number(m)?.parse().ok()?;
+            ((1..=31).contains(&d) && (1..=12).contains(&m)).then_some((d, m))
+        };
+        let parts: Vec<&str> = word.split('/').collect();
+        match parts.as_slice() {
+            [y] => year(y).map(|y| DateQuery {
+                day_month: None,
+                year: Some(y),
+            }),
+            [d, m] => day_month(d, m).map(|dm| DateQuery {
+                day_month: Some(dm),
+                year: None,
+            }),
+            [d, m, y] => Some(DateQuery {
+                day_month: Some(day_month(d, m)?),
+                year: Some(year(y)?),
+            }),
+            _ => None,
+        }
+    }
+
+    fn matches(self, patient: &Patient) -> bool {
+        let b = patient.birth_date;
+        self.day_month.is_none_or(|dm| dm == (b.day(), b.month()))
+            && self.year.is_none_or(|y| y == b.year())
+    }
 }
 
 impl SearchQuery {
@@ -44,6 +103,7 @@ impl SearchQuery {
             .into_iter()
             .map(|text| Word {
                 digits: digits(&text),
+                date: DateQuery::parse(&text),
                 text,
             })
             .collect();
@@ -64,7 +124,10 @@ impl SearchQuery {
         };
         match self {
             SearchQuery::All => true,
-            SearchQuery::Phone(number) => in_phones(number),
+            // « 1985 » seul : un bout de numéro, ou l'année de naissance.
+            SearchQuery::Phone(number) => {
+                in_phones(number) || DateQuery::parse(number).is_some_and(|d| d.matches(patient))
+            }
             SearchQuery::Words(wanted) => {
                 // Nom, prénom et nom de naissance repliés dans un seul texte,
                 // séparés par un saut de ligne : un mot tapé n'en contient
@@ -81,9 +144,47 @@ impl SearchQuery {
                 wanted.iter().all(|word| {
                     names.contains(word.text.as_str())
                         || (!word.digits.is_empty() && in_phones(&word.digits))
+                        || word.date.is_some_and(|d| d.matches(patient))
                 })
             }
         }
+    }
+
+    /// Les morceaux de `text` (un nom affiché) trouvés par la recherche, en
+    /// octets du texte d'origine, triés et sans chevauchement : de quoi les
+    /// surligner. Accents et majuscules sont ignorés comme pour `matches`.
+    pub fn highlights(&self, text: &str) -> Vec<Range<usize>> {
+        let SearchQuery::Words(wanted) = self else {
+            return Vec::new();
+        };
+        // Le texte replié, et pour chaque octet replié la place du caractère
+        // d'origine dont il vient (« œ » donne deux octets, un seul caractère).
+        let mut folded = String::with_capacity(text.len());
+        let mut origin: Vec<Range<usize>> = Vec::with_capacity(text.len());
+        for (i, ch) in text.char_indices() {
+            let before = folded.len();
+            push_searchable(&mut folded, ch.encode_utf8(&mut [0; 4]));
+            origin.extend((before..folded.len()).map(|_| i..i + ch.len_utf8()));
+        }
+        let mut found: Vec<Range<usize>> = Vec::new();
+        for word in wanted.iter().filter(|w| !w.text.is_empty()) {
+            let mut from = 0;
+            while let Some(at) = folded[from..].find(word.text.as_str()) {
+                let start = from + at;
+                let end = start + word.text.len();
+                found.push(origin[start].start..origin[end - 1].end);
+                from = end;
+            }
+        }
+        found.sort_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
+        for r in found {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        merged
     }
 }
 
@@ -254,6 +355,58 @@ mod tests {
                 .unwrap();
             assert!(elapsed.as_millis() < 100, "« {typed} » : {elapsed:?}");
         }
+    }
+
+    fn born(day: u32, month: u32, year: i32) -> Patient {
+        Patient::new(
+            "Dubois",
+            "Julie",
+            NaiveDate::from_ymd_opt(year, month, day).unwrap(),
+        )
+    }
+
+    #[test]
+    fn date_de_naissance() {
+        let p = born(23, 4, 1985);
+        for q in ["23/04/1985", "23/04", "1985", "dubois 1985", "23/04 julie"] {
+            assert!(SearchQuery::parse(q).matches(&p), "{q}");
+        }
+        for q in ["04/23/1985", "23/04/1986", "1986", "32/04"] {
+            assert!(!SearchQuery::parse(q).matches(&p), "{q}");
+        }
+        // Un numéro de téléphone reste un numéro.
+        let mut p = born(1, 1, 1980);
+        p.mobile_phone = "06 12 19 85 00".into();
+        assert!(SearchQuery::parse("1985").matches(&p));
+        assert!(SearchQuery::parse("06 12").matches(&p));
+    }
+
+    #[test]
+    fn morceaux_surlignes() {
+        let q = SearchQuery::parse("bois");
+        assert_eq!(
+            q.highlights("Julie Dubois"),
+            vec![Range { start: 8, end: 12 }]
+        );
+        // Accents : « hele » trouve « Hélè », en octets d'origine.
+        let parts = |query: &str, text: &'static str| -> Vec<&'static str> {
+            SearchQuery::parse(query)
+                .highlights(text)
+                .into_iter()
+                .map(|r| &text[r])
+                .collect()
+        };
+        assert_eq!(parts("hele dupre", "Hélène Dupré"), ["Hélè", "Dupré"]);
+        // Ligature : « oe » couvre « œ » entier.
+        assert_eq!(parts("loeu", "François Lœuillet"), ["Lœu"]);
+        // Plusieurs occurrences, chevauchements fusionnés, rien trouvé.
+        assert_eq!(
+            SearchQuery::parse("an").highlights("Anan"),
+            vec![Range { start: 0, end: 4 }]
+        );
+        assert!(SearchQuery::parse("zzz").highlights("Martin").is_empty());
+        assert!(SearchQuery::parse("").highlights("Martin").is_empty());
+        assert!(SearchQuery::parse("0612").highlights("Martin").is_empty());
     }
 
     #[test]
