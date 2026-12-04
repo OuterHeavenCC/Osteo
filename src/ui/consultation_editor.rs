@@ -25,16 +25,13 @@ use crate::model::template::{
     self, Answer, Level, STEPS, StepState, Suggestion, Template, Verdict,
 };
 use crate::theme::{BOLD, Colors, SEMIBOLD};
-use crate::ui::vim::{mode_indicator, vim_editor};
-use crate::vim::{VimKey, VimTarget, VimView};
+use crate::ui::text_area;
 
 #[derive(Debug, Clone)]
 pub enum EditorMessage {
     ReasonChanged(String),
     KindPicked(Kind),
     Edit(TextField, text_editor::Action),
-    /// Une touche pour le mode Vim (traitée par l'application).
-    Vim(TextField, VimKey),
     ToggleSpheres,
     /// Demande de clôture : l'application ouvre le formulaire de clôture
     /// (facturée ou non) ; l'éditeur ne change rien lui-même.
@@ -280,17 +277,6 @@ impl ConsultationEditor {
         }
     }
 
-    /// Le contenu d'un champ, pour le mode Vim.
-    pub fn content_mut(&mut self, field: TextField) -> &mut text_editor::Content {
-        &mut self.contents[field as usize]
-    }
-
-    /// Un texte a été modifié hors de `update` (mode Vim).
-    pub fn mark_edited(&mut self, field: TextField) {
-        self.last_field = Some(field);
-        self.dirty = true;
-    }
-
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.last_saved = Some(Local::now().time());
@@ -451,7 +437,6 @@ impl ConsultationEditor {
                 }
             }
             EditorMessage::Delete
-            | EditorMessage::Vim(..)
             | EditorMessage::ApplyTemplate(_)
             | EditorMessage::ReasonSubmitted
             | EditorMessage::RemoveTemplate
@@ -483,7 +468,6 @@ pub fn view<'a>(
     deletable: bool,
     closing: bool,
     fields: FieldsMode,
-    vim: &VimView,
     suggestions: Vec<Suggestion>,
     side_panel: bool,
 ) -> (
@@ -528,7 +512,7 @@ pub fn view<'a>(
     .spacing(16)
     .align_y(Alignment::End);
 
-    let field = |f: TextField| field(c, editor, f, closed, vim);
+    let field = |f: TextField| field(c, editor, f, closed);
 
     // Les champs vont toujours par lignes (jamais en colonnes
     // indépendantes) : l'ordre de Tab suit ainsi l'ordre de lecture.
@@ -895,24 +879,19 @@ fn field<'a>(
     editor: &'a ConsultationEditor,
     field: TextField,
     closed: bool,
-    vim: &VimView,
 ) -> Element<'a, EditorMessage> {
     let placeholder = if closed { "—" } else { "…" };
     column![
         row![
             text(field.label()).size(13).font(SEMIBOLD).color(c.text),
             space::horizontal(),
-            mode_indicator(c, vim, VimTarget::Consultation(field)),
         ]
         .align_y(Alignment::Center),
-        vim_editor(
+        text_area(
             c,
             &editor.contents[field as usize],
-            vim,
-            VimTarget::Consultation(field),
             Some(field_id(field)),
-            move |action| EditorMessage::Edit(field, action),
-            move |key| EditorMessage::Vim(field, key),
+            move |action| EditorMessage::Edit(field, action)
         )
         .placeholder(placeholder)
         .min_height(72)

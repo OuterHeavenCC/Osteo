@@ -16,8 +16,7 @@ use crate::model::Invoice;
 use crate::model::invoice::PaymentMethod;
 use crate::model::practitioner::{Profile, Rate};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
-use crate::ui::vim::{mode_indicator, vim_editor};
-use crate::vim::{VimKey, VimTarget, VimView};
+use crate::ui::text_area;
 
 #[derive(Debug, Clone)]
 pub enum BillingMessage {
@@ -27,8 +26,6 @@ pub enum BillingMessage {
     Choice(Choice),
     /// Édition du motif de non-facturation.
     ReasonEdit(text_editor::Action),
-    /// Une touche pour le mode Vim (traitée par l'application).
-    ReasonVim(VimKey),
     /// Applique un tarif prédéfini (position dans la liste des tarifs).
     RatePicked(usize),
     LabelChanged(String),
@@ -187,11 +184,7 @@ pub enum Billing<'a> {
     },
 }
 
-pub fn view<'a>(
-    c: &'static Colors,
-    billing: Billing<'a>,
-    vim: &VimView,
-) -> Element<'a, BillingMessage> {
+pub fn view<'a>(c: &'static Colors, billing: Billing<'a>) -> Element<'a, BillingMessage> {
     let title = match &billing {
         Billing::Form { form, .. } if form.mode == ClosingMode::Closing => {
             "Clôture de la consultation"
@@ -259,7 +252,7 @@ pub fn view<'a>(
             form,
             rates,
             missing,
-        } => form_view(c, form, rates, missing, vim),
+        } => form_view(c, form, rates, missing),
     };
 
     container(column![text(title).size(16).font(BOLD).color(c.text), content].spacing(14))
@@ -274,7 +267,6 @@ fn form_view<'a>(
     form: &'a ClosingForm,
     rates: &'a [Rate],
     missing: Vec<&'static str>,
-    vim: &VimView,
 ) -> Element<'a, BillingMessage> {
     let choices = Row::with_children([Choice::Billed, Choice::NotBilled].map(|choice| {
         let label = match choice {
@@ -315,21 +307,12 @@ fn form_view<'a>(
                     .font(SEMIBOLD)
                     .color(c.text),
                 space::horizontal(),
-                mode_indicator(c, vim, VimTarget::NotBilledReason),
             ]
             .align_y(Alignment::Center),
-            vim_editor(
-                c,
-                &form.reason,
-                vim,
-                VimTarget::NotBilledReason,
-                None,
-                BillingMessage::ReasonEdit,
-                BillingMessage::ReasonVim,
-            )
-            .placeholder("Séance offerte, contrôle à 15 jours…")
-            .min_height(72)
-            .padding(10),
+            text_area(c, &form.reason, None, BillingMessage::ReasonEdit)
+                .placeholder("Séance offerte, contrôle à 15 jours…")
+                .min_height(72)
+                .padding(10),
         ]
         .spacing(6)
         .into(),

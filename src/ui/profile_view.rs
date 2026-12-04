@@ -22,8 +22,7 @@ use crate::model::Amount;
 use crate::model::Practitioner;
 use crate::model::practitioner::Rate;
 use crate::theme::{BOLD, Colors, SEMIBOLD, ThemeName};
-use crate::ui::vim::{mode_indicator, vim_editor};
-use crate::vim::{VimKey, VimTarget, VimView};
+use crate::ui::text_area;
 
 /// Les cartes enregistrées avec un bouton.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,8 +142,6 @@ pub enum ProfileMessage {
     // Réglages immédiats (traités par l'application).
     ThemePicked(ThemeName),
     DefaultCabinetPicked(CabinetChoice),
-    /// Raccourcis Vim dans les zones de texte (appliqué immédiatement).
-    VimKeysToggled(bool),
     /// Case « Ouvrir Osteo sans mot de passe… » (enregistrée par le bouton).
     AutoUnlockToggled(bool),
     PickImage(Slot),
@@ -153,9 +150,6 @@ pub enum ProfileMessage {
     // Messagerie d'envoi.
     MailSecurity(Security),
     MailBody(text_editor::Action),
-    /// Une touche pour le mode Vim dans le modèle d'e-mail (traitée par
-    /// l'application).
-    MailBodyVim(VimKey),
     /// Rétablit l'objet et le message par défaut.
     MailResetTemplate,
     /// E-mail d'essai (traité par l'application).
@@ -433,20 +427,6 @@ impl ProfileForm {
         }
     }
 
-    /// Le modèle d'e-mail, pour le mode Vim.
-    pub fn mail_body_mut(&mut self) -> &mut text_editor::Content {
-        &mut self.mail_body
-    }
-
-    /// Le modèle d'e-mail a été modifié hors de `update` (mode Vim) : la
-    /// carte « Messagerie » est à enregistrer.
-    pub fn mark_mail_edited(&mut self) {
-        self.dirty.insert(Section::Mail);
-        if self.saved == Some(Section::Mail) {
-            self.saved = None;
-        }
-    }
-
     /// Prépare l'enregistrement d'une carte (hors mot de passe) : part du
     /// praticien enregistré et n'y recopie que les champs de cette carte.
     pub fn save(&mut self, section: Section, current: &Practitioner) -> Option<Practitioner> {
@@ -607,8 +587,6 @@ fn validate_rates(inputs: &[RateInput]) -> Result<Vec<Rate>, String> {
 /// Ce que la page affiche en plus du formulaire.
 pub struct ProfileStatus<'a> {
     pub theme: ThemeName,
-    pub vim_keys: bool,
-    pub vim: VimView,
     pub stamp: Option<&'a ImagePreview>,
     pub signature: Option<&'a ImagePreview>,
     pub cabinets: Vec<CabinetChoice>,
@@ -772,15 +750,6 @@ pub fn view<'a>(
             ]
             .spacing(16)
             .align_y(Alignment::Center),
-            column![
-                checkbox(status.vim_keys)
-                    .label("Raccourcis Vim dans les zones de texte")
-                    .on_toggle(ProfileMessage::VimKeysToggled),
-                text("Modes Normal, Insertion et Visuel dans les textes longs (ciw, dap, ci(, u…). Échap repasse en mode Normal.")
-                    .size(12)
-                    .color(c.muted),
-            ]
-            .spacing(6),
             text("Appliqués immédiatement. Le cabinet par défaut est proposé à la connexion.")
                 .size(12)
                 .color(c.muted),
@@ -798,7 +767,7 @@ pub fn view<'a>(
                 rates_card(c, form),
                 invoicing,
                 visuals_card(c, &status),
-                mail_card(c, form, &status.vim),
+                mail_card(c, form),
                 preferences,
                 password_card,
                 auto_unlock_card,
@@ -813,11 +782,7 @@ pub fn view<'a>(
 }
 
 /// La messagerie d'envoi des factures.
-fn mail_card<'a>(
-    c: &'static Colors,
-    form: &'a ProfileForm,
-    vim: &VimView,
-) -> Element<'a, ProfileMessage> {
+fn mail_card<'a>(c: &'static Colors, form: &'a ProfileForm) -> Element<'a, ProfileMessage> {
     let input =
         |field: Field, label: &'a str, placeholder: &'a str| -> Element<'a, ProfileMessage> {
             column![
@@ -893,20 +858,11 @@ fn mail_card<'a>(
             row![
                 text("Message").size(13).font(SEMIBOLD).color(c.text),
                 space::horizontal(),
-                mode_indicator(c, vim, VimTarget::ProfileMailBody),
             ]
             .align_y(Alignment::Center),
-            vim_editor(
-                c,
-                &form.mail_body,
-                vim,
-                VimTarget::ProfileMailBody,
-                None,
-                ProfileMessage::MailBody,
-                ProfileMessage::MailBodyVim,
-            )
-            .min_height(120)
-            .padding(10),
+            text_area(c, &form.mail_body, None, ProfileMessage::MailBody)
+                .min_height(120)
+                .padding(10),
             row![
                 text("Champs : {prénom} {nom} {numéro} {date} {montant} {praticien} {document}")
                     .size(12)

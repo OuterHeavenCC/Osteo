@@ -13,8 +13,7 @@ use iced::{Alignment, Element, Length};
 use super::style;
 use crate::model::document::{Document, DocumentFields, DocumentFile, human_size, kind_label};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
-use crate::ui::vim::{mode_indicator, vim_editor};
-use crate::vim::{VimKey, VimTarget, VimView};
+use crate::ui::text_area;
 
 /// Format de saisie des dates, comme dans la fiche patient.
 const DATE_FORMAT: &str = "%d/%m/%Y";
@@ -24,8 +23,6 @@ pub enum DocumentMessage {
     Name(String),
     Date(String),
     Description(text_editor::Action),
-    /// Une touche pour le mode Vim (traitée par l'application).
-    DescriptionVim(VimKey),
     Save,
     Cancel,
 }
@@ -75,15 +72,8 @@ impl DocumentForm {
             DocumentMessage::Date(value) => self.date = value,
             DocumentMessage::Description(action) => self.description.perform(action),
             // Traités par l'application.
-            DocumentMessage::Save
-            | DocumentMessage::Cancel
-            | DocumentMessage::DescriptionVim(_) => {}
+            DocumentMessage::Save | DocumentMessage::Cancel => {}
         }
-    }
-
-    /// La description, pour le mode Vim.
-    pub fn description_mut(&mut self) -> &mut text_editor::Content {
-        &mut self.description
     }
 
     /// Le fichier à ajouter (`None` en modification).
@@ -118,11 +108,7 @@ impl DocumentForm {
     }
 }
 
-pub fn view<'a>(
-    c: &'static Colors,
-    form: &'a DocumentForm,
-    vim: &VimView,
-) -> Element<'a, DocumentMessage> {
+pub fn view<'a>(c: &'static Colors, form: &'a DocumentForm) -> Element<'a, DocumentMessage> {
     let title = if form.file().is_some() {
         "Nouveau document"
     } else {
@@ -173,21 +159,12 @@ pub fn view<'a>(
         row![
             text("Description").size(13).font(SEMIBOLD).color(c.text),
             space::horizontal(),
-            mode_indicator(c, vim, VimTarget::DocumentDescription),
         ]
         .align_y(Alignment::Center),
-        vim_editor(
-            c,
-            &form.description,
-            vim,
-            VimTarget::DocumentDescription,
-            None,
-            DocumentMessage::Description,
-            DocumentMessage::DescriptionVim,
-        )
-        .placeholder("…")
-        .min_height(80)
-        .padding(10),
+        text_area(c, &form.description, None, DocumentMessage::Description)
+            .placeholder("…")
+            .min_height(80)
+            .padding(10),
     ]
     .spacing(6);
 

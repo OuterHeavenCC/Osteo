@@ -496,7 +496,6 @@ impl LegacySettings {
             default_cabinet: None,
             invoice_resume: None,
             mail: crate::mail::MailSettings::default(),
-            vim_keys: false,
         }
         .normalize()
     }
@@ -689,8 +688,8 @@ mod tests {
     use super::*;
 
     /// Garde-fou : le nombre de migrations ne change que volontairement.
-    /// L'option Vim (spec 018) vit dans le JSON du profil et n'en a ajouté
-    /// aucune ; les modèles de consultation ont ajouté la 12, les drapeaux
+    /// Les options du profil vivent dans son JSON et n'en ajoutent aucune ;
+    /// les modèles de consultation ont ajouté la 12, les drapeaux
     /// psychosociaux et questionnaires la 13.
     #[test]
     fn aucune_migration_ajoutee() {

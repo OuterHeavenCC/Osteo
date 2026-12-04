@@ -32,7 +32,6 @@ pub mod sidebar;
 pub mod style;
 pub mod templates_view;
 pub mod toast;
-pub mod vim;
 
 use std::sync::LazyLock;
 
@@ -52,6 +51,22 @@ pub fn vline<'a, M: 'a>(c: &'static Colors) -> Element<'a, M> {
         .height(Length::Fill)
         .style(style::filled(c.border))
         .into()
+}
+
+/// Une zone de texte de plusieurs lignes, au style habituel : saisie,
+/// sélection, copier-coller fournis par Iced. `id` : pour lui donner le focus.
+pub fn text_area<'a, M: Clone + 'a>(
+    c: &'static Colors,
+    content: &'a iced::widget::text_editor::Content,
+    id: Option<iced::widget::Id>,
+    on_action: impl Fn(iced::widget::text_editor::Action) -> M + 'a,
+) -> iced::widget::TextEditor<'a, iced::advanced::text::highlighter::PlainText, M> {
+    let zone = iced::widget::text_editor(content);
+    let zone = match id {
+        Some(id) => zone.id(id),
+        None => zone,
+    };
+    zone.on_action(on_action).style(style::editor(c))
 }
 
 /// Séparateur horizontal d'un pixel.

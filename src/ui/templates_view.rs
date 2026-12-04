@@ -19,8 +19,7 @@ use crate::model::consultation::TextField;
 use crate::model::questionnaire::{Questionnaire, by_code, catalogue};
 use crate::model::template::{Level, RedFlag, Template};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
-use crate::ui::vim::{mode_indicator, vim_editor};
-use crate::vim::{VimKey, VimTarget, VimView};
+use crate::ui::text_area;
 
 #[derive(Debug, Clone)]
 pub enum TemplatesMessage {
@@ -33,8 +32,6 @@ pub enum TemplatesMessage {
     AddKeyword,
     RemoveKeyword(usize),
     Edit(TextField, text_editor::Action),
-    /// Une touche pour le mode Vim (traitée par l'application).
-    Vim(TextField, VimKey),
     ToggleSpheres,
     FlagLabel(usize, String),
     FlagLevel(usize, Level),
@@ -135,16 +132,6 @@ impl TemplateForm {
         t
     }
 
-    /// Le contenu d'un champ, pour le mode Vim.
-    pub fn content_mut(&mut self, field: TextField) -> &mut text_editor::Content {
-        &mut self.contents[field as usize]
-    }
-
-    /// Un texte a été modifié hors de `update` (mode Vim).
-    pub fn mark_edited(&mut self) {
-        self.dirty = true;
-    }
-
     fn changed(&mut self) {
         self.dirty = true;
         self.error = None;
@@ -230,7 +217,6 @@ impl TemplateForm {
             | TemplatesMessage::RemoveFlag(_)
             | TemplatesMessage::Select(_)
             | TemplatesMessage::New
-            | TemplatesMessage::Vim(..)
             | TemplatesMessage::Save
             | TemplatesMessage::Duplicate
             | TemplatesMessage::Delete => {}
@@ -249,7 +235,6 @@ pub fn view<'a>(
     c: &'static Colors,
     templates: &'a [Template],
     form: Option<&'a TemplateForm>,
-    vim: &VimView,
     layout: Layout,
 ) -> Element<'a, TemplatesMessage> {
     let selected = form.and_then(TemplateForm::id);
@@ -260,7 +245,7 @@ pub fn view<'a>(
         form.is_some_and(|f| f.id().is_none()),
     );
     let detail = match form {
-        Some(form) => form_card(c, form, vim),
+        Some(form) => form_card(c, form),
         None => {
             container(text("Choisissez un modèle dans la liste, ou créez-en un.").color(c.muted))
                 .padding([20, 22])
@@ -394,11 +379,7 @@ fn section<'a>(
     .into()
 }
 
-fn form_card<'a>(
-    c: &'static Colors,
-    form: &'a TemplateForm,
-    vim: &VimView,
-) -> Element<'a, TemplatesMessage> {
+fn form_card<'a>(c: &'static Colors, form: &'a TemplateForm) -> Element<'a, TemplatesMessage> {
     let t = &form.draft;
     let (label, fg, bg) = status(c, t);
     let title = if t.id.is_none() {
@@ -499,18 +480,11 @@ fn form_card<'a>(
             row![
                 text(f.label()).size(13).font(SEMIBOLD).color(c.text),
                 space::horizontal(),
-                mode_indicator(c, vim, VimTarget::Template(f)),
             ]
             .align_y(Alignment::Center),
-            vim_editor(
-                c,
-                &form.contents[f as usize],
-                vim,
-                VimTarget::Template(f),
-                None,
-                move |action| TemplatesMessage::Edit(f, action),
-                move |key| TemplatesMessage::Vim(f, key),
-            )
+            text_area(c, &form.contents[f as usize], None, move |action| {
+                TemplatesMessage::Edit(f, action)
+            })
             .placeholder("Rien à insérer")
             .min_height(64)
             .padding(10),

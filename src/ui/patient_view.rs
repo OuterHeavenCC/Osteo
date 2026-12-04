@@ -21,7 +21,6 @@ use crate::model::template::Suggestion;
 use crate::model::text::excerpt;
 use crate::model::{Consultation, Invoice, Patient};
 use crate::theme::{BOLD, Colors, SEMIBOLD};
-use crate::vim::VimView;
 
 /// Tout ce qu'il faut pour afficher le dossier ouvert.
 ///
@@ -64,8 +63,6 @@ pub struct Dossier<'a> {
     /// La disposition de l'écran (séances, champs, colonne Drapeaux,
     /// largeurs maximales).
     pub layout: Layout,
-    /// Le mode Vim des zones de texte (consultation, antécédents, documents).
-    pub vim: VimView,
 }
 
 /// Longueur maximale (en caractères, « … » compris) de la note importante
@@ -130,7 +127,7 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
     let body: Element<'a, Message> = match d.tab {
         Tab::Informations => informations(c, p, max_width),
         Tab::History => match d.history_form {
-            Some(form) => history_form::view(c, form, &d.vim).map(Message::History),
+            Some(form) => history_form::view(c, form).map(Message::History),
             None => history(c, p, max_width),
         },
         Tab::Consultations => {
@@ -147,7 +144,6 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
                 d.billing,
                 author,
                 d.layout,
-                &d.vim,
                 d.suggestions,
             )
         }
@@ -157,7 +153,6 @@ pub fn view<'a>(c: &'static Colors, dossier: Option<Dossier<'a>>) -> Element<'a,
             d.document_form,
             d.confirm_delete_document,
             max_width,
-            &d.vim,
         ),
         Tab::Invoices => patient_invoices(c, &d),
     };
@@ -184,7 +179,6 @@ fn consultations<'a>(
     billing: Option<Billing<'a>>,
     author: impl Fn(&Consultation) -> Option<String>,
     layout: Layout,
-    vim: &VimView,
     suggestions: Vec<Suggestion>,
 ) -> Element<'a, Message> {
     let open = editor.and_then(|e| e.id());
@@ -200,7 +194,6 @@ fn consultations<'a>(
                 deletable,
                 closing,
                 layout.fields,
-                vim,
                 suggestions,
                 layout.side_panel,
             );
@@ -213,7 +206,7 @@ fn consultations<'a>(
     };
     let mut left = column![consultation].spacing(20).width(Length::Fill);
     if let Some(billing) = billing {
-        left = left.push(billing::view(c, billing, vim).map(Message::Billing));
+        left = left.push(billing::view(c, billing).map(Message::Billing));
     }
     let main: Element<'a, Message> = match aside {
         Some(aside) => row![left, aside].spacing(layout::SIDE_PANEL_SPACING).into(),
@@ -514,10 +507,9 @@ fn documents<'a>(
     form: Option<&'a DocumentForm>,
     confirm_delete: Option<i64>,
     max_width: f32,
-    vim: &VimView,
 ) -> Element<'a, Message> {
     if let Some(form) = form {
-        return document_form::view(c, form, vim).map(Message::Document);
+        return document_form::view(c, form).map(Message::Document);
     }
 
     let header = row![
