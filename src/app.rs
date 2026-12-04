@@ -4166,7 +4166,10 @@ impl Osteo {
                         ]
                         .into()
                     }
-                    None => self.main_view(),
+                    // Même forme qu'avec une fenêtre ouverte (pile dont
+                    // l'écran est le premier enfant) : la page dessous garde
+                    // son défilement à l'ouverture et à la fermeture.
+                    None => iced::widget::stack![self.main_view()].into(),
                 }
             }
         };
@@ -4283,9 +4286,13 @@ impl Osteo {
             ui::vline(colors),
             content
         ];
+        // L'écran est toujours le premier enfant d'une pile, menu ouvert ou
+        // non : si la racine changeait de forme (rangée seule ↔ pile), iced
+        // recréerait l'état des widgets dessous et la page active
+        // remonterait en haut à l'ouverture du menu.
         // Le menu reste dessiné pendant qu'il se referme.
         if !self.motion.user_menu_visible(user.menu_open, self.now) {
-            return screen.into();
+            return iced::widget::stack![screen].into();
         }
         // Le menu du praticien flotte à côté de son avatar, sans élargir le
         // rail. Un clic ailleurs le ferme (le calque transparent l'attrape
