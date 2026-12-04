@@ -6,11 +6,13 @@ Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 > **Projet en cours de développement et de test.** Il n'existe pas encore de
 > version stable : ne l'utilisez pas avec de vraies données de patients.
 
+![Une consultation dans Osteo (patient et données fictifs)](docs/capture-consultation.png)
+
 ## Fonctionnalités
 
 **Patients**
 - Dossier patient complet : état civil, coordonnées, mode de vie, antécédents, note importante.
-- Recherche instantanée par nom, prénom, nom de naissance ou téléphone (sans tenir compte des accents ni de la casse).
+- Recherche instantanée en pleine page par nom, prénom, nom de naissance, date de naissance ou téléphone (sans tenir compte des accents ni de la casse), au clavier (↑ ↓, Entrée) et accessible de partout avec Ctrl K.
 - Documents joints (PDF, JPEG, PNG) stockés dans la base, donc inclus dans les sauvegardes.
 - Suppression conforme au RGPD : tout ce qu'aucune facture ne référence est effacé, le reste est anonymisé.
 
@@ -18,7 +20,7 @@ Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 - Saisie libre par rubriques, avec enregistrement automatique.
 - Clôture de la séance avec décision de facturation (facturée ou non facturée, avec motif).
 - Modèles de consultation propres à chaque praticien : un motif reconnu (« lumbago », « torticolis »…) propose une trame qui remplit les rubriques vides, et une liste de drapeaux rouges à écarter, avec la conduite à tenir et une ligne à consigner dans l'anamnèse. Deux exemples fournis (lombalgie, cervicalgie), à relire avant usage.
-- Raccourcis Vim facultatifs dans toutes les zones de texte.
+- Drapeaux rouges et psychosociaux (orange, jaune, bleu, noir) à côté de la consultation, et questionnaires validés recommandés selon le motif et les drapeaux cochés.
 
 **Facturation** (règles françaises)
 - Numérotation `AAAA-NNNN` continue, par praticien.
@@ -29,6 +31,7 @@ Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 
 **Cabinet**
 - Plusieurs praticiens (mot de passe Argon2) et plusieurs cabinets, avec un SIRET par lieu d'exercice.
+- Connexion sans saisie, en option, sur son propre ordinateur : le mot de passe est gardé dans le trousseau du système et Osteo s'ouvre avec la session.
 - Rôle administrateur, mise en retrait d'un praticien, archivage d'un cabinet.
 - Tarifs propres à chaque praticien.
 - Tableau de bord : activité, chiffre d'affaires, encaissements, comparaison avec une période passée.
@@ -45,7 +48,7 @@ Elle tourne en local sur l'ordinateur, sans serveur ni navigateur.
 
 ## Installation
 
-Il n'existe pas encore de binaire publié : il faut compiler le programme.
+Des archives prêtes à l'emploi (Linux, Windows, macOS) sont publiées sur la page [Releases](https://github.com/OuterHeavenCC/Osteo/releases) du dépôt. Sinon, on peut compiler le programme.
 
 ### Prérequis
 
@@ -119,7 +122,6 @@ OSTEO_PDF=/tmp/facture.pdf cargo test apercu_facture -- --ignored
 | `src/db/` | Accès SQLite et migrations |
 | `src/invoicing/`, `src/pdf.rs`, `src/mail/` | Facturation, PDF, envoi des e-mails |
 | `src/import/` | Import depuis LibreOsteo |
-| `src/vim/` | Moteur des raccourcis Vim |
 | `assets/` | Modèle de facture Typst, polices Inter, icônes Lucide |
 
 ## Crédits
