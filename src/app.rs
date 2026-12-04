@@ -214,6 +214,10 @@ pub enum Message {
     DismissToast(u64),
     /// Minuterie des notifications : retire les informations expirées.
     ToastTick(Instant),
+    /// Une image à dessiner pendant une animation (voir `ui::motion`).
+    Frame(Instant),
+    /// Le pointeur entre sur une icône du rail, ou en sort (`None`).
+    RailHover(Option<Page>),
     /// L'utilisateur ferme la fenêtre.
     CloseRequested,
     /// La fenêtre a changé de taille (pixels logiques).
@@ -279,6 +283,15 @@ struct Session {
     cabinet: Option<Cabinet>,
 }
 
+/// Ce que `sync_motion` compare avant et après un message.
+#[derive(Debug, Clone, Copy)]
+struct MotionWatch {
+    main: bool,
+    page: Page,
+    user_menu_open: bool,
+    dialog_open: bool,
+}
+
 /// L'état complet de l'application.
 pub struct Osteo {
     db: Db,
@@ -292,7 +305,15 @@ pub struct Osteo {
     practitioner_names: HashMap<i64, String>,
     cabinets: Vec<Cabinet>,
     user_menu_open: bool,
+    /// Thème choisi. Pendant un fondu, les couleurs affichées viennent de
+    /// `motion` (voir `colors()`).
     theme: ThemeName,
+    /// État de toutes les animations.
+    motion: ui::motion::Motion,
+    /// L'instant de l'image en cours : mis à jour à chaque message, et à
+    /// chaque image pendant une animation. Les vues lisent les animations à
+    /// cet instant.
+    now: Instant,
     page: Page,
     dashboard: Dashboard,
     /// Consultations du praticien connecté, en résumé (pour le tableau de bord).
@@ -500,6 +521,8 @@ impl Osteo {
             cabinets: Vec::new(),
             user_menu_open: false,
             theme: ThemeName::default(),
+            motion: ui::motion::Motion::default(),
+            now: Instant::now(),
             page: Page::Patients,
             dashboard: Dashboard::new(Local::now().date_naive()),
             visits: Vec::new(),
@@ -596,10 +619,118 @@ impl Osteo {
         } else {
             Subscription::none()
         };
-        Subscription::batch([autosave, close, resize, tab, toasts])
+        // L'horloge des images ne tourne que pendant une animation : au
+        // repos, l'application ne redessine rien.
+        let frames = if self.wants_frames() {
+            iced::window::frames().map(Message::Frame)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([autosave, close, resize, tab, toasts, frames])
+    }
+
+    /// Faut-il recevoir une image à chaque rafraîchissement de l'écran ?
+    fn wants_frames(&self) -> bool {
+        self.motion.is_animating(self.now)
+            || self.toasts.is_animating(self.now)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.is_animating(self.now))
+    }
+
+    /// Les couleurs à afficher (celles d'un fondu de thème en cours, sinon
+    /// celles du thème choisi).
+    fn colors(&self) -> &'static crate::theme::Colors {
+        self.motion.palette(self.theme, self.now)
+    }
+
+    /// Ce que les animations surveillent, avant un message (voir
+    /// `sync_motion`).
+    fn motion_watch(&self) -> MotionWatch {
+        MotionWatch {
+            main: matches!(self.screen, Screen::Main),
+            page: self.page,
+            user_menu_open: self.user_menu_open,
+            dialog_open: self.dialog_open(),
+        }
+    }
+
+    /// Une fenêtre modale est-elle ouverte ?
+    fn dialog_open(&self) -> bool {
+        self.questionnaire_dialog.is_some()
+            || self.send_form.is_some()
+            || self.admin_form.is_some()
+            || self.delete_form.is_some()
+    }
+
+    /// Lance les animations d'après ce qui vient de changer. Centraliser ici
+    /// évite d'appeler `motion` à chacun des endroits qui changent de page
+    /// ou ferment le menu.
+    fn sync_motion(&mut self, before: MotionWatch) {
+        let now = self.now;
+        let enabled = self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.practitioner.profile.animations_enabled());
+        if enabled != self.motion.enabled() {
+            self.motion.set_enabled(enabled);
+        }
+        self.toasts.set_animated(enabled);
+        let after = self.motion_watch();
+        if !after.main {
+            // Écran de connexion : rien ne doit rester de la session.
+            if before.main {
+                self.motion.reset();
+            }
+            return;
+        }
+        if !before.main {
+            // Ouverture de session : tout est déjà en place, sans mouvement.
+            self.motion.place_rail(self.page);
+            self.motion.user_menu(self.user_menu_open, now);
+            self.motion.reset();
+            return;
+        }
+        if after.page != before.page && Page::ALL.contains(&after.page) {
+            if Page::ALL.contains(&before.page) {
+                self.motion.navigate(after.page, now);
+            } else {
+                // Depuis « Mon profil » (hors du rail) : pas de glissement.
+                self.motion.place_rail(after.page);
+            }
+        }
+        if after.user_menu_open != before.user_menu_open {
+            self.motion.user_menu(after.user_menu_open, now);
+        }
+        if after.dialog_open && !before.dialog_open {
+            self.motion.dialog_opened(now);
+        }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.now = Instant::now();
+        if let Message::Frame(at) = message {
+            self.now = self.now.max(at);
+        }
+        self.tell_editor_motion();
+        let before = self.motion_watch();
+        let task = self.handle(message);
+        self.sync_motion(before);
+        self.tell_editor_motion();
+        task
+    }
+
+    /// L'éditeur de consultation anime lui-même ses groupes de drapeaux : il
+    /// a besoin de l'instant et du réglage.
+    fn tell_editor_motion(&mut self) {
+        let (now, animated) = (self.now, self.motion.enabled());
+        if let Some(editor) = &mut self.editor {
+            editor.set_motion(now, animated);
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         // Les droits d'abord : un message refusé ne change rien d'autre que le
         // message d'erreur (les boutons sont masqués, mais on ne s'y fie pas).
         if let Some(refusal) = self.refusal(&message) {
@@ -676,6 +807,8 @@ impl Osteo {
                 self.search = query;
                 // La première ligne est mise en avant : Entrée l'ouvre.
                 self.highlighted = (!self.search.trim().is_empty()).then_some(0);
+                // Nouvelle recherche : le surlignage repart d'en haut, sans glisser.
+                self.motion.place_search(0);
                 // On écrit ailleurs que dans la consultation : plus de champ
                 // à refocaliser au redimensionnement.
                 if let Some(editor) = &mut self.editor {
@@ -1104,8 +1237,13 @@ impl Osteo {
                     self.open_patient(id);
                 }
             }
-            Message::DismissToast(id) => self.toasts.dismiss(id),
+            Message::DismissToast(id) => self.toasts.dismiss(id, self.now),
             Message::ToastTick(now) => self.toasts.expire(now),
+            Message::Frame(_) => {
+                self.motion.finish_theme(self.now);
+                self.toasts.purge(self.now);
+            }
+            Message::RailHover(page) => self.motion.rail_hover(page, self.now),
             Message::Escape => {
                 self.user_menu_open = false;
                 self.send_form = None;
@@ -2205,6 +2343,7 @@ impl Osteo {
             Some(i) => (i as i64 + i64::from(step)).clamp(0, count as i64 - 1) as usize,
         };
         self.highlighted = Some(next);
+        self.motion.search_highlight(next, self.now);
         match ui::patient_list::offset_to_show(next, self.patient_scroll, self.recent_shown()) {
             Some(y) => iced::widget::operation::scroll_to(
                 ui::patient_list::LIST_ID,
@@ -2285,9 +2424,19 @@ impl Osteo {
         }
     }
 
-    /// Seul endroit qui change le thème affiché.
+    /// Change le thème d'un coup (démarrage, écran de connexion).
     fn set_theme(&mut self, theme: ThemeName) {
         self.theme = theme;
+        self.motion.reset();
+    }
+
+    /// Change le thème par un fondu des couleurs (choix dans « Mon profil »).
+    /// Le fondu part des couleurs affichées à cet instant : changer encore de
+    /// thème pendant un fondu repart de là, sans saut.
+    fn set_theme_animated(&mut self, theme: ThemeName) {
+        let displayed = self.colors();
+        self.theme = theme;
+        self.motion.theme(displayed, theme, self.now);
     }
 
     fn open_consultation(&mut self, id: i64) {
@@ -2923,8 +3072,11 @@ impl Osteo {
             ProfileMessage::MailForget => self.forget_mail(),
             ProfileMessage::Save(section) => self.save_profile(section),
             ProfileMessage::ThemePicked(theme) => {
-                self.set_theme(theme);
+                self.set_theme_animated(theme);
                 self.change_profile(|p| p.theme = theme.code().to_string());
+            }
+            ProfileMessage::AnimationsPicked(choice) => {
+                self.change_profile(|p| p.animations = choice.code().to_string());
             }
             ProfileMessage::MailBody(action) => {
                 if let Some(form) = &mut self.profile_form {
@@ -3948,7 +4100,7 @@ impl Osteo {
     // ───────────────────────── Affichage ─────────────────────────
 
     pub fn view(&self) -> Element<'_, Message> {
-        let colors = self.theme.colors();
+        let colors = self.colors();
 
         let screen: Element<'_, Message> = match &self.screen {
             Screen::Setup(form) => ui::auth::setup_view(colors, form).map(Message::Auth),
@@ -3989,16 +4141,31 @@ impl Osteo {
                     })
                 };
                 match modal {
-                    Some(modal) => iced::widget::stack![
-                        self.main_view(),
-                        iced::widget::opaque(
-                            container(modal)
-                                .center(Length::Fill)
-                                .padding(ui::MODAL_MARGIN)
-                                .style(ui::style::backdrop(colors))
-                        ),
-                    ]
-                    .into(),
+                    Some(modal) => {
+                        // À l'ouverture : le voile s'assombrit en fondu, la
+                        // fenêtre apparaît en fondu en remontant de 8 px.
+                        // Elle est utilisable dès la première image.
+                        let t = self.motion.dialog_progress(self.now);
+                        let modal = ui::motion::fade(modal, colors.surface, colors.shape.radius, t);
+                        // Centrée : ce conteneur prend toute la largeur (la
+                        // fenêtre est en `Fill` + largeur max).
+                        let modal = container(modal)
+                            .padding(iced::Padding {
+                                top: (1.0 - t) * 16.0,
+                                ..iced::Padding::ZERO
+                            })
+                            .center_x(Length::Fill);
+                        iced::widget::stack![
+                            self.main_view(),
+                            iced::widget::opaque(
+                                container(modal)
+                                    .center(Length::Fill)
+                                    .padding(ui::MODAL_MARGIN)
+                                    .style(ui::style::backdrop(colors, t))
+                            ),
+                        ]
+                        .into()
+                    }
                     None => self.main_view(),
                 }
             }
@@ -4008,7 +4175,7 @@ impl Osteo {
         // (fenêtres comprises), sans rien décaler.
         iced::widget::stack![
             screen,
-            ui::toast::view(colors, &self.toasts, Message::DismissToast),
+            ui::toast::view(colors, &self.toasts, Message::DismissToast, self.now),
         ]
         .into()
     }
@@ -4019,7 +4186,7 @@ impl Osteo {
     }
 
     fn main_view(&self) -> Element<'_, Message> {
-        let colors = self.theme.colors();
+        let colors = self.colors();
 
         let content: Element<'_, Message> = match self.page {
             Page::Dashboard => {
@@ -4083,6 +4250,7 @@ impl Osteo {
                 (Some(form), Some(p)) => {
                     let status = ProfileStatus {
                         theme: self.theme,
+                        animations: p.profile.animations_enabled(),
                         stamp: self.stamp_preview.as_ref(),
                         signature: self.signature_preview.as_ref(),
                         cabinets: cabinet_choices(&self.cabinets),
@@ -4103,12 +4271,20 @@ impl Osteo {
         };
 
         let user = self.user_block();
+        let rail = ui::sidebar::RailMotion {
+            animated: self.motion.enabled(),
+            pill: Page::ALL
+                .contains(&self.page)
+                .then(|| self.motion.rail_position(self.now)),
+            hover: self.motion.rail_hover_levels(self.now),
+        };
         let screen = row![
-            ui::sidebar::view(colors, self.page, &user),
+            ui::sidebar::view(colors, self.page, &user, &rail),
             ui::vline(colors),
             content
         ];
-        if !user.menu_open {
+        // Le menu reste dessiné pendant qu'il se referme.
+        if !self.motion.user_menu_visible(user.menu_open, self.now) {
             return screen.into();
         }
         // Le menu du praticien flotte à côté de son avatar, sans élargir le
@@ -4118,16 +4294,36 @@ impl Osteo {
             iced::widget::mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::ToggleUserMenu),
         );
-        let menu = container(ui::sidebar::user_menu(colors, self.page, &user))
+        // Il « pousse » depuis l'avatar (dévoilement ancré en bas) en
+        // apparaissant en fondu. Les marges sont à l'intérieur du dévoilement
+        // pour que l'ombre du menu ne soit pas coupée.
+        let t = self.motion.user_menu_progress(self.now);
+        let popover = ui::motion::fade(
+            ui::sidebar::user_menu(colors, self.page, &user),
+            colors.surface,
+            colors.shape.radius,
+            t,
+        );
+        let popover = container(popover).padding(iced::Padding {
+            top: 24.0,
+            right: 24.0,
+            bottom: 12.0,
+            left: 8.0,
+        });
+        let menu = container(ui::reveal::reveal(popover, t, ui::reveal::Anchor::Bottom))
             .padding(iced::Padding {
-                left: ui::layout::SIDEBAR_COMPACT + 8.0,
-                bottom: 12.0,
+                left: ui::layout::SIDEBAR_COMPACT,
                 ..iced::Padding::ZERO
             })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_bottom(Length::Fill);
-        iced::widget::stack![screen, outside, menu].into()
+        if user.menu_open {
+            iced::widget::stack![screen, outside, menu].into()
+        } else {
+            // En train de se refermer : les clics vont déjà à l'écran.
+            iced::widget::stack![screen, menu].into()
+        }
     }
 
     fn user_block(&self) -> UserBlock {
@@ -4160,7 +4356,7 @@ impl Osteo {
     }
 
     fn patients_view(&self) -> Element<'_, Message> {
-        let colors = self.theme.colors();
+        let colors = self.colors();
         let visible = self.visible_patients();
         // La recherche *ou* le dossier, jamais les deux.
         let nothing_open = self.selected.is_none() && self.form.is_none();
@@ -4175,6 +4371,10 @@ impl Osteo {
                     total: self.patients.len(),
                     selected: self.selected,
                     highlighted: self.highlighted,
+                    highlight_at: self
+                        .motion
+                        .enabled()
+                        .then(|| self.motion.search_position(self.now)),
                     search: &self.search,
                     last_visits: &self.last_visits,
                     counts: &self.consultation_counts,
@@ -4212,7 +4412,7 @@ impl Osteo {
     /// Le dossier du patient sélectionné, ou le formulaire patient s'il est
     /// ouvert (avec « ‹ Patients » en tête).
     fn dossier_or_form(&self) -> Element<'_, Message> {
-        let colors = self.theme.colors();
+        let colors = self.colors();
         // Le formulaire remplace le dossier quand il est ouvert.
         // `.map(Message::Form)` emballe chaque `FormMessage` émis par le
         // formulaire dans un `Message` de l'application.
@@ -4304,7 +4504,7 @@ impl Osteo {
     }
 
     pub fn theme(&self) -> Theme {
-        self.theme.iced_theme()
+        crate::theme::iced_theme_for(self.colors(), self.theme.label())
     }
 }
 
@@ -9315,5 +9515,167 @@ mod tests {
         assert!(shown.text.chars().count() <= ui::patient_view::JOB_MAX);
         let _ = app.update(Message::TabSelected(Tab::Informations));
         let _ = app.view();
+    }
+
+    // ───────────────────────── Animations ─────────────────────────
+
+    mod animations {
+        use super::*;
+
+        /// Avance l'horloge des animations comme le ferait une image.
+        fn frame_after(app: &mut Osteo, ms: u64) {
+            let at = app.now + Duration::from_millis(ms);
+            let _ = app.update(Message::Frame(at));
+        }
+
+        #[test]
+        fn changer_de_page_lance_la_pastille_sans_retarder_la_page() {
+            let mut app = app();
+            let _ = app.update(Message::Navigate(Page::Dashboard));
+            frame_after(&mut app, 500);
+            let _ = app.update(Message::Navigate(Page::Invoices));
+            // La page a déjà changé ; seule la pastille est en route.
+            assert_eq!(app.page, Page::Invoices);
+            assert!(app.wants_frames());
+            frame_after(&mut app, 500);
+            assert!(!app.wants_frames(), "au repos : plus d'images");
+        }
+
+        #[test]
+        fn le_theme_choisi_passe_par_un_fondu_qui_finit_juste() {
+            let mut app = app();
+            let _ = app.update(Message::Navigate(Page::Profile));
+            frame_after(&mut app, 500);
+            let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
+                ThemeName::Sombre,
+            )));
+            assert_eq!(app.theme, ThemeName::Sombre);
+            assert!(app.wants_frames());
+            assert!(!std::ptr::eq(app.colors(), ThemeName::Sombre.colors()));
+            frame_after(&mut app, 500);
+            assert!(std::ptr::eq(app.colors(), ThemeName::Sombre.colors()));
+            assert!(!app.wants_frames());
+        }
+
+        #[test]
+        fn la_connexion_applique_le_theme_sans_fondu() {
+            let mut app = app();
+            let me = app.practitioner_id().unwrap();
+            let mut p = app.db.practitioner(me).unwrap();
+            p.profile.theme = "dracula".into();
+            app.db.update_practitioner(&p).unwrap();
+            let _ = app.update(Message::Lock);
+            login(&mut app, me, PASSWORD);
+            assert!(std::ptr::eq(app.colors(), ThemeName::Dracula.colors()));
+            assert!(!app.wants_frames());
+        }
+
+        #[test]
+        fn avec_aucune_animation_tout_est_instantane() {
+            let mut app = app();
+            let me = app.practitioner_id().unwrap();
+            let _ = app.update(Message::Navigate(Page::Profile));
+            let _ = app.update(Message::Profile(ProfileMessage::AnimationsPicked(
+                ui::profile_view::AnimationChoice::Aucune,
+            )));
+            assert!(
+                !app.db
+                    .practitioner(me)
+                    .unwrap()
+                    .profile
+                    .animations_enabled()
+            );
+            let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
+                ThemeName::Nord,
+            )));
+            assert!(std::ptr::eq(app.colors(), ThemeName::Nord.colors()));
+            let _ = app.update(Message::Navigate(Page::Invoices));
+            let _ = app.update(Message::ToggleUserMenu);
+            assert!(!app.wants_frames());
+
+            // Le réglage survit au verrouillage.
+            let _ = app.update(Message::Lock);
+            login(&mut app, me, PASSWORD);
+            assert!(!app.motion.enabled());
+        }
+
+        #[test]
+        fn un_groupe_de_drapeaux_se_deplie_puis_se_replie() {
+            let mut app = app();
+            let patient = app.patients[0].id.unwrap();
+            let _ = app.update(Message::PatientSelected(patient));
+            let _ = app.update(Message::TabSelected(Tab::Consultations));
+            let _ = app.update(Message::NewConsultation);
+            frame_after(&mut app, 500);
+            let _ = app.update(Message::Editor(EditorMessage::PsyGroup("jaune")));
+            let editor = app.editor.as_ref().unwrap();
+            assert!(editor.group_open("jaune"), "l'état change tout de suite");
+            assert!(editor.group_progress("jaune") < 1.0);
+            assert!(app.wants_frames());
+            frame_after(&mut app, 500);
+            assert_eq!(app.editor.as_ref().unwrap().group_progress("jaune"), 1.0);
+            assert!(!app.wants_frames());
+
+            // Repli : le contenu reste dessiné le temps de se replier.
+            let _ = app.update(Message::Editor(EditorMessage::PsyGroup("jaune")));
+            let editor = app.editor.as_ref().unwrap();
+            assert!(!editor.group_open("jaune"));
+            assert!(editor.group_progress("jaune") > 0.0);
+            let _ = app.view();
+            frame_after(&mut app, 500);
+            assert_eq!(app.editor.as_ref().unwrap().group_progress("jaune"), 0.0);
+        }
+
+        #[test]
+        fn entree_ouvre_la_ligne_visee_pendant_le_glissement() {
+            let mut app = app();
+            let _ = app.update(Message::Navigate(Page::Patients));
+            let _ = app.update(Message::SearchChanged("a".into()));
+            let visible: Vec<i64> = app.visible_patients().iter().filter_map(|p| p.id).collect();
+            assert!(visible.len() >= 3, "assez de patients de démonstration");
+            let _ = app.update(Message::SearchMove(1));
+            let _ = app.update(Message::SearchMove(1));
+            // Le surlignage est encore en route vers la 3e ligne…
+            assert!(app.motion.search_position(app.now) < 2.0);
+            let _ = app.view();
+            // … mais Entrée ouvre bien la 3e.
+            let _ = app.update(Message::SearchSubmit);
+            assert_eq!(app.selected, Some(visible[2]));
+        }
+
+        #[test]
+        fn une_fenetre_qui_s_ouvre_entre_en_fondu() {
+            let mut app = app();
+            let patient = app.patients[0].id.unwrap();
+            let _ = app.update(Message::PatientSelected(patient));
+            frame_after(&mut app, 500);
+            let _ = app.update(Message::DeletePatient(DeleteMessage::Open));
+            assert!(app.dialog_open());
+            assert!(app.motion.dialog_progress(app.now) < 1.0);
+            assert!(app.wants_frames());
+            let _ = app.view();
+            frame_after(&mut app, 500);
+            assert_eq!(app.motion.dialog_progress(app.now), 1.0);
+        }
+
+        #[test]
+        fn verrouiller_termine_les_animations() {
+            let mut app = app();
+            let _ = app.update(Message::ToggleUserMenu);
+            assert!(app.wants_frames());
+            let _ = app.update(Message::Lock);
+            assert!(!app.wants_frames());
+        }
+
+        #[test]
+        fn le_menu_du_praticien_reste_dessine_pendant_sa_fermeture() {
+            let mut app = app();
+            let _ = app.update(Message::ToggleUserMenu);
+            frame_after(&mut app, 500);
+            let _ = app.update(Message::ToggleUserMenu);
+            assert!(!app.user_menu_open);
+            assert!(app.motion.user_menu_visible(false, app.now));
+            let _ = app.view();
+        }
     }
 }

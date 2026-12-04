@@ -8,7 +8,9 @@
 
 use std::sync::LazyLock;
 
-use iced::widget::{Column, button, column, container, row, space, svg, text, tooltip};
+use iced::widget::{
+    Column, Stack, button, column, container, mouse_area, row, space, svg, text, tooltip,
+};
 use iced::{Alignment, Element, Length};
 
 use super::{Icon, avatar, hline, icon, layout, style};
@@ -17,6 +19,25 @@ use crate::theme::{Colors, SEMIBOLD};
 
 /// Largeur du menu flottant du praticien.
 pub const USER_MENU_WIDTH: f32 = 310.0;
+
+/// Hauteur d'une icône du rail (icône de 18 px + 10 px de marge en haut et
+/// en bas), et écart entre deux icônes. Fixes, pour que la pastille de la
+/// page active sache où se poser.
+const RAIL_ITEM_H: f32 = 38.0;
+const RAIL_GAP: f32 = 4.0;
+
+/// L'état des animations du rail, déjà calculé à l'instant affiché.
+pub struct RailMotion {
+    /// Faux : rail sans animation (comme avant), le fond des icônes vient
+    /// de leur style.
+    pub animated: bool,
+    /// Position de la pastille (en icônes depuis le haut) ; `None` si la page
+    /// active n'est pas dans le rail (« Mon profil »).
+    pub pill: Option<f32>,
+    /// Intensité du survol de chaque icône (0 → 1), dans l'ordre de
+    /// `Page::ALL`.
+    pub hover: Vec<f32>,
+}
 
 /// Ce que le menu latéral affiche du praticien connecté.
 pub struct UserBlock {
@@ -30,7 +51,12 @@ pub struct UserBlock {
 
 /// Le rail : une icône par page (libellé dans une bulle au survol), et
 /// l'avatar du praticien en bas.
-pub fn view(c: &'static Colors, current: Page, user: &UserBlock) -> Element<'static, Message> {
+pub fn view(
+    c: &'static Colors,
+    current: Page,
+    user: &UserBlock,
+    motion: &RailMotion,
+) -> Element<'static, Message> {
     // Le logo de l'application (`assets/osteo.svg`). Le dessin laisse une
     // marge transparente autour du carré : 36 px affichent un carré d'environ
     // 32 px.
@@ -42,17 +68,50 @@ pub fn view(c: &'static Colors, current: Page, user: &UserBlock) -> Element<'sta
 
     // Un bouton par page. `Column::with_children` accepte n'importe quel
     // itérateur d'éléments : pratique pour construire une liste.
-    let items = Column::with_children(Page::ALL.into_iter().map(|page| {
+    let items = Column::with_children(Page::ALL.into_iter().enumerate().map(|(i, page)| {
         let active = page == current;
         let color = if active { c.accent_text } else { c.text };
-        let item = button(container(icon(page.icon(), color)).center_x(Length::Fill))
+        let item = button(container(icon(page.icon(), color)).center(Length::Fill))
             .width(Length::Fill)
-            .padding([10, 0])
-            .style(style::nav_item(c, active))
+            .height(RAIL_ITEM_H)
+            .padding(0);
+        if !motion.animated {
+            let item = item
+                .style(style::nav_item(c, active))
+                .on_press(Message::Navigate(page));
+            return bubble(c, item, page.label().to_string());
+        }
+        // Animé : le fond de la page active est la pastille glissante posée
+        // dessous ; le survol apparaît en fondu (suivi par `mouse_area`).
+        let level = motion.hover.get(i).copied().unwrap_or(0.0);
+        let item = item
+            .style(style::nav_item_animated(c, active, level))
             .on_press(Message::Navigate(page));
-        bubble(c, item, page.label().to_string())
+        mouse_area(bubble(c, item, page.label().to_string()))
+            .on_enter(Message::RailHover(Some(page)))
+            .on_exit(Message::RailHover(None))
+            .into()
     }))
-    .spacing(4);
+    .spacing(RAIL_GAP);
+
+    // La pastille de la page active, dans un calque sous les icônes.
+    let items: Element<'static, Message> = match (motion.animated, motion.pill) {
+        (true, Some(position)) => {
+            let pill = column![
+                space().height(position * (RAIL_ITEM_H + RAIL_GAP)),
+                container(space())
+                    .width(Length::Fill)
+                    .height(RAIL_ITEM_H)
+                    .style(style::rounded_fill(c.accent_soft, c.shape.radius_small)),
+            ];
+            Stack::new()
+                .push(items)
+                .push_under(pill)
+                .width(Length::Fill)
+                .into()
+        }
+        _ => items.into(),
+    };
 
     // Le praticien connecté : son avatar ouvre / ferme son menu.
     let avatar_button =

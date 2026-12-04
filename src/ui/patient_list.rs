@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use chrono::NaiveDate;
 use iced::widget::{
-    Column, Row, button, column, container, rich_text, row, scrollable, space, span, text,
+    Column, Row, Stack, button, column, container, rich_text, row, scrollable, space, span, text,
     text_input,
 };
 use iced::{Alignment, Element, Length, Padding};
@@ -104,6 +104,9 @@ pub struct PatientList<'a, 'b> {
     pub selected: Option<i64>,
     /// La ligne mise en avant (Entrée l'ouvre).
     pub highlighted: Option<usize>,
+    /// Animations actives : position affichée du surlignage (en lignes),
+    /// qui glisse vers `highlighted`. `None` : surlignage sans animation.
+    pub highlight_at: Option<f32>,
     pub search: &'b str,
     pub last_visits: &'b HashMap<i64, NaiveDate>,
     pub counts: &'b HashMap<i64, ConsultationCount>,
@@ -122,6 +125,7 @@ pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Me
         total,
         selected,
         highlighted,
+        highlight_at,
         search,
         last_visits,
         counts,
@@ -194,23 +198,48 @@ pub fn view<'a>(c: &'static Colors, list: PatientList<'a, '_>) -> Element<'a, Me
             ..scroll
         };
         let (first, last) = window(patients.len(), from_rows);
+        // Avec les animations, la ligne surlignée n'a pas de cadre : un
+        // cadre glissant est posé dessous (voir plus bas).
+        let sliding = highlighted.and(highlight_at);
         let rows = patients[first..last].iter().enumerate().map(|(i, p)| {
             let id = p.id;
             let count = id.and_then(|id| counts.get(&id).copied());
             let last_visit = id.and_then(|id| last_visits.get(&id).copied());
+            let framed = match highlighted {
+                Some(h) => sliding.is_none() && h == first + i,
+                None => selected == id,
+            };
             line(
                 c,
                 p,
                 query.highlights(&p.full_name()),
                 last_visit,
                 count.unwrap_or_default(),
-                highlighted == Some(first + i) || (highlighted.is_none() && selected == id),
+                framed,
             )
         });
+        let rows: Element<'a, Message> = match sliding {
+            // Hors de la partie dessinée de la liste : pas de cadre.
+            Some(at) if at > first as f32 - 1.0 && at < last as f32 => {
+                let frame = column![
+                    space().height((at - first as f32) * STRIDE + c.shape.border_width),
+                    container(space())
+                        .width(Length::Fill)
+                        .height(STRIDE - c.shape.border_width)
+                        .style(style::list_frame(c)),
+                ];
+                Stack::new()
+                    .push(Column::new().extend(rows))
+                    .push_under(frame)
+                    .width(Length::Fill)
+                    .into()
+            }
+            _ => Column::new().extend(rows).into(),
+        };
         Column::new()
             .push(table_head(c))
             .push(space().height(first as f32 * STRIDE))
-            .extend(rows)
+            .push(rows)
             .push(space().height((patients.len() - last) as f32 * STRIDE))
             .push(container(footer(c, patients.len())).padding([12, 20]))
             .into()

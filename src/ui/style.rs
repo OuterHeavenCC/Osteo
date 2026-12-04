@@ -170,6 +170,55 @@ pub fn nav_item(
     }
 }
 
+/// Icône du rail quand les animations sont actives : pas de fond pour la
+/// page active (la pastille glissante est dessous), et un fond de survol
+/// d'intensité `hover` (0 → 1) qui apparaît en fondu.
+pub fn nav_item_animated(
+    c: &'static Colors,
+    active: bool,
+    hover: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| {
+        let background = (!active && hover > 0.0).then(|| {
+            Color {
+                a: c.chip.a * hover.clamp(0.0, 1.0),
+                ..c.chip
+            }
+            .into()
+        });
+        button::Style {
+            background,
+            text_color: if active { c.accent_text } else { c.text },
+            border: Border::default().rounded(c.shape.radius_small),
+            ..Default::default()
+        }
+    }
+}
+
+/// Fond uni aux coins arrondis.
+pub fn rounded_fill(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color.into()),
+        border: Border::default().rounded(radius),
+        ..Default::default()
+    }
+}
+
+/// Le voile derrière une fenêtre modale : la page s'assombrit (aucun texte
+/// n'est posé dessus). `t` (0 → 1) suit son apparition en fondu.
+pub fn backdrop(c: &'static Colors, t: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(
+            Color {
+                a: 0.45 * t.clamp(0.0, 1.0),
+                ..c.text
+            }
+            .into(),
+        ),
+        ..Default::default()
+    }
+}
+
 /// Ligne de la liste des patients : encadrée si sélectionnée.
 pub fn list_item(
     c: &'static Colors,
@@ -190,6 +239,16 @@ pub fn list_item(
     }
 }
 
+/// Le cadre glissant de la ligne surlignée (recherche, avec animations) :
+/// même apparence que `list_item` sélectionné.
+pub fn list_frame(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(c.surface.into()),
+        border: outline(c, c.input_border),
+        ..Default::default()
+    }
+}
+
 /// Bouton « réussi » (texte d'accent sur fond d'accent pâle, la paire du
 /// menu actif) : par exemple « Envoyée le 27/11 ».
 pub fn success_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -204,15 +263,6 @@ pub fn success_button(c: &'static Colors) -> impl Fn(&Theme, button::Status) -> 
                 c.accent_soft
             },
         ),
-        ..Default::default()
-    }
-}
-
-/// Le voile derrière une fenêtre modale : la page s'assombrit (aucun texte
-/// n'est posé directement dessus).
-pub fn backdrop(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Color { a: 0.45, ..c.text }.into()),
         ..Default::default()
     }
 }
@@ -239,7 +289,7 @@ pub fn alert_button(
 }
 
 /// Couleurs (texte, fond) d'une notification selon sa nature.
-fn toast_colors(c: &Colors, kind: ToastKind) -> (Color, Color) {
+pub fn toast_colors(c: &Colors, kind: ToastKind) -> (Color, Color) {
     match kind {
         ToastKind::Info => (c.accent_text, c.accent_soft),
         ToastKind::Error => (c.danger, c.danger_soft),

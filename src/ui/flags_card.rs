@@ -6,6 +6,7 @@ use iced::widget::{Column, Row, button, checkbox, column, container, row, space,
 use iced::{Alignment, Element, Length};
 
 use super::consultation_editor::{ConsultationEditor, EditorMessage};
+use super::reveal::{Anchor, reveal};
 use super::{hline, style};
 use crate::model::flags::{ColorState, FlagColor, RED_HINT, RED_SIGNS};
 use crate::model::questionnaire::by_code;
@@ -131,6 +132,16 @@ fn chip<'a>(
 /// Au-delà, un sous-titre ne tiendrait pas sur une ligne dans la colonne.
 const SUBTITLE_MAX: usize = 24;
 
+/// Marge du contenu d'un groupe déplié : aligné après la pastille, et
+/// séparé de l'en-tête. L'écart est dans le contenu (et non un espacement
+/// de colonne) pour se replier avec lui, sans saut à la fin.
+const BODY_PADDING: iced::Padding = iced::Padding {
+    top: 6.0,
+    right: 0.0,
+    bottom: 0.0,
+    left: 19.0,
+};
+
 /// L'en-tête cliquable d'un groupe : pastille, nom, sous-titre, état.
 #[allow(clippy::too_many_arguments)]
 fn group_header<'a>(
@@ -180,6 +191,7 @@ fn red_group<'a>(
 ) -> Element<'a, EditorMessage> {
     let review = editor.flags();
     let open = editor.group_open("rouge");
+    let shown = editor.group_progress("rouge");
     let applied = editor.applied_template().filter(|t| !t.flags.is_empty());
     let red = review.red_state();
     let state = match (applied, red) {
@@ -194,7 +206,7 @@ fn red_group<'a>(
         (None, ColorState::Nothing) => c.accent_text,
         _ => c.muted,
     };
-    let mut group = Column::new().spacing(6).push(group_header(
+    let mut group = Column::new().push(group_header(
         c,
         FlagDot::Red,
         "Rouge",
@@ -204,11 +216,12 @@ fn red_group<'a>(
         "rouge",
         open,
     ));
-    if !open {
+    // Replié (et fini de se replier) : l'en-tête seul.
+    if shown <= 0.0 {
         return group.into();
     }
     if let Some(t) = applied {
-        group = group.push(
+        group = group.push(reveal(
             column![
                 text(format!(
                     "Les {} drapeaux rouges du modèle {} se vérifient dans son panneau \
@@ -224,8 +237,10 @@ fn red_group<'a>(
                     .on_press(EditorMessage::ShowRedFlags),
             ]
             .spacing(6)
-            .padding(iced::padding::left(19)),
-        );
+            .padding(BODY_PADDING),
+            shown,
+            Anchor::Top,
+        ));
         return group.into();
     }
     let mut items = Column::new()
@@ -247,7 +262,9 @@ fn red_group<'a>(
         closed,
         EditorMessage::RedNothing,
     ));
-    group.push(items.padding(iced::padding::left(19))).into()
+    group
+        .push(reveal(items.padding(BODY_PADDING), shown, Anchor::Top))
+        .into()
 }
 
 /// « Rien de notable » : sous les signes d'une couleur.
@@ -280,6 +297,7 @@ fn color_group<'a>(
 ) -> Element<'a, EditorMessage> {
     let review = editor.flags();
     let open = editor.group_open(color.code());
+    let shown = editor.group_progress(color.code());
     let state = review.state(color);
     let (label, state_color) = match state {
         ColorState::Unexamined => ("à examiner".to_string(), c.muted),
@@ -287,7 +305,7 @@ fn color_group<'a>(
         ColorState::Checked(1) => ("1 coché".to_string(), c.text),
         ColorState::Checked(n) => (format!("{n} cochés"), c.text),
     };
-    let group = Column::new().spacing(6).push(group_header(
+    let group = Column::new().push(group_header(
         c,
         color_dot(color),
         color.name(),
@@ -297,7 +315,7 @@ fn color_group<'a>(
         color.code(),
         open,
     ));
-    if !open {
+    if shown <= 0.0 {
         return group.into();
     }
     let mut items = Column::new()
@@ -328,7 +346,9 @@ fn color_group<'a>(
         closed,
         EditorMessage::PsyNothing(color),
     ));
-    group.push(items.padding(iced::padding::left(19))).into()
+    group
+        .push(reveal(items.padding(BODY_PADDING), shown, Anchor::Top))
+        .into()
 }
 
 /// Une case à cocher, avec sous son libellé les questionnaires liés.

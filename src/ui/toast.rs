@@ -9,12 +9,21 @@
 //! `Instant::now()` quand elle ajoute un message, et l'abonnement `ToastTick`
 //! le fournit pour l'expiration. Les tests peuvent ainsi « avancer le temps »
 //! en passant un instant futur, sans jamais attendre.
+//!
+//! Animations (si `set_animated(true)`) : une notification entre en glissant
+//! depuis la droite en apparaissant en fondu ; une notification qui expire ou
+//! qu'on ferme n'est pas retirée tout de suite : elle reste dessinée le temps
+//! de s'effacer et de se replier (`motion::TOAST`), et celles d'en dessous
+//! remontent en douceur. Elle ne compte déjà plus (`items`, doublons,
+//! maximum) : seul son dessin dure.
 
 use std::time::{Duration, Instant};
 
 use iced::widget::{Column, button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
+use super::motion::{self, ease_out};
+use super::reveal::{Anchor, reveal};
 use super::style;
 use crate::theme::Colors;
 
@@ -42,13 +51,26 @@ pub struct Toast {
     pub text: String,
     /// Moment d'apparition (remis à jour quand une information est répétée).
     pub shown_at: Instant,
+    /// Moment de la première apparition (pour l'animation d'entrée).
+    born: Instant,
+    /// Moment où elle a commencé à s'effacer (expirée ou fermée).
+    leaving: Option<Instant>,
+}
+
+impl Toast {
+    fn is_live(&self) -> bool {
+        self.leaving.is_none()
+    }
 }
 
 /// La pile des notifications, de la plus ancienne à la plus récente.
 #[derive(Debug, Default)]
 pub struct Toasts {
+    /// Toutes les notifications dessinées, y compris celles qui s'effacent.
     items: Vec<Toast>,
     next_id: u64,
+    /// Animations actives (réglage du praticien) ; faux par défaut.
+    animated: bool,
 }
 
 impl Toasts {
@@ -61,7 +83,7 @@ impl Toasts {
         if let Some(existing) = self
             .items
             .iter_mut()
-            .find(|t| t.kind == kind && t.text == text)
+            .find(|t| t.is_live() && t.kind == kind && t.text == text)
         {
             if kind == ToastKind::Info {
                 existing.shown_at = now;
@@ -73,29 +95,75 @@ impl Toasts {
             kind,
             text,
             shown_at: now,
+            born: now,
+            leaving: None,
         });
         self.next_id += 1;
-        while self.items.len() > MAX_TOASTS {
+        // Le maximum ne compte que les notifications vivantes ; celle qui
+        // part en trop disparaît sans animation.
+        while self.items.iter().filter(|t| t.is_live()).count() > MAX_TOASTS {
             let oldest = self
                 .items
                 .iter()
-                .position(|t| t.kind == ToastKind::Info)
+                .position(|t| t.is_live() && t.kind == ToastKind::Info)
+                .or_else(|| self.items.iter().position(Toast::is_live))
                 .unwrap_or(0);
             self.items.remove(oldest);
         }
     }
 
-    /// Retire les informations affichées depuis au moins `TOAST_LIFETIME`.
-    /// Les erreurs ne sont jamais retirées ici.
-    pub fn expire(&mut self, now: Instant) {
+    /// Active ou coupe les animations. Couper retire tout de suite les
+    /// notifications en train de s'effacer.
+    pub fn set_animated(&mut self, on: bool) {
+        self.animated = on;
+        if !on {
+            self.items.retain(Toast::is_live);
+        }
+    }
+
+    /// Retire `t` : il commence à s'effacer (renvoie vrai : on le garde
+    /// encore), ou disparaît tout de suite sans animation (faux).
+    fn retire(animated: bool, t: &mut Toast, now: Instant) -> bool {
+        if animated {
+            t.leaving.get_or_insert(now);
+        }
+        animated
+    }
+
+    /// Oublie les notifications qui ont fini de s'effacer.
+    pub fn purge(&mut self, now: Instant) {
         self.items.retain(|t| {
-            t.kind == ToastKind::Error || now.saturating_duration_since(t.shown_at) < TOAST_LIFETIME
+            t.leaving
+                .is_none_or(|at| now.saturating_duration_since(at) < motion::TOAST)
         });
     }
 
+    /// Une notification est-elle en train d'entrer ou de s'effacer ?
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.animated
+            && self.items.iter().any(|t| {
+                t.leaving.is_some() || now.saturating_duration_since(t.born) < motion::TOAST
+            })
+    }
+
+    /// Retire les informations affichées depuis au moins `TOAST_LIFETIME`.
+    /// Les erreurs ne sont jamais retirées ici.
+    pub fn expire(&mut self, now: Instant) {
+        let animated = self.animated;
+        self.items.retain_mut(|t| {
+            let expired = t.is_live()
+                && t.kind == ToastKind::Info
+                && now.saturating_duration_since(t.shown_at) >= TOAST_LIFETIME;
+            !expired || Self::retire(animated, t, now)
+        });
+        self.purge(now);
+    }
+
     /// Ferme une notification (sans effet si elle a déjà disparu).
-    pub fn dismiss(&mut self, id: u64) {
-        self.items.retain(|t| t.id != id);
+    pub fn dismiss(&mut self, id: u64, now: Instant) {
+        let animated = self.animated;
+        self.items
+            .retain_mut(|t| t.id != id || Self::retire(animated, t, now));
     }
 
     pub fn clear(&mut self) {
@@ -105,16 +173,20 @@ impl Toasts {
     /// Vrai s'il y a au moins une information à faire expirer : c'est ce qui
     /// décide si la minuterie tourne.
     pub fn has_expiring(&self) -> bool {
-        self.items.iter().any(|t| t.kind == ToastKind::Info)
+        self.items
+            .iter()
+            .any(|t| t.is_live() && t.kind == ToastKind::Info)
     }
 
-    pub fn items(&self) -> &[Toast] {
-        &self.items
+    /// Les notifications affichées (sans celles qui s'effacent).
+    #[cfg(test)]
+    pub fn items(&self) -> Vec<&Toast> {
+        self.items.iter().filter(|t| t.is_live()).collect()
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.iter().all(|t| !t.is_live())
     }
 }
 
@@ -125,13 +197,27 @@ pub fn view<'a, M: Clone + 'a>(
     c: &'static Colors,
     toasts: &'a Toasts,
     on_close: impl Fn(u64) -> M,
+    now: Instant,
 ) -> Element<'a, M> {
-    let cards: Column<'a, M> = column(toasts.items().iter().map(|toast| {
+    let progress = |since: Instant| {
+        let elapsed = now.saturating_duration_since(since).as_secs_f32();
+        ease_out(elapsed / motion::TOAST.as_secs_f32())
+    };
+    let cards: Column<'a, M> = column(toasts.items.iter().map(|toast| {
+        // Entrée : 0 → 1 ; sortie : 1 → 0. Sans animation, toujours 1.
+        let (enter, stay) = if toasts.animated {
+            (
+                progress(toast.born),
+                toast.leaving.map_or(1.0, |at| 1.0 - progress(at)),
+            )
+        } else {
+            (1.0, 1.0)
+        };
         let color = match toast.kind {
             ToastKind::Info => c.accent_text,
             ToastKind::Error => c.danger,
         };
-        container(
+        let card = container(
             row![
                 text(toast.text.as_str()).color(color).width(Length::Fill),
                 button(text("×").color(color))
@@ -144,10 +230,23 @@ pub fn view<'a, M: Clone + 'a>(
         )
         .padding([10, 12])
         .width(Length::Fill)
-        .style(style::toast(c, toast.kind))
-        .into()
+        .style(style::toast(c, toast.kind));
+        // Fondu (entrée et sortie confondues) et glissement depuis la droite.
+        let card = motion::fade(
+            card,
+            style::toast_colors(c, toast.kind).1,
+            c.shape.radius_small,
+            enter.min(stay),
+        );
+        let card = container(card).padding(iced::Padding {
+            left: (1.0 - enter) * 24.0,
+            // L'écart entre deux cartes est dans le dévoilement : il se
+            // replie avec la carte qui part.
+            bottom: 8.0,
+            ..iced::Padding::ZERO
+        });
+        reveal(card, stay, Anchor::Top).into()
     }))
-    .spacing(8)
     .max_width(360);
 
     container(cards)
@@ -169,6 +268,66 @@ mod tests {
 
     fn texts(toasts: &Toasts) -> Vec<&str> {
         toasts.items().iter().map(|t| t.text.as_str()).collect()
+    }
+
+    fn animated() -> Toasts {
+        let mut toasts = Toasts::default();
+        toasts.set_animated(true);
+        toasts
+    }
+
+    #[test]
+    fn animee_une_information_expire_toujours_apres_cinq_secondes() {
+        let t0 = Instant::now();
+        let mut toasts = animated();
+        toasts.push(ToastKind::Info, "Fiche enregistrée.", t0);
+        assert!(toasts.is_animating(t0), "elle entre");
+        toasts.expire(t0 + secs(4));
+        assert_eq!(texts(&toasts), ["Fiche enregistrée."]);
+        assert!(!toasts.is_animating(t0 + secs(4)));
+        toasts.expire(t0 + secs(5));
+        // Elle ne compte plus, mais s'efface encore un instant.
+        assert!(toasts.is_empty());
+        assert!(!toasts.has_expiring());
+        assert!(toasts.is_animating(t0 + secs(5)));
+        toasts.purge(t0 + secs(5) + motion::TOAST);
+        assert!(!toasts.is_animating(t0 + secs(6)));
+        assert!(toasts.items.is_empty(), "retirée pour de bon");
+    }
+
+    #[test]
+    fn animee_la_croix_marche_des_l_entree() {
+        let t0 = Instant::now();
+        let mut toasts = animated();
+        toasts.push(ToastKind::Error, "Échec.", t0);
+        let id = toasts.items()[0].id;
+        toasts.dismiss(id, t0 + Duration::from_millis(50));
+        assert!(toasts.is_empty());
+        // Une erreur ne s'efface jamais seule.
+        toasts.push(ToastKind::Error, "Autre échec.", t0);
+        toasts.expire(t0 + secs(60));
+        assert_eq!(texts(&toasts), ["Autre échec."]);
+    }
+
+    #[test]
+    fn animee_un_meme_message_peut_revenir_pendant_que_l_ancien_s_efface() {
+        let t0 = Instant::now();
+        let mut toasts = animated();
+        toasts.push(ToastKind::Info, "a", t0);
+        toasts.expire(t0 + secs(5));
+        toasts.push(ToastKind::Info, "a", t0 + secs(5));
+        assert_eq!(texts(&toasts), ["a"]);
+    }
+
+    #[test]
+    fn couper_les_animations_retire_celles_qui_s_effacent() {
+        let t0 = Instant::now();
+        let mut toasts = animated();
+        toasts.push(ToastKind::Info, "a", t0);
+        toasts.expire(t0 + secs(5));
+        toasts.set_animated(false);
+        assert!(toasts.items.is_empty());
+        assert!(!toasts.is_animating(t0 + secs(5)));
     }
 
     #[test]
@@ -218,9 +377,9 @@ mod tests {
         toasts.push(ToastKind::Error, "e", t0);
         toasts.push(ToastKind::Info, "i", t0);
         let error_id = toasts.items()[0].id;
-        toasts.dismiss(999);
+        toasts.dismiss(999, Instant::now());
         assert_eq!(toasts.items().len(), 2);
-        toasts.dismiss(error_id);
+        toasts.dismiss(error_id, Instant::now());
         assert_eq!(texts(&toasts), ["i"]);
     }
 

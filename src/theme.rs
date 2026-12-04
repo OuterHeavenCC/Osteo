@@ -444,7 +444,7 @@ pub const GRUVBOX_LIGHT: Colors = Colors {
 /// Les thèmes disponibles, choisis dans les paramètres. L'ordre est celui
 /// du menu : Clair et Sombre d'abord, puis les familles par ordre
 /// alphabétique, variante claire avant la sombre.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeName {
     #[default]
     Clair,
@@ -542,22 +542,175 @@ impl ThemeName {
             ThemeName::TokyoNight => "Tokyo Night",
         }
     }
-    /// Le thème Iced correspondant, utilisé par les widgets que l'on ne
-    /// stylise pas nous-mêmes (barres de défilement, cases à cocher…).
-    pub fn iced_theme(self) -> Theme {
-        let c = self.colors();
-        Theme::custom(
-            self.label(),
-            Palette {
-                background: c.background,
-                text: c.text,
-                primary: c.accent,
-                success: c.accent,
-                warning: c.warning,
-                danger: c.danger,
-            },
-        )
+}
+
+/// Le thème Iced correspondant à une palette (y compris une palette
+/// intermédiaire pendant un fondu de thème), utilisé par les widgets que
+/// l'on ne stylise pas nous-mêmes (barres de défilement, cases à cocher…).
+pub fn iced_theme_for(c: &Colors, name: &str) -> Theme {
+    Theme::custom(
+        name.to_string(),
+        Palette {
+            background: c.background,
+            text: c.text,
+            primary: c.accent,
+            success: c.accent,
+            warning: c.warning,
+            danger: c.danger,
+        },
+    )
+}
+
+// ───────────────────────── Fondu entre deux thèmes ─────────────────────────
+
+/// Nombre de palettes intermédiaires d'un fondu de thème (un pas toutes les
+/// ~19 ms pour un fondu de 300 ms : invisible à l'œil).
+pub const THEME_STEPS: u8 = 16;
+
+/// Nombre maximal de palettes intermédiaires gardées en mémoire. Au-delà,
+/// les changements de thème deviennent instantanés.
+const BLEND_CACHE_MAX: usize = 4096;
+
+/// Luminance relative d'une couleur (définition WCAG 2).
+fn luminance(c: Color) -> f32 {
+    0.2126 * to_linear(c.r) + 0.7152 * to_linear(c.g) + 0.0722 * to_linear(c.b)
+}
+
+/// Rapport de contraste entre deux couleurs, de 1:1 à 21:1.
+fn contrast(a: Color, b: Color) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// sRGB → lumière linéaire (une composante).
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// Lumière linéaire → sRGB (une composante).
+fn to_srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Mélange de deux couleurs, en lumière linéaire : le milieu d'un blanc et
+/// d'un noir est alors un gris clair (moitié de la lumière), sur lequel le
+/// texte foncé reste lisible. Exact aux extrémités (`t = 0` donne `a`,
+/// `t = 1` donne `b`).
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let ch = |x: f32, y: f32| to_srgb(to_linear(x) * (1.0 - t) + to_linear(y) * t);
+    Color {
+        r: ch(a.r, b.r),
+        g: ch(a.g, b.g),
+        b: ch(a.b, b.b),
+        a: a.a * (1.0 - t) + b.a * t,
+    }
+}
+
+/// Mélange de deux palettes : `t = 0` donne `a`, `t = 1` donne `b`. Chaque
+/// couleur est mélangée composante par composante ; la forme (arrondis,
+/// bordures) ne se mélange pas : celle de `a` jusqu'à mi-chemin, puis celle
+/// de `b`.
+///
+/// Les couleurs de texte, elles, ne se mélangent pas : à chaque pas, on
+/// garde celles des deux thèmes qui contrastent le mieux avec le fond du
+/// moment. Sans cela, à mi-fondu entre un thème clair et un sombre, texte
+/// et fond deviendraient tous deux gris moyen, et illisibles. Le texte
+/// reste ainsi franchement clair ou foncé sur un fond qui, lui, passe en
+/// douceur.
+pub fn blend(a: &Colors, b: &Colors, t: f32) -> Colors {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: Color, y: Color| mix(x, y, t);
+    let surface = m(a.surface, b.surface);
+    let use_b = contrast(b.text, surface) >= contrast(a.text, surface);
+    let fg = |x: Color, y: Color| if use_b { y } else { x };
+    // Quelque part entre un fond sombre et un fond clair, le fond passe par
+    // un gris où aucun texte des deux thèmes n'est assez lisible : pour ces
+    // un ou deux pas, du noir ou du blanc pur (au moins 4,5:1 sur ce gris).
+    let text = {
+        let chosen = fg(a.text, b.text);
+        if contrast(chosen, surface) >= 4.5 {
+            chosen
+        } else if contrast(Color::BLACK, surface) >= contrast(Color::WHITE, surface) {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        }
+    };
+    Colors {
+        background: m(a.background, b.background),
+        surface: m(a.surface, b.surface),
+        surface_alt: m(a.surface_alt, b.surface_alt),
+        border: m(a.border, b.border),
+        input_border: m(a.input_border, b.input_border),
+        text,
+        muted: fg(a.muted, b.muted),
+        accent: m(a.accent, b.accent),
+        accent_soft: m(a.accent_soft, b.accent_soft),
+        accent_text: fg(a.accent_text, b.accent_text),
+        accent_hover: m(a.accent_hover, b.accent_hover),
+        on_accent: fg(a.on_accent, b.on_accent),
+        focus: m(a.focus, b.focus),
+        danger: m(a.danger, b.danger),
+        danger_soft: m(a.danger_soft, b.danger_soft),
+        warning: m(a.warning, b.warning),
+        warning_soft: m(a.warning_soft, b.warning_soft),
+        chip: m(a.chip, b.chip),
+        shape: if t < 0.5 { a.shape } else { b.shape },
+    }
+}
+
+/// La palette intermédiaire n° `step` (sur `THEME_STEPS`) du fondu de `from`
+/// vers `to`.
+///
+/// Toutes les vues reçoivent des couleurs `&'static Colors` (valables pendant
+/// toute la vie du programme). Une palette calculée à la volée ne l'est pas ;
+/// on la garde donc une fois pour toutes dans un cache (`Box::leak` la rend
+/// permanente). Un fondu crée au plus 15 palettes (≈ 7 Ko) et le cache est
+/// borné : plein, il renvoie `None` et l'appelant saute au thème final.
+///
+/// `from` est identifiée par son adresse : c'est soit un thème, soit une
+/// palette intermédiaire déjà gardée (fondu interrompu), donc toujours la
+/// même adresse pour les mêmes couleurs.
+pub fn blended(from: &'static Colors, to: ThemeName, step: u8) -> Option<&'static Colors> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (usize, ThemeName, u8);
+    static CACHE: LazyLock<Mutex<HashMap<Key, &'static Colors>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    if step == 0 {
+        return Some(from);
+    }
+    if step >= THEME_STEPS {
+        return Some(to.colors());
+    }
+    let key = (std::ptr::from_ref(from) as usize, to, step);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = cache.get(&key) {
+        return Some(found);
+    }
+    if cache.len() >= BLEND_CACHE_MAX {
+        return None;
+    }
+    let t = f32::from(step) / f32::from(THEME_STEPS);
+    let palette: &'static Colors = Box::leak(Box::new(blend(from, to.colors(), t)));
+    cache.insert(key, palette);
+    Some(palette)
 }
 
 /// `Display` permet d'afficher le thème dans un menu déroulant (`pick_list`
@@ -582,22 +735,55 @@ pub const BOLD: Font = Font {
 mod tests {
     use super::*;
 
-    /// Luminance relative d'une couleur (définition WCAG 2).
-    fn luminance(c: Color) -> f32 {
-        let channel = |v: f32| {
-            if v <= 0.040_45 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    fn same(a: &Colors, b: &Colors) -> bool {
+        format!("{a:?}") == format!("{b:?}")
     }
 
-    /// Rapport de contraste entre deux couleurs, de 1:1 à 21:1.
-    fn contrast(a: Color, b: Color) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    #[test]
+    fn le_melange_commence_et_finit_sur_les_palettes() {
+        let (a, b) = (&CLAIR, &SOMBRE);
+        assert!(same(&blend(a, b, 0.0), a));
+        assert!(same(&blend(a, b, 1.0), b));
+        let mid = blend(a, b, 0.5);
+        let lo = a.background.r.min(b.background.r);
+        let hi = a.background.r.max(b.background.r);
+        assert!(mid.background.r > lo && mid.background.r < hi);
+    }
+
+    #[test]
+    fn le_texte_reste_lisible_a_chaque_pas_du_fondu() {
+        // Entre chaque paire de thèmes, à chaque pas du fondu, le texte doit
+        // rester lisible sur le fond des cartes.
+        for from in ThemeName::ALL {
+            for to in ThemeName::ALL {
+                for step in 0..=THEME_STEPS {
+                    let t = f32::from(step) / f32::from(THEME_STEPS);
+                    let c = blend(from.colors(), to.colors(), t);
+                    let ratio = contrast(c.text, c.surface);
+                    let min = 4.5;
+                    assert!(
+                        ratio >= min,
+                        "{from:?} → {to:?}, pas {step} : contraste {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn les_palettes_intermediaires_sont_gardees() {
+        let from = ThemeName::Clair.colors();
+        assert!(std::ptr::eq(
+            blended(from, ThemeName::Nord, 0).unwrap(),
+            from
+        ));
+        let p1 = blended(from, ThemeName::Nord, 5).unwrap();
+        let p2 = blended(from, ThemeName::Nord, 5).unwrap();
+        assert!(std::ptr::eq(p1, p2), "même pas → même palette");
+        assert!(std::ptr::eq(
+            blended(from, ThemeName::Nord, THEME_STEPS).unwrap(),
+            ThemeName::Nord.colors()
+        ));
     }
 
     #[test]

@@ -141,6 +141,7 @@ pub enum ProfileMessage {
     Save(Section),
     // Réglages immédiats (traités par l'application).
     ThemePicked(ThemeName),
+    AnimationsPicked(AnimationChoice),
     DefaultCabinetPicked(CabinetChoice),
     /// Case « Ouvrir Osteo sans mot de passe… » (enregistrée par le bouton).
     AutoUnlockToggled(bool),
@@ -584,9 +585,47 @@ fn validate_rates(inputs: &[RateInput]) -> Result<Vec<Rate>, String> {
 
 // ───────────────────────────── Affichage ─────────────────────────────
 
+/// Le choix « Animations » des préférences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationChoice {
+    Normales,
+    Aucune,
+}
+
+impl AnimationChoice {
+    pub const ALL: [AnimationChoice; 2] = [AnimationChoice::Normales, AnimationChoice::Aucune];
+
+    pub fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Normales
+        } else {
+            Self::Aucune
+        }
+    }
+
+    /// Le code enregistré dans le profil.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Normales => crate::model::practitioner::ANIMATIONS_ON,
+            Self::Aucune => crate::model::practitioner::ANIMATIONS_OFF,
+        }
+    }
+}
+
+impl std::fmt::Display for AnimationChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Normales => "Normales",
+            Self::Aucune => "Aucune (changements instantanés)",
+        })
+    }
+}
+
 /// Ce que la page affiche en plus du formulaire.
 pub struct ProfileStatus<'a> {
     pub theme: ThemeName,
+    /// Le réglage « Animations » du praticien.
+    pub animations: bool,
     pub stamp: Option<&'a ImagePreview>,
     pub signature: Option<&'a ImagePreview>,
     pub cabinets: Vec<CabinetChoice>,
@@ -724,6 +763,20 @@ pub fn view<'a>(
                     &ThemeName::ALL[..],
                     Some(status.theme),
                     ProfileMessage::ThemePicked
+                )
+                .padding([10, 12])
+                .width(260)
+                .style(style::dropdown(c))
+                .menu_style(style::dropdown_menu(c)),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+            row![
+                text("Animations").font(SEMIBOLD).color(c.text).width(160),
+                pick_list(
+                    &AnimationChoice::ALL[..],
+                    Some(AnimationChoice::from_enabled(status.animations)),
+                    ProfileMessage::AnimationsPicked
                 )
                 .padding([10, 12])
                 .width(260)

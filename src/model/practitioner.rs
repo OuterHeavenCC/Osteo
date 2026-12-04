@@ -58,6 +58,11 @@ pub struct Profile {
 
     /// Thème de l'interface (code stable : « clair », « gruvbox »…).
     pub theme: String,
+    /// Animations de l'interface : « normales » ou « aucune ». Un texte
+    /// plutôt qu'une énumération, comme `theme` : une valeur inconnue (version
+    /// future) ne doit pas empêcher de lire tout le profil. Voir
+    /// [`Profile::animations_enabled`].
+    pub animations: String,
     /// Cabinet ouvert par défaut à la connexion.
     pub default_cabinet: Option<i64>,
 
@@ -92,6 +97,7 @@ impl Default for Profile {
             stamp_image: None,
             signature_image: None,
             theme: "clair".into(),
+            animations: ANIMATIONS_ON.into(),
             default_cabinet: None,
             invoice_resume: None,
             mail: crate::mail::MailSettings::default(),
@@ -99,7 +105,17 @@ impl Default for Profile {
     }
 }
 
+/// Codes du réglage `Profile::animations`.
+pub const ANIMATIONS_ON: &str = "normales";
+pub const ANIMATIONS_OFF: &str = "aucune";
+
 impl Profile {
+    /// Les animations sont actives sauf si le praticien a choisi « aucune »
+    /// (valeur absente ou inconnue : actives).
+    pub fn animations_enabled(&self) -> bool {
+        self.animations != ANIMATIONS_OFF
+    }
+
     /// Remet le profil d'aplomb après lecture : au moins un tarif, et un
     /// tarif par défaut valide.
     pub fn normalize(mut self) -> Self {
@@ -185,6 +201,25 @@ impl Practitioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_ancien_profil_sans_reglage_garde_les_animations() {
+        let p: Profile = serde_json::from_str(r#"{"theme":"nord"}"#).unwrap();
+        assert!(p.animations_enabled());
+        assert_eq!(p.theme, "nord");
+        let p: Profile = serde_json::from_str(r#"{"animations":"futur"}"#).unwrap();
+        assert!(p.animations_enabled());
+    }
+
+    #[test]
+    fn le_choix_aucune_est_conserve() {
+        let p = Profile {
+            animations: ANIMATIONS_OFF.into(),
+            ..Profile::default()
+        };
+        let back: Profile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(!back.animations_enabled());
+    }
 
     #[test]
     fn noms() {

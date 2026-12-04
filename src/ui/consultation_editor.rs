@@ -120,6 +120,12 @@ pub struct ConsultationEditor {
     /// Groupes de la carte « Drapeaux » ouverts ou fermés à la main (sinon,
     /// règle par défaut : voir `group_open`).
     groups_open: HashMap<&'static str, bool>,
+    /// Dépli animé de chaque groupe (0 replié → 1 déplié).
+    groups_motion: HashMap<&'static str, super::motion::Tween>,
+    /// Instant et réglage des animations, donnés par l'application avant
+    /// chaque message (voir `set_motion`).
+    motion_now: std::time::Instant,
+    animated: bool,
     pub(super) tab: QuestionnaireTab,
     pub(super) filter: Option<Category>,
     /// Les résultats de questionnaires de cette consultation, et les
@@ -151,6 +157,9 @@ impl ConsultationEditor {
             notice: None,
             flags_open: true,
             groups_open: HashMap::new(),
+            groups_motion: HashMap::new(),
+            motion_now: std::time::Instant::now(),
+            animated: false,
             tab: QuestionnaireTab::default(),
             filter: None,
             results: Vec::new(),
@@ -195,6 +204,29 @@ impl ConsultationEditor {
     /// repliés par défaut ; on déplie d'un clic celui qu'on veut remplir.
     pub fn group_open(&self, key: &str) -> bool {
         self.groups_open.get(key).copied().unwrap_or(false)
+    }
+
+    /// L'instant affiché et le réglage des animations (par l'application).
+    pub fn set_motion(&mut self, now: std::time::Instant, animated: bool) {
+        self.motion_now = now;
+        self.animated = animated;
+        if !animated {
+            self.groups_motion.clear();
+        }
+    }
+
+    /// Dépli affiché du groupe `key` : 0 replié, 1 déplié. Un groupe qui se
+    /// replie reste dessiné tant que cette valeur n'est pas nulle.
+    pub fn group_progress(&self, key: &str) -> f32 {
+        self.groups_motion.get(key).map_or_else(
+            || if self.group_open(key) { 1.0 } else { 0.0 },
+            |t| t.value(self.motion_now),
+        )
+    }
+
+    /// Un groupe est-il en train de se déplier ou de se replier ?
+    pub fn is_animating(&self, now: std::time::Instant) -> bool {
+        self.groups_motion.values().any(|t| t.is_animating(now))
     }
 
     /// Le rouge est-il examiné ? Par le panneau du modèle (toutes les
@@ -420,6 +452,13 @@ impl ConsultationEditor {
             EditorMessage::PsyGroup(key) => {
                 let open = self.group_open(key);
                 self.groups_open.insert(key, !open);
+                if self.animated {
+                    let now = self.motion_now;
+                    self.groups_motion
+                        .entry(key)
+                        .or_insert_with(|| super::motion::Tween::new(if open { 1.0 } else { 0.0 }))
+                        .go(if open { 0.0 } else { 1.0 }, now, super::motion::NORMAL);
+                }
             }
             EditorMessage::LogPsyFlags if !closed => {
                 let line = flags::log_line(&self.consultation.flags);
