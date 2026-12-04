@@ -126,7 +126,7 @@ impl Colors {
 /// Transforme une couleur hexadécimale (0xRRGGBB) en `Color`.
 ///
 /// `const fn` : la conversion se fait à la compilation, pas au lancement.
-const fn hex(value: u32) -> Color {
+pub(crate) const fn hex(value: u32) -> Color {
     Color::from_rgb8((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
@@ -441,6 +441,369 @@ pub const GRUVBOX_LIGHT: Colors = Colors {
     shape: SOFT,
 };
 
+// ───────────────────────── Accents ─────────────────────────
+
+/// Une famille de teintes d'accent. C'est elle que le praticien choisit et
+/// que l'on enregistre : elle le suit d'un thème à l'autre (« Vert » en
+/// Latte reste « Vert » en Mocha), avec repli sur l'accent d'origine quand
+/// le thème ne la propose pas.
+///
+/// Aucune teinte ajoutée ne ressemble à une pastille de drapeau (rouge,
+/// orange, jaune, bleu, noir) ; `Bleu` et `Jaune` n'existent que comme
+/// accent d'origine d'un thème (Nord, Kanagawa, Tokyo Night ; Gruvbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Hue {
+    Sarcelle,
+    Violet,
+    Lavande,
+    Vert,
+    Rose,
+    Bleu,
+    Jaune,
+}
+
+impl Hue {
+    pub const ALL: [Hue; 7] = [
+        Hue::Sarcelle,
+        Hue::Violet,
+        Hue::Lavande,
+        Hue::Vert,
+        Hue::Rose,
+        Hue::Bleu,
+        Hue::Jaune,
+    ];
+
+    /// Le code enregistré dans le profil (stable).
+    pub fn code(self) -> &'static str {
+        match self {
+            Hue::Sarcelle => "sarcelle",
+            Hue::Violet => "violet",
+            Hue::Lavande => "lavande",
+            Hue::Vert => "vert",
+            Hue::Rose => "rose",
+            Hue::Bleu => "bleu",
+            Hue::Jaune => "jaune",
+        }
+    }
+
+    /// Code vide (jamais choisi) ou inconnu (version future) : aucune teinte,
+    /// donc l'accent d'origine du thème.
+    pub fn from_code(code: &str) -> Option<Hue> {
+        Self::ALL.into_iter().find(|h| h.code() == code)
+    }
+}
+
+/// Les six couleurs qui découlent d'un accent (mêmes champs, même sens que
+/// dans `Colors`).
+#[derive(Debug, Clone, Copy)]
+pub struct AccentColors {
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub accent_text: Color,
+    pub accent_hover: Color,
+    pub on_accent: Color,
+    pub focus: Color,
+}
+
+/// Un accent proposé par un thème : sa teinte, son nom affiché (celui de la
+/// palette d'origine quand elle en a un : « Mauve » chez Catppuccin, « Iris »
+/// chez Rosé Pine) et ses couleurs.
+#[derive(Debug, Clone, Copy)]
+pub struct AccentChoice {
+    pub hue: Hue,
+    pub label: &'static str,
+    pub colors: AccentColors,
+}
+
+impl Colors {
+    /// Les couleurs d'accent de cette palette.
+    pub const fn accent_colors(&self) -> AccentColors {
+        AccentColors {
+            accent: self.accent,
+            accent_soft: self.accent_soft,
+            accent_text: self.accent_text,
+            accent_hover: self.accent_hover,
+            on_accent: self.on_accent,
+            focus: self.focus,
+        }
+    }
+}
+
+/// L'accent d'origine d'un thème : ses propres couleurs, inchangées.
+const fn origin(hue: Hue, label: &'static str, c: &Colors) -> AccentChoice {
+    AccentChoice {
+        hue,
+        label,
+        colors: c.accent_colors(),
+    }
+}
+
+/// Un accent ajouté : bouton, bouton survolé, fond doux (menu actif) et texte
+/// d'accent. Le texte posé sur le bouton reste celui du thème, et la bordure
+/// de focus reprend le bouton.
+const fn extra(
+    hue: Hue,
+    label: &'static str,
+    theme: &Colors,
+    [accent, hover, soft, text]: [u32; 4],
+) -> AccentChoice {
+    AccentChoice {
+        hue,
+        label,
+        colors: AccentColors {
+            accent: hex(accent),
+            accent_soft: hex(soft),
+            accent_text: hex(text),
+            accent_hover: hex(hover),
+            on_accent: theme.on_accent,
+            focus: hex(accent),
+        },
+    }
+}
+
+// Les accents de chaque thème, l'origine en premier. Valeurs tirées des
+// palettes officielles, assombries (thèmes clairs) ou éclaircies (thèmes
+// sombres) dans leur teinte pour que le texte reste à 4,5:1 ; le test de
+// contraste en bas de fichier les vérifie toutes. Détail des choix :
+// specs/008-theme-accents/research.md.
+
+static CLAIR_ACCENTS: [AccentChoice; 4] = [
+    origin(Hue::Sarcelle, "Sarcelle", &CLAIR),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &CLAIR,
+        [0x2E7D32, 0x2B762F, 0xE2EDE2, 0x29702D],
+    ),
+    extra(
+        Hue::Violet,
+        "Violet",
+        &CLAIR,
+        [0x6D3FC0, 0x5E35A8, 0xEBE4F6, 0x5E35A8],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &CLAIR,
+        [0xB0306F, 0x9A295F, 0xF4E2EB, 0x9A295F],
+    ),
+];
+static SOMBRE_ACCENTS: [AccentChoice; 4] = [
+    origin(Hue::Sarcelle, "Sarcelle", &SOMBRE),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &SOMBRE,
+        [0x4CAF50, 0x79C37C, 0x22392A, 0x82C784],
+    ),
+    extra(
+        Hue::Violet,
+        "Violet",
+        &SOMBRE,
+        [0x9D7BE0, 0xB69CE8, 0x332F47, 0xBAA3E9],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &SOMBRE,
+        [0xE0679F, 0xE88DB7, 0x402B3A, 0xE995BC],
+    ),
+];
+static LATTE_ACCENTS: [AccentChoice; 5] = [
+    origin(Hue::Violet, "Mauve", &CATPPUCCIN_LATTE),
+    // La lavande de Catppuccin est la seule teinte voisine du bleu des
+    // drapeaux qu'on admette (demandée explicitement) : plus claire et plus
+    // violette que la pastille bleue.
+    extra(
+        Hue::Lavande,
+        "Lavande",
+        &CATPPUCCIN_LATTE,
+        [0x5767C0, 0x4B59A5, 0xDEE2F6, 0x47549D],
+    ),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &CATPPUCCIN_LATTE,
+        [0x327D22, 0x2C6E1E, 0xD6E6D9, 0x29671C],
+    ),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &CATPPUCCIN_LATTE,
+        [0x13787D, 0x116A6E, 0xD1E4E8, 0x106569],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &CATPPUCCIN_LATTE,
+        [0x9F508A, 0x8C4679, 0xEEE0EF, 0x864374],
+    ),
+];
+static MOCHA_ACCENTS: [AccentChoice; 5] = [
+    origin(Hue::Violet, "Mauve", &CATPPUCCIN_MOCHA),
+    extra(
+        Hue::Lavande,
+        "Lavande",
+        &CATPPUCCIN_MOCHA,
+        [0xB4BEFE, 0xC7CEFE, 0x3C3E58, 0xCAD2FE],
+    ),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &CATPPUCCIN_MOCHA,
+        [0xA6E3A1, 0xBCEAB8, 0x394545, 0xC1EBBD],
+    ),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &CATPPUCCIN_MOCHA,
+        [0x94E2D5, 0xAFE9E0, 0x36454F, 0xB4EBE2],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &CATPPUCCIN_MOCHA,
+        [0xF5C2E7, 0xF8D1ED, 0x493F53, 0xF8D4EE],
+    ),
+];
+static DRACULA_ACCENTS: [AccentChoice; 3] = [
+    origin(Hue::Violet, "Violet", &DRACULA),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &DRACULA,
+        [0x50FA7B, 0x7CFB9C, 0x305444, 0x84FCA3],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &DRACULA,
+        [0xFF79C6, 0xFF9AD4, 0x533A53, 0xFFA1D7],
+    ),
+];
+static EVERFOREST_ACCENTS: [AccentChoice; 3] = [
+    origin(Hue::Vert, "Vert", &EVERFOREST),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &EVERFOREST,
+        [0x7FBBB3, 0x9FCCC6, 0x3D5053, 0xA5CFCA],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &EVERFOREST,
+        [0xD699B6, 0xE0B2C8, 0x4F4954, 0xE2B8CC],
+    ),
+];
+static GRUVBOX_LIGHT_ACCENTS: [AccentChoice; 3] = [
+    origin(Hue::Jaune, "Jaune", &GRUVBOX_LIGHT),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &GRUVBOX_LIGHT,
+        [0x417956, 0x396A4C, 0xE1E0B7, 0x356347],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &GRUVBOX_LIGHT,
+        [0x8F3F71, 0x7E3763, 0xECD8BB, 0x7E3763],
+    ),
+];
+static GRUVBOX_ACCENTS: [AccentChoice; 3] = [
+    origin(Hue::Jaune, "Jaune", &GRUVBOX),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &GRUVBOX,
+        [0x8EC07C, 0xAAD09D, 0x444D3E, 0xB0D3A3],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &GRUVBOX,
+        [0xBD7B99, 0xCE9CB2, 0x4E3F44, 0xD1A3B8],
+    ),
+];
+static KANAGAWA_ACCENTS: [AccentChoice; 4] = [
+    origin(Hue::Bleu, "Bleu", &KANAGAWA),
+    extra(
+        Hue::Violet,
+        "Violet",
+        &KANAGAWA,
+        [0x957FB8, 0xB09FCA, 0x373245, 0xB5A5CD],
+    ),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &KANAGAWA,
+        [0x98BB6C, 0xB2CC91, 0x373E36, 0xB7CF98],
+    ),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &KANAGAWA,
+        [0x7AA89F, 0x9BBEB7, 0x313A40, 0xA2C2BC],
+    ),
+];
+static NORD_ACCENTS: [AccentChoice; 3] = [
+    origin(Hue::Bleu, "Bleu", &NORD),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &NORD,
+        [0xA3BE8C, 0xBACEA9, 0x4A545A, 0xBFD2AE],
+    ),
+    extra(
+        Hue::Rose,
+        "Rose",
+        &NORD,
+        [0xB690AF, 0xC8ACC3, 0x434858, 0xCCB1C7],
+    ),
+];
+// Rosé Pine n'a ni vert ni second violet, et son rose (« rose », « love »)
+// est trop proche du rouge des drapeaux : seulement deux accents.
+static ROSE_PINE_DAWN_ACCENTS: [AccentChoice; 2] = [
+    origin(Hue::Violet, "Iris", &ROSE_PINE_DAWN),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &ROSE_PINE_DAWN,
+        [0x477982, 0x406D75, 0xE7ECE7, 0x3C666D],
+    ),
+];
+static ROSE_PINE_MOON_ACCENTS: [AccentChoice; 2] = [
+    origin(Hue::Violet, "Iris", &ROSE_PINE_MOON),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &ROSE_PINE_MOON,
+        [0x9CCFD8, 0xB5DBE2, 0x41495E, 0xBADDE4],
+    ),
+];
+static TOKYO_NIGHT_ACCENTS: [AccentChoice; 4] = [
+    origin(Hue::Bleu, "Bleu", &TOKYO_NIGHT),
+    extra(
+        Hue::Violet,
+        "Violet",
+        &TOKYO_NIGHT,
+        [0xBB9AF7, 0xCCB3F9, 0x3A3450, 0xCFB8F9],
+    ),
+    extra(
+        Hue::Vert,
+        "Vert",
+        &TOKYO_NIGHT,
+        [0x9ECE6A, 0xB6DA8F, 0x343F34, 0xBBDD97],
+    ),
+    extra(
+        Hue::Sarcelle,
+        "Sarcelle",
+        &TOKYO_NIGHT,
+        [0x73DACA, 0x96E3D7, 0x2C4147, 0x9DE5DA],
+    ),
+];
+
 /// Les thèmes disponibles, choisis dans les paramètres. L'ordre est celui
 /// du menu : Clair et Sombre d'abord, puis les familles par ordre
 /// alphabétique, variante claire avant la sombre.
@@ -541,6 +904,95 @@ impl ThemeName {
             ThemeName::RosePineMoon => "Rosé Pine Moon",
             ThemeName::TokyoNight => "Tokyo Night",
         }
+    }
+
+    /// Les accents proposés par ce thème, l'accent d'origine en premier.
+    pub fn accents(self) -> &'static [AccentChoice] {
+        match self {
+            ThemeName::Clair => &CLAIR_ACCENTS,
+            ThemeName::Sombre => &SOMBRE_ACCENTS,
+            ThemeName::CatppuccinLatte => &LATTE_ACCENTS,
+            ThemeName::CatppuccinMocha => &MOCHA_ACCENTS,
+            ThemeName::Dracula => &DRACULA_ACCENTS,
+            ThemeName::Everforest => &EVERFOREST_ACCENTS,
+            ThemeName::GruvboxLight => &GRUVBOX_LIGHT_ACCENTS,
+            ThemeName::Gruvbox => &GRUVBOX_ACCENTS,
+            ThemeName::Kanagawa => &KANAGAWA_ACCENTS,
+            ThemeName::Nord => &NORD_ACCENTS,
+            ThemeName::RosePineDawn => &ROSE_PINE_DAWN_ACCENTS,
+            ThemeName::RosePineMoon => &ROSE_PINE_MOON_ACCENTS,
+            ThemeName::TokyoNight => &TOKYO_NIGHT_ACCENTS,
+        }
+    }
+}
+
+/// Ce qui est affiché : un thème et la teinte d'accent préférée du
+/// praticien (`None` : jamais choisie, donc l'accent d'origine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Look {
+    pub theme: ThemeName,
+    pub hue: Option<Hue>,
+}
+
+impl Look {
+    pub fn new(theme: ThemeName, hue: Option<Hue>) -> Self {
+        Self { theme, hue }
+    }
+
+    /// Le thème et l'accent enregistrés dans un profil.
+    pub fn from_profile(profile: &crate::model::practitioner::Profile) -> Self {
+        Self::new(
+            ThemeName::from_code(&profile.theme),
+            Hue::from_code(&profile.accent),
+        )
+    }
+
+    /// L'accent affiché : la teinte préférée si le thème la propose, sinon
+    /// l'accent d'origine.
+    pub fn accent(self) -> &'static AccentChoice {
+        let accents = self.theme.accents();
+        accents
+            .iter()
+            .find(|a| Some(a.hue) == self.hue)
+            .unwrap_or(&accents[0])
+    }
+
+    /// La palette complète. Avec l'accent d'origine, c'est exactement celle
+    /// du thème (même adresse : rien ne change pour qui ne choisit pas
+    /// d'accent). Sinon, une copie du thème avec les couleurs de l'accent,
+    /// construite une seule fois puis gardée (les vues reçoivent des
+    /// `&'static Colors` ; il y a au plus quelques dizaines de couples).
+    pub fn colors(self) -> &'static Colors {
+        use std::collections::HashMap;
+        use std::sync::{LazyLock, Mutex};
+
+        static CACHE: LazyLock<Mutex<HashMap<(ThemeName, Hue), &'static Colors>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        let base = self.theme.colors();
+        let accent = self.accent();
+        if std::ptr::eq(accent, &self.theme.accents()[0]) {
+            return base;
+        }
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entry((self.theme, accent.hue)).or_insert_with(|| {
+            let a = accent.colors;
+            Box::leak(Box::new(Colors {
+                accent: a.accent,
+                accent_soft: a.accent_soft,
+                accent_text: a.accent_text,
+                accent_hover: a.accent_hover,
+                on_accent: a.on_accent,
+                focus: a.focus,
+                ..*base
+            }))
+        })
+    }
+
+    /// Nom du thème Iced : il change avec l'accent, pour qu'Iced ne garde
+    /// pas les couleurs d'un autre accent du même thème.
+    pub fn label(self) -> String {
+        format!("{} · {}", self.theme.label(), self.accent().label)
     }
 }
 
@@ -685,11 +1137,11 @@ pub fn blend(a: &Colors, b: &Colors, t: f32) -> Colors {
 /// `from` est identifiée par son adresse : c'est soit un thème, soit une
 /// palette intermédiaire déjà gardée (fondu interrompu), donc toujours la
 /// même adresse pour les mêmes couleurs.
-pub fn blended(from: &'static Colors, to: ThemeName, step: u8) -> Option<&'static Colors> {
+pub fn blended(from: &'static Colors, to: Look, step: u8) -> Option<&'static Colors> {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
 
-    type Key = (usize, ThemeName, u8);
+    type Key = (usize, Look, u8);
     static CACHE: LazyLock<Mutex<HashMap<Key, &'static Colors>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -735,6 +1187,14 @@ pub const BOLD: Font = Font {
 mod tests {
     use super::*;
 
+    /// Tous les couples thème × accent proposés.
+    fn all_looks() -> Vec<Look> {
+        ThemeName::ALL
+            .into_iter()
+            .flat_map(|t| t.accents().iter().map(move |a| Look::new(t, Some(a.hue))))
+            .collect()
+    }
+
     fn same(a: &Colors, b: &Colors) -> bool {
         format!("{a:?}") == format!("{b:?}")
     }
@@ -754,8 +1214,9 @@ mod tests {
     fn le_texte_reste_lisible_a_chaque_pas_du_fondu() {
         // Entre chaque paire de thèmes, à chaque pas du fondu, le texte doit
         // rester lisible sur le fond des cartes.
-        for from in ThemeName::ALL {
-            for to in ThemeName::ALL {
+        let looks = all_looks();
+        for from in &looks {
+            for to in &looks {
                 for step in 0..=THEME_STEPS {
                     let t = f32::from(step) / f32::from(THEME_STEPS);
                     let c = blend(from.colors(), to.colors(), t);
@@ -774,14 +1235,15 @@ mod tests {
     fn les_palettes_intermediaires_sont_gardees() {
         let from = ThemeName::Clair.colors();
         assert!(std::ptr::eq(
-            blended(from, ThemeName::Nord, 0).unwrap(),
+            blended(from, Look::new(ThemeName::Nord, None), 0).unwrap(),
             from
         ));
-        let p1 = blended(from, ThemeName::Nord, 5).unwrap();
-        let p2 = blended(from, ThemeName::Nord, 5).unwrap();
+        let nord = Look::new(ThemeName::Nord, None);
+        let p1 = blended(from, nord, 5).unwrap();
+        let p2 = blended(from, nord, 5).unwrap();
         assert!(std::ptr::eq(p1, p2), "même pas → même palette");
         assert!(std::ptr::eq(
-            blended(from, ThemeName::Nord, THEME_STEPS).unwrap(),
+            blended(from, nord, THEME_STEPS).unwrap(),
             ThemeName::Nord.colors()
         ));
     }
@@ -834,6 +1296,161 @@ mod tests {
     }
 
     #[test]
+    fn codes_des_teintes() {
+        for hue in Hue::ALL {
+            assert_eq!(Hue::from_code(hue.code()), Some(hue));
+        }
+        assert_eq!(Hue::from_code(""), None, "jamais choisie");
+        assert_eq!(Hue::from_code("turquoise-future"), None, "inconnue");
+    }
+
+    #[test]
+    fn l_accent_d_origine_ne_change_rien() {
+        // Même adresse que la palette du thème : pas un pixel de différence
+        // pour qui ne choisit pas d'accent, ou choisit celui d'origine.
+        for theme in ThemeName::ALL {
+            let origin = theme.accents()[0].hue;
+            for hue in [None, Some(origin)] {
+                assert!(std::ptr::eq(Look::new(theme, hue).colors(), theme.colors()));
+            }
+        }
+    }
+
+    #[test]
+    fn une_teinte_absente_du_theme_donne_l_origine() {
+        // Rosé Pine ne propose pas de vert.
+        let look = Look::new(ThemeName::RosePineMoon, Some(Hue::Vert));
+        assert_eq!(look.accent().label, "Iris");
+        assert!(std::ptr::eq(
+            look.colors(),
+            ThemeName::RosePineMoon.colors()
+        ));
+    }
+
+    #[test]
+    fn un_accent_ne_change_que_les_couleurs_d_accent() {
+        let base = ThemeName::CatppuccinLatte.colors();
+        let vert = Look::new(ThemeName::CatppuccinLatte, Some(Hue::Vert));
+        let c = vert.colors();
+        assert_eq!(c.accent, hex(0x327D22));
+        assert_eq!(c.focus, hex(0x327D22));
+        assert_eq!(c.on_accent, base.on_accent);
+        // Fonds, texte, alertes et drapeaux : inchangés (FR-013).
+        assert_eq!(c.background, base.background);
+        assert_eq!(c.text, base.text);
+        assert_eq!(c.danger, base.danger);
+        assert_eq!(c.warning, base.warning);
+        assert_eq!(c.flag_dot(FlagDot::Blue), base.flag_dot(FlagDot::Blue));
+        // Même palette d'un appel à l'autre.
+        assert!(std::ptr::eq(c, vert.colors()));
+    }
+
+    /// Teinte (0–360°) et saturation (0–1, au sens TSL) d'une couleur.
+    fn hue_and_saturation(c: Color) -> (f32, f32) {
+        let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+        let d = max - min;
+        let l = (max + min) / 2.0;
+        let sat = if d == 0.0 {
+            0.0
+        } else {
+            d / (1.0 - (2.0 * l - 1.0).abs())
+        };
+        let hue = if d == 0.0 {
+            0.0
+        } else if max == c.r {
+            60.0 * ((c.g - c.b) / d).rem_euclid(6.0)
+        } else if max == c.g {
+            60.0 * ((c.b - c.r) / d + 2.0)
+        } else {
+            60.0 * ((c.r - c.g) / d + 4.0)
+        };
+        (hue, sat)
+    }
+
+    fn hue_gap(a: f32, b: f32) -> f32 {
+        let d = (a - b).abs() % 360.0;
+        d.min(360.0 - d)
+    }
+
+    #[test]
+    fn les_listes_d_accents_sont_bien_formees() {
+        for theme in ThemeName::ALL {
+            let accents = theme.accents();
+            assert!((2..=8).contains(&accents.len()), "{theme:?}");
+            // L'origine en premier, avec les couleurs du thème.
+            let (o, c) = (accents[0].colors, theme.colors());
+            assert_eq!(
+                (
+                    o.accent,
+                    o.accent_soft,
+                    o.accent_text,
+                    o.accent_hover,
+                    o.on_accent,
+                    o.focus
+                ),
+                (
+                    c.accent,
+                    c.accent_soft,
+                    c.accent_text,
+                    c.accent_hover,
+                    c.on_accent,
+                    c.focus
+                ),
+                "{theme:?}"
+            );
+            let hues: std::collections::HashSet<_> = accents.iter().map(|a| a.hue).collect();
+            assert_eq!(hues.len(), accents.len(), "{theme:?} : teinte en double");
+            for a in &accents[1..] {
+                assert!(
+                    !matches!(a.hue, Hue::Bleu | Hue::Jaune),
+                    "{theme:?} : {} n'existe qu'en origine",
+                    a.label
+                );
+            }
+        }
+        // Les teintes demandées (SC-003).
+        for theme in [ThemeName::CatppuccinLatte, ThemeName::CatppuccinMocha] {
+            for hue in [Hue::Violet, Hue::Vert, Hue::Lavande] {
+                assert!(
+                    theme.accents().iter().any(|a| a.hue == hue),
+                    "{theme:?} {hue:?}"
+                );
+            }
+        }
+        // Clair et Sombre restent jumeaux (FR-003).
+        let hues = |t: ThemeName| t.accents().iter().map(|a| a.hue).collect::<Vec<_>>();
+        assert_eq!(hues(ThemeName::Clair), hues(ThemeName::Sombre));
+    }
+
+    #[test]
+    fn aucun_accent_ajoute_ne_ressemble_a_un_drapeau() {
+        // Hors accent d'origine, au moins 25° de teinte d'écart avec chaque
+        // pastille de drapeau, et une vraie couleur (pas un gris ni un noir).
+        // Seule exception : la lavande de Catppuccin, demandée.
+        let dots = [
+            FlagDot::Red,
+            FlagDot::Orange,
+            FlagDot::Yellow,
+            FlagDot::Blue,
+        ];
+        for theme in ThemeName::ALL {
+            let c = theme.colors();
+            for a in &theme.accents()[1..] {
+                let (hue, sat) = hue_and_saturation(a.colors.accent);
+                assert!(sat > 0.2, "{theme:?} {} : trop gris", a.label);
+                if a.hue == Hue::Lavande {
+                    continue;
+                }
+                for dot in dots {
+                    let (dot_hue, _) = hue_and_saturation(c.flag_dot(dot));
+                    let gap = hue_gap(hue, dot_hue);
+                    assert!(gap >= 25.0, "{theme:?} {} ~ {dot:?} ({gap:.0}°)", a.label);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn le_calcul_de_contraste_est_juste() {
         // Valeur de référence WCAG : noir sur blanc = 21:1.
         assert!((contrast(Color::BLACK, Color::WHITE) - 21.0).abs() < 0.01);
@@ -841,8 +1458,9 @@ mod tests {
 
     #[test]
     fn chaque_theme_est_lisible() {
-        for theme in ThemeName::ALL {
-            let c = theme.colors();
+        // Chaque thème avec chacun de ses accents (FR-005).
+        for look in all_looks() {
+            let c = look.colors();
             // (texte, fond, où on les trouve) — minimum WCAG AA : 4,5:1.
             let pairs = [
                 (c.text, c.background, "texte sur fond"),
@@ -868,7 +1486,7 @@ mod tests {
                 assert!(
                     ratio >= 4.5,
                     "{} : {usage} trop peu contrasté ({ratio:.2}:1)",
-                    theme.label()
+                    look.label()
                 );
             }
             // Indicateur de focus : 3:1 suffit pour un élément non textuel.
@@ -876,7 +1494,7 @@ mod tests {
             assert!(
                 ratio >= 3.0,
                 "{} : focus peu visible ({ratio:.2}:1)",
-                theme.label()
+                look.label()
             );
         }
     }

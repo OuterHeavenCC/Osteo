@@ -58,6 +58,11 @@ pub struct Profile {
 
     /// Thème de l'interface (code stable : « clair », « gruvbox »…).
     pub theme: String,
+    /// Teinte d'accent préférée (code stable : « vert », « lavande »…) ;
+    /// vide = jamais choisie, donc l'accent d'origine du thème. Elle reste
+    /// enregistrée quand on change de thème, même si le nouveau thème ne la
+    /// propose pas. Voir `theme::Look`.
+    pub accent: String,
     /// Animations de l'interface : « normales » ou « aucune ». Un texte
     /// plutôt qu'une énumération, comme `theme` : une valeur inconnue (version
     /// future) ne doit pas empêcher de lire tout le profil. Voir
@@ -97,6 +102,7 @@ impl Default for Profile {
             stamp_image: None,
             signature_image: None,
             theme: "clair".into(),
+            accent: String::new(),
             animations: ANIMATIONS_ON.into(),
             default_cabinet: None,
             invoice_resume: None,
@@ -201,6 +207,18 @@ impl Practitioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_accent_est_lu_et_garde() {
+        // Profil d'avant les accents : accent d'origine.
+        let p: Profile = serde_json::from_str(r#"{"theme":"nord"}"#).unwrap();
+        assert_eq!(p.accent, "");
+        let p: Profile =
+            serde_json::from_str(r#"{"theme":"catppuccin-latte","accent":"vert"}"#).unwrap();
+        assert_eq!(p.accent, "vert");
+        let back: Profile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.accent, "vert");
+    }
 
     #[test]
     fn un_ancien_profil_sans_reglage_garde_les_animations() {

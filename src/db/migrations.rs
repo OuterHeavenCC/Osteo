@@ -493,6 +493,7 @@ impl LegacySettings {
             stamp_image: self.stamp_image,
             signature_image: self.signature_image,
             theme: self.theme.clone().unwrap_or(defaults.theme),
+            accent: defaults.accent,
             animations: defaults.animations,
             default_cabinet: None,
             invoice_resume: None,

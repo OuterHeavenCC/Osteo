@@ -39,7 +39,9 @@ use crate::model::template::Template;
 use crate::model::{Cabinet, Consultation, Invoice, Patient, Practitioner, Settings};
 use crate::pdf;
 use crate::stats;
-use crate::theme::ThemeName;
+use crate::theme::Look;
+#[cfg(test)]
+use crate::theme::{Hue, ThemeName};
 use crate::ui;
 use crate::ui::admin::{AdminForm, AdminMessage};
 use crate::ui::auth::{AuthMessage, LoginForm, SetupForm, cabinet_choices};
@@ -305,9 +307,9 @@ pub struct Osteo {
     practitioner_names: HashMap<i64, String>,
     cabinets: Vec<Cabinet>,
     user_menu_open: bool,
-    /// Thème choisi. Pendant un fondu, les couleurs affichées viennent de
-    /// `motion` (voir `colors()`).
-    theme: ThemeName,
+    /// Thème et teinte d'accent choisis. Pendant un fondu, les couleurs
+    /// affichées viennent de `motion` (voir `colors()`).
+    theme: Look,
     /// État de toutes les animations.
     motion: ui::motion::Motion,
     /// L'instant de l'image en cours : mis à jour à chaque message, et à
@@ -520,7 +522,7 @@ impl Osteo {
             practitioner_names: HashMap::new(),
             cabinets: Vec::new(),
             user_menu_open: false,
-            theme: ThemeName::default(),
+            theme: Look::default(),
             motion: ui::motion::Motion::default(),
             now: Instant::now(),
             page: Page::Patients,
@@ -1492,7 +1494,7 @@ impl Osteo {
         if let Some(p) =
             selected.and_then(|id| self.practitioners.iter().find(|p| p.id == Some(id)))
         {
-            self.set_theme(ThemeName::from_code(&p.profile.theme));
+            self.set_theme(Look::from_profile(&p.profile));
         }
         self.screen = Screen::Login(LoginForm::new(selected, cabinet));
     }
@@ -1519,7 +1521,7 @@ impl Osteo {
                 let cabinet = self.default_cabinet_for(id);
                 if let Some(p) = self.practitioners.iter().find(|p| p.id == Some(id)) {
                     // Aperçu de son thème dès qu'on choisit son nom.
-                    self.set_theme(ThemeName::from_code(&p.profile.theme));
+                    self.set_theme(Look::from_profile(&p.profile));
                 }
                 self.screen = Screen::Login(LoginForm::new(Some(id), cabinet));
             }
@@ -1630,7 +1632,7 @@ impl Osteo {
                 return;
             }
         };
-        self.set_theme(ThemeName::from_code(&practitioner.profile.theme));
+        self.set_theme(Look::from_profile(&practitioner.profile));
         self.session = Some(Session {
             practitioner,
             cabinet: None,
@@ -2425,7 +2427,7 @@ impl Osteo {
     }
 
     /// Change le thème d'un coup (démarrage, écran de connexion).
-    fn set_theme(&mut self, theme: ThemeName) {
+    fn set_theme(&mut self, theme: Look) {
         self.theme = theme;
         self.motion.reset();
     }
@@ -2433,7 +2435,7 @@ impl Osteo {
     /// Change le thème par un fondu des couleurs (choix dans « Mon profil »).
     /// Le fondu part des couleurs affichées à cet instant : changer encore de
     /// thème pendant un fondu repart de là, sans saut.
-    fn set_theme_animated(&mut self, theme: ThemeName) {
+    fn set_theme_animated(&mut self, theme: Look) {
         let displayed = self.colors();
         self.theme = theme;
         self.motion.theme(displayed, theme, self.now);
@@ -3072,8 +3074,15 @@ impl Osteo {
             ProfileMessage::MailForget => self.forget_mail(),
             ProfileMessage::Save(section) => self.save_profile(section),
             ProfileMessage::ThemePicked(theme) => {
-                self.set_theme_animated(theme);
+                // La teinte préférée suit le praticien : appliquée si le
+                // nouveau thème la propose, sinon l'accent d'origine, et
+                // toujours enregistrée pour un thème suivant.
+                self.set_theme_animated(Look::new(theme, self.theme.hue));
                 self.change_profile(|p| p.theme = theme.code().to_string());
+            }
+            ProfileMessage::AccentPicked(hue) => {
+                self.set_theme_animated(Look::new(self.theme.theme, Some(hue)));
+                self.change_profile(|p| p.accent = hue.code().to_string());
             }
             ProfileMessage::AnimationsPicked(choice) => {
                 self.change_profile(|p| p.animations = choice.code().to_string());
@@ -4252,7 +4261,7 @@ impl Osteo {
             Page::Profile => match (&self.profile_form, self.practitioner()) {
                 (Some(form), Some(p)) => {
                     let status = ProfileStatus {
-                        theme: self.theme,
+                        look: self.theme,
                         animations: p.profile.animations_enabled(),
                         stamp: self.stamp_preview.as_ref(),
                         signature: self.signature_preview.as_ref(),
@@ -4511,7 +4520,7 @@ impl Osteo {
     }
 
     pub fn theme(&self) -> Theme {
-        crate::theme::iced_theme_for(self.colors(), self.theme.label())
+        crate::theme::iced_theme_for(self.colors(), &self.theme.label())
     }
 }
 
@@ -5592,7 +5601,7 @@ mod tests {
 
         let _ = app.update(Message::Lock);
         login(&mut app, me, PASSWORD);
-        assert_eq!(app.theme, ThemeName::Clair);
+        assert_eq!(app.theme.theme, ThemeName::Clair);
         assert_eq!(app.error(), None);
         // Aucune réécriture : l'ancien code attend le prochain choix.
         assert_eq!(
@@ -5630,7 +5639,7 @@ mod tests {
         let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
             ThemeName::CatppuccinLatte,
         )));
-        assert_eq!(app.theme, ThemeName::CatppuccinLatte);
+        assert_eq!(app.theme.theme, ThemeName::CatppuccinLatte);
         assert_eq!(
             app.db.practitioner(me).unwrap().profile.theme,
             "catppuccin-latte"
@@ -5638,10 +5647,18 @@ mod tests {
 
         let _ = app.update(Message::Lock);
         login(&mut app, colleague, "collegue123");
-        assert_eq!(app.theme, ThemeName::Clair, "la collègue garde le sien");
+        assert_eq!(
+            app.theme.theme,
+            ThemeName::Clair,
+            "la collègue garde le sien"
+        );
         let _ = app.update(Message::Lock);
         login(&mut app, me, PASSWORD);
-        assert_eq!(app.theme, ThemeName::CatppuccinLatte, "toujours actif");
+        assert_eq!(
+            app.theme.theme,
+            ThemeName::CatppuccinLatte,
+            "toujours actif"
+        );
     }
 
     #[test]
@@ -5652,12 +5669,115 @@ mod tests {
         let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
             ThemeName::Sombre,
         )));
-        assert_eq!(app.theme, ThemeName::Sombre);
+        assert_eq!(app.theme.theme, ThemeName::Sombre);
         assert_eq!(app.db.practitioner(me).unwrap().profile.theme, "sombre");
 
         let _ = app.update(Message::Lock);
         login(&mut app, me, PASSWORD);
-        assert_eq!(app.theme, ThemeName::Sombre, "retrouvé à la reconnexion");
+        assert_eq!(
+            app.theme.theme,
+            ThemeName::Sombre,
+            "retrouvé à la reconnexion"
+        );
+    }
+
+    fn pick_accent(app: &mut Osteo, hue: Hue) {
+        let _ = app.update(Message::Profile(ProfileMessage::AccentPicked(hue)));
+    }
+
+    fn pick_theme(app: &mut Osteo, theme: ThemeName) {
+        let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(theme)));
+    }
+
+    #[test]
+    fn accent_choisi_dans_le_profil() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        // Une collègue, qui garde l'accent d'origine.
+        let _ = app.update(Message::Navigate(Page::Settings));
+        for (field, value) in [
+            (NewPractitionerField::FirstName, "Inès"),
+            (NewPractitionerField::FamilyName, "Moreau"),
+            (NewPractitionerField::Password, "collegue123"),
+            (NewPractitionerField::Confirm, "collegue123"),
+        ] {
+            let _ = app.update(Message::Settings(SettingsMessage::NewPractitionerChanged(
+                field,
+                value.into(),
+            )));
+        }
+        let _ = app.update(Message::Settings(SettingsMessage::AddPractitioner));
+        let colleague = app
+            .practitioners
+            .iter()
+            .find(|p| p.family_name == "Moreau")
+            .and_then(|p| p.id)
+            .unwrap();
+
+        let _ = app.update(Message::Navigate(Page::Profile));
+        pick_theme(&mut app, ThemeName::CatppuccinLatte);
+        pick_accent(&mut app, Hue::Vert);
+        let vert = Look::new(ThemeName::CatppuccinLatte, Some(Hue::Vert));
+        assert_eq!(app.theme, vert);
+        assert_eq!(vert.colors().accent, crate::theme::hex(0x327D22));
+        let profile = app.db.practitioner(me).unwrap().profile;
+        assert_eq!(
+            (profile.theme.as_str(), profile.accent.as_str()),
+            ("catppuccin-latte", "vert")
+        );
+
+        let _ = app.update(Message::Lock);
+        assert_eq!(app.theme, vert, "l'écran de connexion garde son accent");
+        login(&mut app, colleague, "collegue123");
+        assert_eq!(app.theme, Look::default(), "la collègue garde le sien");
+        assert!(std::ptr::eq(app.colors(), ThemeName::Clair.colors()));
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert_eq!(app.theme, vert, "retrouvé à la reconnexion");
+        assert!(std::ptr::eq(app.colors(), vert.colors()));
+    }
+
+    #[test]
+    fn la_teinte_suit_le_praticien_d_un_theme_a_l_autre() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        let _ = app.update(Message::Navigate(Page::Profile));
+        pick_theme(&mut app, ThemeName::CatppuccinLatte);
+        pick_accent(&mut app, Hue::Vert);
+
+        pick_theme(&mut app, ThemeName::CatppuccinMocha);
+        assert_eq!(app.theme.accent().hue, Hue::Vert, "Mocha a aussi du vert");
+        // Rosé Pine n'a pas de vert : accent d'origine, sans rien oublier.
+        pick_theme(&mut app, ThemeName::RosePineMoon);
+        assert_eq!(app.theme.accent().label, "Iris");
+        assert_eq!(app.db.practitioner(me).unwrap().profile.accent, "vert");
+        pick_theme(&mut app, ThemeName::CatppuccinLatte);
+        assert_eq!(app.theme.accent().hue, Hue::Vert, "le vert revient");
+
+        // Après relance, même chose.
+        pick_theme(&mut app, ThemeName::RosePineMoon);
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert_eq!(app.theme.accent().label, "Iris");
+        pick_theme(&mut app, ThemeName::CatppuccinMocha);
+        assert_eq!(app.theme.accent().hue, Hue::Vert);
+    }
+
+    #[test]
+    fn un_accent_inconnu_donne_l_origine_sans_erreur() {
+        let mut app = app();
+        let me = app.practitioner_id().unwrap();
+        let mut p = app.db.practitioner(me).unwrap();
+        p.profile.theme = "catppuccin-latte".into();
+        p.profile.accent = "turquoise-future".into();
+        app.db.update_practitioner(&p).unwrap();
+        let _ = app.update(Message::Lock);
+        login(&mut app, me, PASSWORD);
+        assert!(std::ptr::eq(
+            app.colors(),
+            ThemeName::CatppuccinLatte.colors()
+        ));
+        assert_eq!(app.error(), None);
     }
 
     #[test]
@@ -5668,7 +5788,7 @@ mod tests {
         let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
             ThemeName::Nord,
         )));
-        assert_eq!(app.theme, ThemeName::Nord);
+        assert_eq!(app.theme.theme, ThemeName::Nord);
         // Enregistrer une carte ensuite ne remet pas l'ancien thème.
         let _ = app.update(Message::Profile(ProfileMessage::Changed(
             ProfileField::Title,
@@ -9556,11 +9676,39 @@ mod tests {
             let _ = app.update(Message::Profile(ProfileMessage::ThemePicked(
                 ThemeName::Sombre,
             )));
-            assert_eq!(app.theme, ThemeName::Sombre);
+            assert_eq!(app.theme.theme, ThemeName::Sombre);
             assert!(app.wants_frames());
             assert!(!std::ptr::eq(app.colors(), ThemeName::Sombre.colors()));
             frame_after(&mut app, 500);
             assert!(std::ptr::eq(app.colors(), ThemeName::Sombre.colors()));
+            assert!(!app.wants_frames());
+        }
+
+        #[test]
+        fn l_accent_choisi_passe_par_un_fondu() {
+            let mut app = app();
+            let _ = app.update(Message::Navigate(Page::Profile));
+            frame_after(&mut app, 500);
+            let _ = app.update(Message::Profile(ProfileMessage::AccentPicked(Hue::Rose)));
+            let rose = Look::new(ThemeName::Clair, Some(Hue::Rose));
+            assert_eq!(app.theme, rose);
+            assert!(app.wants_frames());
+            assert!(!std::ptr::eq(app.colors(), rose.colors()));
+            frame_after(&mut app, 500);
+            assert!(std::ptr::eq(app.colors(), rose.colors()));
+            assert!(!app.wants_frames());
+        }
+
+        #[test]
+        fn sans_animation_l_accent_change_d_un_coup() {
+            let mut app = app();
+            let _ = app.update(Message::Navigate(Page::Profile));
+            let _ = app.update(Message::Profile(ProfileMessage::AnimationsPicked(
+                ui::profile_view::AnimationChoice::Aucune,
+            )));
+            let _ = app.update(Message::Profile(ProfileMessage::AccentPicked(Hue::Violet)));
+            let violet = Look::new(ThemeName::Clair, Some(Hue::Violet));
+            assert!(std::ptr::eq(app.colors(), violet.colors()));
             assert!(!app.wants_frames());
         }
 

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use iced::{Color, Element};
 
 use crate::app::Page;
-use crate::theme::{self, Colors, ThemeName};
+use crate::theme::{self, Colors, Look};
 
 /// Survol, surlignage : très court.
 pub const QUICK: Duration = Duration::from_millis(160);
@@ -128,7 +128,7 @@ fn one_if(on: bool) -> f32 {
 #[derive(Debug, Clone, Copy)]
 struct ThemeFade {
     from: &'static Colors,
-    to: ThemeName,
+    to: Look,
     progress: Tween,
 }
 
@@ -297,7 +297,7 @@ impl Motion {
     // ── Thème ──
 
     /// Lance un fondu de la palette `displayed` (celle à l'écran) vers `to`.
-    pub fn theme(&mut self, displayed: &'static Colors, to: ThemeName, now: Instant) {
+    pub fn theme(&mut self, displayed: &'static Colors, to: Look, now: Instant) {
         if !self.enabled || std::ptr::eq(displayed, to.colors()) {
             self.theme = None;
             return;
@@ -313,7 +313,7 @@ impl Motion {
 
     /// Les couleurs à afficher : celles du fondu en cours, sinon celles du
     /// thème `settled`.
-    pub fn palette(&self, settled: ThemeName, now: Instant) -> &'static Colors {
+    pub fn palette(&self, settled: Look, now: Instant) -> &'static Colors {
         let Some(fade) = &self.theme else {
             return settled.colors();
         };
@@ -363,6 +363,11 @@ pub fn fade<'a, M: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeName;
+
+    fn look(theme: ThemeName) -> Look {
+        Look::new(theme, None)
+    }
 
     fn later(now: Instant, ms: u64) -> Instant {
         now + Duration::from_millis(ms)
@@ -431,14 +436,14 @@ mod tests {
         m.rail_hover(Some(Page::ALL[1]), now);
         m.search_highlight(5, now);
         m.dialog_opened(now);
-        m.theme(ThemeName::Clair.colors(), ThemeName::Sombre, now);
+        m.theme(ThemeName::Clair.colors(), look(ThemeName::Sombre), now);
         assert!(!m.is_animating(now));
         assert_eq!(m.rail_position(now), 3.0);
         assert_eq!(m.user_menu_progress(now), 1.0);
         assert_eq!(m.search_position(now), 5.0);
         assert_eq!(m.dialog_progress(now), 1.0);
         assert!(std::ptr::eq(
-            m.palette(ThemeName::Sombre, now),
+            m.palette(look(ThemeName::Sombre), now),
             ThemeName::Sombre.colors()
         ));
     }
@@ -449,7 +454,7 @@ mod tests {
         let mut m = Motion::default();
         m.navigate(Page::ALL[2], now);
         m.user_menu(true, now);
-        m.theme(ThemeName::Clair.colors(), ThemeName::Sombre, now);
+        m.theme(ThemeName::Clair.colors(), look(ThemeName::Sombre), now);
         m.reset();
         assert!(!m.is_animating(now));
         assert_eq!(m.rail_position(now), 2.0);
@@ -482,14 +487,14 @@ mod tests {
     fn le_fondu_de_theme_finit_sur_la_palette_exacte() {
         let now = Instant::now();
         let mut m = Motion::default();
-        m.theme(ThemeName::Clair.colors(), ThemeName::Sombre, now);
-        let mid = m.palette(ThemeName::Sombre, later(now, 100));
+        m.theme(ThemeName::Clair.colors(), look(ThemeName::Sombre), now);
+        let mid = m.palette(look(ThemeName::Sombre), later(now, 100));
         assert!(!std::ptr::eq(mid, ThemeName::Sombre.colors()));
         assert!(!std::ptr::eq(mid, ThemeName::Clair.colors()));
         let end = later(now, 400);
         assert!(m.finish_theme(end));
         assert!(std::ptr::eq(
-            m.palette(ThemeName::Sombre, end),
+            m.palette(look(ThemeName::Sombre), end),
             ThemeName::Sombre.colors()
         ));
         assert!(!m.is_animating(end));
@@ -499,10 +504,13 @@ mod tests {
     fn un_fondu_interrompu_repart_des_couleurs_affichees() {
         let now = Instant::now();
         let mut m = Motion::default();
-        m.theme(ThemeName::Clair.colors(), ThemeName::Sombre, now);
+        m.theme(ThemeName::Clair.colors(), look(ThemeName::Sombre), now);
         let then = later(now, 120);
-        let shown = m.palette(ThemeName::Sombre, then);
-        m.theme(shown, ThemeName::Dracula, then);
-        assert!(std::ptr::eq(m.palette(ThemeName::Dracula, then), shown));
+        let shown = m.palette(look(ThemeName::Sombre), then);
+        m.theme(shown, look(ThemeName::Dracula), then);
+        assert!(std::ptr::eq(
+            m.palette(look(ThemeName::Dracula), then),
+            shown
+        ));
     }
 }

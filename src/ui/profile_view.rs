@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 
 use iced::widget::{
-    Column, button, checkbox, column, container, image, pick_list, row, scrollable, space, text,
-    text_editor, text_input,
+    Column, Row, button, checkbox, column, container, image, pick_list, row, scrollable, space,
+    text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, ContentFit, Element, Length};
 
@@ -21,7 +21,7 @@ use crate::mail::{self, MailSettings, Security};
 use crate::model::Amount;
 use crate::model::Practitioner;
 use crate::model::practitioner::Rate;
-use crate::theme::{BOLD, Colors, SEMIBOLD, ThemeName};
+use crate::theme::{BOLD, Colors, Hue, Look, SEMIBOLD, ThemeName};
 use crate::ui::text_area;
 
 /// Les cartes enregistrées avec un bouton.
@@ -141,6 +141,8 @@ pub enum ProfileMessage {
     Save(Section),
     // Réglages immédiats (traités par l'application).
     ThemePicked(ThemeName),
+    /// Clic sur une pastille d'accent.
+    AccentPicked(Hue),
     AnimationsPicked(AnimationChoice),
     DefaultCabinetPicked(CabinetChoice),
     /// Case « Ouvrir Osteo sans mot de passe… » (enregistrée par le bouton).
@@ -623,7 +625,8 @@ impl std::fmt::Display for AnimationChoice {
 
 /// Ce que la page affiche en plus du formulaire.
 pub struct ProfileStatus<'a> {
-    pub theme: ThemeName,
+    /// Thème et accent choisis.
+    pub look: Look,
     /// Le réglage « Animations » du praticien.
     pub animations: bool,
     pub stamp: Option<&'a ImagePreview>,
@@ -761,13 +764,19 @@ pub fn view<'a>(
                 text("Thème").font(SEMIBOLD).color(c.text).width(160),
                 pick_list(
                     &ThemeName::ALL[..],
-                    Some(status.theme),
+                    Some(status.look.theme),
                     ProfileMessage::ThemePicked
                 )
                 .padding([10, 12])
                 .width(260)
                 .style(style::dropdown(c))
                 .menu_style(style::dropdown_menu(c)),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+            row![
+                text("Accent").font(SEMIBOLD).color(c.text).width(160),
+                accent_swatches(c, status.look),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -1185,6 +1194,53 @@ fn save_bar<'a>(
     .spacing(12)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// La rangée de pastilles des accents du thème choisi, l'accent d'origine en
+/// premier, suivie du nom de l'accent actif. Les pastilles montrent les
+/// couleurs finales du thème (pas celles d'un fondu en cours).
+fn accent_swatches(c: &'static Colors, look: Look) -> Element<'static, ProfileMessage> {
+    let active = look.accent().hue;
+    let mut swatches = Row::new().spacing(6).align_y(Alignment::Center);
+    for choice in look.theme.accents() {
+        let selected = choice.hue == active;
+        let mark = if selected {
+            text("✓")
+                .size(14)
+                .font(BOLD)
+                .color(choice.colors.on_accent)
+                .center()
+        } else {
+            text("")
+        };
+        let swatch = button(
+            container(mark)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .padding(0)
+        .width(style::SWATCH)
+        .height(style::SWATCH)
+        .on_press(ProfileMessage::AccentPicked(choice.hue))
+        .style(style::accent_swatch(c, choice.colors.accent));
+        let ringed = container(swatch)
+            .padding(2)
+            .style(style::accent_ring(c, selected));
+        swatches = swatches.push(
+            tooltip(
+                ringed,
+                container(text(choice.label).size(13))
+                    .padding([6, 10])
+                    .style(style::tooltip(c)),
+                tooltip::Position::Bottom,
+            )
+            .gap(4),
+        );
+    }
+    row![swatches, text(look.accent().label).color(c.muted),]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 #[cfg(test)]

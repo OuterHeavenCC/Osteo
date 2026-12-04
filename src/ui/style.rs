@@ -112,6 +112,48 @@ pub fn tooltip(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Pastille ronde d'un accent dans les préférences : remplie de la couleur
+/// de l'accent, un peu assombrie au survol.
+pub fn accent_swatch(
+    c: &'static Colors,
+    fill: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let fill = match status {
+            button::Status::Hovered | button::Status::Pressed => Color {
+                r: fill.r * 0.9,
+                g: fill.g * 0.9,
+                b: fill.b * 0.9,
+                ..fill
+            },
+            _ => fill,
+        };
+        button::Style {
+            background: Some(fill.into()),
+            border: Border::default()
+                .rounded(SWATCH / 2.0)
+                .width(c.shape.border_width)
+                .color(c.border),
+            ..Default::default()
+        }
+    }
+}
+
+/// Diamètre d'une pastille d'accent.
+pub const SWATCH: f32 = 28.0;
+
+/// Anneau autour de la pastille d'accent choisie (la coche dit aussi, sans
+/// la couleur, laquelle est choisie).
+pub fn accent_ring(c: &'static Colors, active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        border: Border::default()
+            .rounded(SWATCH / 2.0 + 4.0)
+            .width(if active { 2.0 } else { 0.0 })
+            .color(if active { c.text } else { Color::TRANSPARENT }),
+        ..Default::default()
+    }
+}
+
 /// Bandeau ou pastille d'alerte (fond rouge pâle).
 pub fn danger_banner(c: &'static Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
